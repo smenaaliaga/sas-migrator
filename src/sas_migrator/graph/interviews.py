@@ -18,6 +18,7 @@ from pathlib import Path
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from sas_migrator.core import batches
 from sas_migrator.core.interview import apply, initial, plan_approval, post_analysis
 from sas_migrator.core.interview.validate import MULTI_ALL, AnswerError, validate_answers
 from sas_migrator.core.models.interview import Answer, CardAnswers, InterviewCard
@@ -64,7 +65,19 @@ def run_initial_interview(state_dir: Path) -> None:
 # ── Fase 4 ──────────────────────────────────────────────────────────────────
 
 def _ask_scope_flows(state_dir: Path, collected: Collected) -> None:
-    """Selección de flujos con confirmación de exclusión (loop hasta confirmar)."""
+    """Selección de flujos con confirmación de exclusión (loop hasta confirmar).
+
+    Va PRIMERO en la fase 4: lo que elija el lote acota todas las tarjetas que
+    siguen (no tiene sentido preguntar por los librefs de un flujo que no se va
+    a traducir en esta corrida).
+    """
+    if batches.load(state_dir) is not None:
+        # Ya se trabaja por lotes: el alcance está decidido, solo falta cuál sigue.
+        card = post_analysis.build_next_batch_card(state_dir)
+        if card is not None:
+            collected.append((card, ask(card)))
+        return
+
     card = post_analysis.build_scope_flows_card(state_dir)
     if card is None:
         return
@@ -94,26 +107,30 @@ def _ask_scope_flows(state_dir: Path, collected: Collected) -> None:
         # "No, volver a elegir" → re-presentar la selección de flujos.
 
 
-def _ask_query_block(state_dir: Path, collected: Collected) -> None:
+def _ask_query_block(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None
+) -> None:
     """Consultas de inspección: una política y, si la piden, la revisión.
 
     Misma mecánica que ``_ask_scope_flows``: la respuesta de la primera
     tarjeta decide si hay una segunda tanda. Con "Excluir todas" o "Migrar
     todas" el bloque termina en UN interrupt, contra los N que costaba antes.
     """
-    card = post_analysis.build_query_policy_card(state_dir)
+    card = post_analysis.build_query_policy_card(state_dir, scope)
     if card is None:
         return
     ans = ask(card)
     collected.append((card, ans))
     if _value_of(ans, "Q-B2-4Q") != "Revisar una por una":
         return
-    for review in post_analysis.build_query_review_cards(state_dir):
+    for review in post_analysis.build_query_review_cards(state_dir, scope):
         collected.append((review, ask(review)))
 
 
-def _ask_improvements(state_dir: Path, collected: Collected) -> None:
-    for card in post_analysis.build_improvement_cards(state_dir):
+def _ask_improvements(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None
+) -> None:
+    for card in post_analysis.build_improvement_cards(state_dir, scope):
         imp_id = card.card_id.split(":", 1)[1]
         current = card
         while True:
@@ -139,7 +156,9 @@ def _ask_improvements(state_dir: Path, collected: Collected) -> None:
             break
 
 
-def _ask_db_block(state_dir: Path, collected: Collected) -> None:
+def _ask_db_block(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None
+) -> None:
     step1 = post_analysis.build_db_step1_card(state_dir)
     if step1 is None:
         return  # sin evidencia de BD: B4b auto-completado, no se pregunta
@@ -147,7 +166,7 @@ def _ask_db_block(state_dir: Path, collected: Collected) -> None:
     collected.append((step1, ans1))
 
     confirmed: list[str] = []
-    for card in post_analysis.build_placement_resolution_cards(state_dir):
+    for card in post_analysis.build_placement_resolution_cards(state_dir, scope):
         rans = ask(card)
         collected.append((card, rans))
         if _value_of(rans, card.questions[0].id) == post_analysis.PREFIX_OPTIONS[0]:
@@ -162,11 +181,13 @@ def _ask_db_block(state_dir: Path, collected: Collected) -> None:
         collected.append((step3, ask(step3)))
 
 
-def _ask_api_block(state_dir: Path, collected: Collected) -> None:
+def _ask_api_block(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None
+) -> None:
     """B4c: una tarjeta por host HTTP. Elegir SDK sin nombrar el paquete
     re-presenta la MISMA tarjeta con validation_error (converge en replay)."""
     sdk_option = "Usar una librería/SDK oficial (indico el paquete en texto libre)"
-    for card in post_analysis.build_api_connection_cards(state_dir):
+    for card in post_analysis.build_api_connection_cards(state_dir, scope):
         current = card
         pending_sdk = False
         while True:
@@ -195,17 +216,33 @@ def _ask_api_block(state_dir: Path, collected: Collected) -> None:
             break
 
 
+def _scope_nodes(state_dir: Path, collected: Collected) -> set[str] | None:
+    """Nodos del lote elegido recién, en memoria.
+
+    ``translation_batches.yaml`` se escribe al final de la fase (ADR-0002: nada
+    de escrituras de decisión a mitad de entrevista), así que el scope viaja
+    como parámetro y no por disco. ``None`` = sin lotes, se pregunta todo.
+    """
+    lote = apply._batch_flows(state_dir, collected)
+    if lote is None:
+        return None
+    return {str(n) for f in lote for n in f.get("node_ids", [])}
+
+
 def run_post_analysis_interview(state_dir: Path) -> dict:
     state_dir = Path(state_dir)
     collected: Collected = []
 
-    mapping = post_analysis.build_mapping_card(state_dir)
+    # El alcance va PRIMERO: define el lote, y el lote acota todo lo que sigue.
+    _ask_scope_flows(state_dir, collected)
+    scope = _scope_nodes(state_dir, collected)
+
+    mapping = post_analysis.build_mapping_card(state_dir, scope)
     if mapping is not None:
         collected.append((mapping, ask(mapping)))
 
-    _ask_scope_flows(state_dir, collected)
-    _ask_query_block(state_dir, collected)
-    for card in post_analysis.build_codeless_node_cards(state_dir):
+    _ask_query_block(state_dir, collected, scope)
+    for card in post_analysis.build_codeless_node_cards(state_dir, scope):
         collected.append((card, ask(card)))
 
     prep = post_analysis.build_preprocessing_card(state_dir)
@@ -216,9 +253,9 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
     if amb is not None:
         collected.append((amb, ask(amb)))
 
-    _ask_db_block(state_dir, collected)
-    _ask_api_block(state_dir, collected)
-    _ask_improvements(state_dir, collected)
+    _ask_db_block(state_dir, collected, scope)
+    _ask_api_block(state_dir, collected, scope)
+    _ask_improvements(state_dir, collected, scope)
 
     logcard = post_analysis.build_cell_logging_card(state_dir)
     collected.append((logcard, ask(logcard)))

@@ -89,6 +89,50 @@ def test_run_analysis_passes_real_gate2(ws: Path) -> None:
     assert proposed["improvements"][0]["status"] == "proposed"
 
 
+def test_reviews_llevan_el_nombre_del_flujo(ws: Path) -> None:
+    """El archivo se llama `<pfd_id>.json` (ancla estable, ilegible): sin el
+    label adentro hay que cruzar con nodes_index para saber de qué flujo es.
+    El stub y el runner real escriben la MISMA forma."""
+    state = ws / "state"
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    labels = {n["pfd_id"]: n.get("pfd_label", "") for n in index["nodes"] if n.get("pfd_id")}
+    assert any(labels.values()), "el fixture debe tener flujos con nombre"
+
+    def _labels_en_disco() -> dict[str, str]:
+        return {
+            doc["pfd_id"]: doc.get("pfd_label", "")
+            for doc in (
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in sorted((state / "analysis_reviews").glob("*.json"))
+            )
+        }
+
+    assert _labels_en_disco() == labels  # las escribió el stub del grafo
+
+    shutil.rmtree(state / "analysis_reviews")
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    }))
+    phases.run_analysis(state, ws)
+    assert _labels_en_disco() == labels
+
+
+def test_ledger_agrupa_pendientes_por_nombre_de_flujo(ws: Path, capsys) -> None:
+    """`ledger status` agrupaba por pfd_id: una lista de ids opacos no dice
+    qué flujo quedó a medias."""
+    state = ws / "state"
+    ledger.cmd_init(state, quiet=True)
+    entry = json.loads((state / "analysis_progress.json").read_text(encoding="utf-8"))
+    assert all(n["batch_label"] for n in entry["nodes"] if n["batch"])
+
+    for node in entry["nodes"]:
+        node["status"] = "pending"
+    (state / "analysis_progress.json").write_text(json.dumps(entry), encoding="utf-8")
+    ledger.cmd_status(state)
+    reportado = json.loads(capsys.readouterr().out)["pending_by_batch"]
+    assert "Flujo Principal" in reportado  # el label de EG, no ProcessFlowContainer-…
+
+
 def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     """Mismo formato que la traducción: la fase 2 también son minutos de LLM
     y hasta acá no imprimía nada."""

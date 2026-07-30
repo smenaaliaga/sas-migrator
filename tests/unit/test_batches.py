@@ -1,0 +1,138 @@
+"""Lotes de traducción: sin el archivo nada cambia; con él, el scope manda."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from sas_migrator.core import batches
+from sas_migrator.core.utils.fsio import dump_json
+
+# Los dos prefijos de pfd_id conviven en un mismo .egp real (3 PFD- y 13
+# ProcessFlowContainer- en Proc_Salidas_Gob_REV): filtrar por prefijo perdería
+# el 23% de los nodos.
+VENTAS = "PFD-ventas"
+COSTOS = "ProcessFlowContainer-costos"
+
+
+@pytest.fixture()
+def state(tmp_path: Path) -> Path:
+    st = tmp_path / "state"
+    st.mkdir()
+    dump_json(
+        st / "nodes_index.json",
+        {
+            "nodes": [
+                {"id": "CodeTask-1", "pfd_id": VENTAS, "pfd_label": "Ventas"},
+                {"id": "CodeTask-2", "pfd_id": VENTAS, "pfd_label": "Ventas"},
+                {"id": "CodeTask-3", "pfd_id": COSTOS, "pfd_label": "Costos"},
+            ]
+        },
+    )
+    dump_json(
+        st / "flow_summary.json",
+        {
+            "flows": [
+                {
+                    "pfd_id": VENTAS, "pfd_label": "Ventas", "node_count": 2,
+                    "node_ids": ["CodeTask-1", "CodeTask-2"], "migratable_candidate": True,
+                },
+                {
+                    "pfd_id": COSTOS, "pfd_label": "Costos", "node_count": 1,
+                    "node_ids": ["CodeTask-3"], "migratable_candidate": True,
+                },
+                {
+                    "pfd_id": "OrderedListContainer-x", "node_count": 0,
+                    "node_ids": [], "migratable_candidate": False,
+                },
+            ]
+        },
+    )
+    return st
+
+
+def test_sin_archivo_todo_esta_en_scope(state: Path) -> None:
+    """La retrocompatibilidad no es un detalle: es lo que deja intactos los
+    workspaces existentes, el stub mode y los golden de determinismo."""
+    assert batches.load(state) is None
+    assert batches.current_pfd_ids(state) is None
+    assert batches.in_scope_pfd_ids(state) is None
+    assert batches.in_scope_node_ids(state) is None
+    assert batches.out_of_scope_node_ids(state) == set()
+    assert batches.pending_flows(state) == []
+
+
+def test_lote_abierto_define_el_scope(state: Path) -> None:
+    batch = batches.open_next(state, [VENTAS], ["Ventas"])
+
+    assert batch.number == 1 and batch.status == "open"
+    assert batches.current_pfd_ids(state) == {VENTAS}
+    assert batches.in_scope_node_ids(state) == {"CodeTask-1", "CodeTask-2"}
+    assert batches.out_of_scope_node_ids(state) == {"CodeTask-3"}
+    assert [f["pfd_id"] for f in batches.pending_flows(state)] == [COSTOS]
+
+
+def test_lote_cerrado_sigue_en_scope_y_el_siguiente_se_suma(state: Path) -> None:
+    """`current` es lo que se traduce ahora; `in_scope` es todo lo que ya
+    existe como notebook — la validación del lote 2 no puede olvidar el 1."""
+    batches.open_next(state, [VENTAS], ["Ventas"])
+    cerrado = batches.close_current(state)
+    assert cerrado is not None and cerrado.closed_at
+
+    assert batches.current_pfd_ids(state) is None  # ningún lote abierto
+    assert batches.in_scope_pfd_ids(state) == {VENTAS}
+
+    segundo = batches.open_next(state, [COSTOS], ["Costos"])
+    assert segundo.number == 2
+    assert batches.current_pfd_ids(state) == {COSTOS}
+    assert batches.in_scope_pfd_ids(state) == {VENTAS, COSTOS}
+    assert batches.out_of_scope_node_ids(state) == set()
+    assert batches.pending_flows(state) == []
+
+
+def test_open_next_es_idempotente(state: Path) -> None:
+    """La fase 4 se re-ejecuta completa al reanudar (ADR-0002): responder la
+    misma tarjeta dos veces no puede abrir dos lotes."""
+    batches.open_next(state, [VENTAS], ["Ventas"])
+    batches.open_next(state, [VENTAS], ["Ventas"])
+
+    doc = batches.load(state)
+    assert doc is not None and len(doc.batches) == 1
+
+    # Cambiar de opinión antes de cerrar reescribe el lote abierto, no agrega.
+    batches.open_next(state, [VENTAS, COSTOS], ["Ventas", "Costos"])
+    doc = batches.load(state)
+    assert doc is not None and len(doc.batches) == 1
+    assert doc.batches[0].pfd_ids == [VENTAS, COSTOS]
+
+
+def test_close_current_sin_lote_abierto_no_hace_nada(state: Path) -> None:
+    assert batches.close_current(state) is None
+    batches.open_next(state, [VENTAS])
+    batches.close_current(state)
+    assert batches.close_current(state) is None
+
+
+def test_flujo_enteramente_ignorado_no_queda_pendiente(state: Path) -> None:
+    batches.open_next(state, [VENTAS])
+    assert batches.pending_flows(state, ignored={"CodeTask-3"}) == []
+
+
+def test_archivo_corrupto_falla_fuerte(state: Path) -> None:
+    """Degradar a "todo en scope" traduciría el proyecto entero justo cuando
+    el usuario pidió un flujo."""
+    (state / batches.BATCHES_FILE).write_text(
+        "batches: [{number: 1, status: quien_sabe}]", encoding="utf-8"
+    )
+    with pytest.raises(batches.BatchesError):
+        batches.current_pfd_ids(state)
+
+
+def test_el_yaml_se_lee_sin_cruzarlo_con_otro_artefacto(state: Path) -> None:
+    batches.open_next(state, [VENTAS], ["Ventas"])
+    doc = yaml.safe_load((state / batches.BATCHES_FILE).read_text(encoding="utf-8"))
+    assert doc["batches"][0]["labels"] == ["Ventas"]
+    assert json.dumps(doc)  # serializable: viaja a status --json sin traducción

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import yaml
 
+from sas_migrator.core import batches
 from sas_migrator.core.models.translation import Confidence, NodeTranslation
 from sas_migrator.core.utils import fsio
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
@@ -268,12 +269,13 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
     max_workers = max(1, int(load_project_config(workspace).llm.max_workers))
     summary_lock = threading.Lock()  # flow_summary es UN dict compartido
 
+    def _label(pfd_id: str) -> str:
+        # El pfd_id (ProcessFlowContainer-2o1NZYl9FKnoVXKH) es ilegible: el
+        # nombre que el usuario le puso al flujo en EG dice de qué se trata.
+        return str(by_pfd[pfd_id][0].get("pfd_label") or pfd_id)
+
     def _etiqueta(pfd_id: str) -> str:
-        # El pfd_id (ProcessFlowContainer-2o1NZYl9FKnoVXKH) es ilegible en
-        # consola; el label del flujo con su tamaño dice de qué se trata.
-        nodos = by_pfd[pfd_id]
-        label = str(nodos[0].get("pfd_label") or pfd_id)
-        return f"{label} ({len(nodos)} nodos)"
+        return f"{_label(pfd_id)} ({len(by_pfd[pfd_id])} nodos)"
 
     def _do_pfd(pfd_id: str) -> bool | None:
         pfd_nodes = by_pfd[pfd_id]
@@ -306,8 +308,13 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
             for r in out.reviews
             if r.node_id in known
         ]
-        # Un archivo por flujo: independientes, sin lock.
-        _dump_json(reviews_dir / f"{pfd_id}.json", {"pfd_id": pfd_id, "reviews": reviews})
+        # Un archivo por flujo: independientes, sin lock. El nombre del archivo
+        # es el pfd_id (ancla estable), así que el label va DENTRO: sin él hay
+        # que cruzar con nodes_index.json para saber de qué flujo se trata.
+        _dump_json(
+            reviews_dir / f"{pfd_id}.json",
+            {"pfd_id": pfd_id, "pfd_label": _label(pfd_id), "reviews": reviews},
+        )
         with summary_lock:
             flow = flows_by_pfd.get(pfd_id)
             if flow is not None and not str(flow.get("description") or "").strip():
@@ -1046,11 +1053,16 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
+    # El plan es el universo completo (el gate 5 lo exige); el lote decide qué
+    # se traduce AHORA. Las traducciones de lotes cerrados siguen cargadas, así
+    # que el ensamblado reemite sus notebooks idénticos.
+    scope = batches.current_pfd_ids(state_dir)
     translations = _load_valid_translations(state_dir / "translations", setup.allowed)
     pending = [
         str(t.get("node_id"))
         for t in plan.get("targets", [])
         if str(t.get("node_id")) not in translations
+        and (scope is None or str(t.get("pfd_id") or "") in scope)
     ]
     translations, _, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,
@@ -1139,6 +1151,17 @@ def run_mismatch_diagnosis(
 
 # ── Fase 8: doc-writer ──────────────────────────────────────────────────────
 
+def _flujos_diferidos(state_dir: Path) -> list[str]:
+    """Nombres de los flujos que ningún lote tomó todavía."""
+    try:
+        return [
+            str(f.get("pfd_label") or f.get("pfd_id"))
+            for f in batches.pending_flows(state_dir)
+        ]
+    except Exception:
+        return []
+
+
 def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
     """Escribe los 5 documentos con el doc-writer LLM. Ante NeedsHuman cae al
     template stub (gate 8 sigue verde en forma) y registra el item (gate 8
@@ -1162,6 +1185,9 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
             lambda p: yaml.safe_load(p.read_text(encoding="utf-8")),
         ),
         "validation_report": _maybe("validation_report.json"),
+        # Documentar 5 notebooks de 16 flujos sin decir que faltan 11 sería un
+        # README que miente por omisión.
+        "flujos_diferidos": _flujos_diferidos(state_dir),
         "db_connections_aliases": [
             c.get("alias")
             for c in (_maybe(

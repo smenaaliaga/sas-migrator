@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sas_migrator.core import batches
 from sas_migrator.core import intake as core_intake
 from sas_migrator.core import planning as core_planning
 from sas_migrator.core.analysis import analyze as core_analyze
 from sas_migrator.core.analysis import indexes as core_indexes
 from sas_migrator.core.analysis import ledger as core_ledger
+from sas_migrator.core.audit import load_ignored_nodes
 from sas_migrator.core.extractors.egp import extract_egp
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
 from sas_migrator.graph import stubs
@@ -356,4 +358,36 @@ def phase8_docs(state: MigrationGraphState) -> dict:
 # ── Cierre ───────────────────────────────────────────────────────────────────
 
 def finish(state: MigrationGraphState) -> dict:
-    return {"current_phase": 9, "done": True, "notes": ["fase 9: migración base completa"]}
+    """Cierra el lote y dice, si corresponde, qué flujos quedan.
+
+    ``done`` sigue significando "esta corrida llegó al final" — un lote que
+    cerró bien no es una corrida bloqueada. Lo que no puede pasar en silencio
+    es que queden flujos sin traducir: eso va en la nota, lo repite el CLI al
+    terminar y lo lista ``status``.
+    """
+    st = Path(state["workspace"]) / "state"
+    try:
+        lote = batches.close_current(st)
+        pendientes = batches.pending_flows(st, ignored=load_ignored_nodes(st))
+    except Exception:
+        lote, pendientes = None, []
+
+    if lote is None:
+        return {"current_phase": 9, "done": True, "notes": ["fase 9: migración base completa"]}
+
+    hecho = ", ".join(lote.labels) or f"{len(lote.pfd_ids)} flujo(s)"
+    if not pendientes:
+        return {
+            "current_phase": 9,
+            "done": True,
+            "notes": [f"fase 9: lote {lote.number} cerrado ({hecho}); no quedan flujos"],
+        }
+    faltan = ", ".join(str(f.get("pfd_label") or f.get("pfd_id")) for f in pendientes)
+    return {
+        "current_phase": 9,
+        "done": True,
+        "notes": [
+            f"fase 9: lote {lote.number} cerrado ({hecho}); "
+            f"quedan {len(pendientes)} flujo(s) sin traducir: {faltan}"
+        ],
+    }

@@ -148,7 +148,7 @@ flowchart TD
 | 1 Entrevista inicial | tú + código | `initial_interview.yaml` | requeridas sin responder |
 | 2 Análisis | código + LLM | `flow_graph`, `nodes_index`, `lineage`, `code_smells`, `improvements_proposed`, residuo | residuo sin explicar, nodos sin revisar, `needs_human` |
 | 3 Profiling | código + LLM | `profile_report`, `file_mapping`, `column_mapping` | archivos sin mapear, `needs_human` |
-| 4 Post-análisis | tú + código | `db_connections.yaml`, `api_connections.yaml`, `placement_decisions`, `approved_improvements` | decisiones faltantes, `needs_human` |
+| 4 Post-análisis | tú + código | `db_connections.yaml`, `api_connections.yaml`, `placement_decisions`, `approved_improvements`, `translation_batches` | decisiones faltantes, `needs_human` |
 | 5 Plan | código + tú | `translation_plan.json` | `user_approved != true` |
 | 6 Generación | LLM + ensamblador | notebooks, `run_all.py`, `sas_python_mapping.json` | chequeos estáticos, auditoría high, `needs_human` |
 | 7 Validación | código (+LLM si falla) | `table_verification`, `execution_report`, `validation_report` | tabla destino faltante, notebook FAIL, mismatch, `needs_human` |
@@ -158,6 +158,30 @@ flowchart TD
 Cada gate valida **existencia + schema JSON + sustancia** (no basta que el
 archivo exista: el gate 2 exige cobertura nodo a nodo; el 5, tu aprobación
 explícita; el 7, cero FAIL).
+
+### 3.1 Migrar por lotes
+
+Un proyecto de 147 nodos en 16 flujos no entra en una corrida. En la fase 4,
+después de elegir el **alcance** (qué flujos se migran, exclusión definitiva),
+se elige el **lote**: qué Process Flows se traducen *ahora*. El resto queda
+**diferido** — ni excluido ni perdido:
+
+- Solo los flujos del lote se traducen (fase 6), se validan (fase 7) y se
+  documentan (fase 8). Cada lote es una entrega completa.
+- El **plan sigue siendo el proyecto entero** (el gate 5 lo exige así), de modo
+  que la numeración `NB-NN` no se mueve entre lotes y los notebooks del lote
+  anterior se reescriben byte a byte idénticos.
+- Los nodos diferidos se declaran en `node_translation_audit.json`
+  (`deferred_nodes`), en sección propia y sin contar como cobertura faltante.
+- El lote acota las preguntas: librefs, hosts HTTP, consultas de inspección,
+  nodos sin código y fichas M-xxx se preguntan solo por sus flujos. Lo ya
+  decidido no se vuelve a preguntar; una M-xxx de un flujo diferido queda
+  `postponed` con motivo y vuelve cuando su flujo entra.
+- Al cerrar el lote, `status` lista lo hecho y lo pendiente, y
+  `sas-migrator resume` abre el siguiente.
+
+Sin elegir lote (`Enter` = todos) no se escribe `state/translation_batches.yaml`
+y el pipeline es el de siempre.
 
 ---
 

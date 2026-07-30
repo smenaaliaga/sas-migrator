@@ -22,7 +22,6 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import sys
 from pathlib import Path
@@ -33,17 +32,13 @@ REFERENCE_SUFFIXES = {".csv", ".txt", ".tsv", ".xlsx", ".xls"}
 def load_target_tables(state_dir: Path) -> list[str]:
     """Bare, uppercased target table names from the translation plan.
 
-    Mirrors run_validation.load_target_tables so matching never disagrees.
+    Delega en la cascada en vez de repetir la regla: eran dos copias que
+    "no deben disentir", y el filtro por lote habría que acordarse de aplicarlo
+    en las dos.
     """
-    path = state_dir / "translation_plan.json"
-    if not path.exists():
-        return []
-    plan = json.loads(path.read_text(encoding="utf-8"))
-    tables: set[str] = set()
-    for target in plan.get("targets", []):
-        for t in target.get("output_tables", []) or []:
-            tables.add(t.split(".")[-1].upper())
-    return sorted(tables)
+    from sas_migrator.core.validation.cascade import load_target_tables as _tables
+
+    return _tables(state_dir)
 
 
 def stage_references(state_dir: Path, input_dir: Path, ref_dir: Path) -> list[str]:

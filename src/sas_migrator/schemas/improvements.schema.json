@@ -77,6 +77,11 @@
       "default": "",
       "title": "User Comment",
       "type": "string"
+    },
+    "postponed_reason": {
+      "default": "",
+      "title": "Postponed Reason",
+      "type": "string"
     }
   },
   "required": [

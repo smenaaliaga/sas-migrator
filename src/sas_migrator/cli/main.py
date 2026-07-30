@@ -252,10 +252,23 @@ def _drive(session, result, script: dict | None):
     return result
 
 
-def _report(result) -> None:
+def _report(result, session=None) -> None:
     from sas_migrator.service import SessionStatus
 
     if result.status == SessionStatus.COMPLETED:
+        # Un lote cerrado no es el final de la migración: hay que decir qué
+        # queda y con qué comando sigue, o el usuario cree que terminó.
+        pendientes = session.pending_batch_flows() if session is not None else []
+        if pendientes:
+            nodos = sum(int(f.get("node_count", 0)) for f in pendientes)
+            typer.echo("")
+            typer.secho(
+                f"Lote cerrado. Quedan {len(pendientes)} flujo(s) sin traducir "
+                f"({nodos} nodos): "
+                + ", ".join(str(f.get("pfd_label") or f.get("pfd_id")) for f in pendientes),
+                fg=typer.colors.YELLOW,
+            )
+            _next_step("sas-migrator resume", "abre el lote siguiente.")
         return  # el mensaje final ya salió por messages
     if result.status == SessionStatus.BLOCKED:
         _err(f"⛔ Bloqueado en la fase {result.phase} ({PHASE_NAMES.get(result.phase, '?')}):")
@@ -443,7 +456,7 @@ def run(
     except FileNotFoundError as exc:
         raise _die(str(exc), hint="`sas-migrator doctor` o `run --egp <ruta>`.") from exc
     result = _drive(session, result, _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RUN)
@@ -525,7 +538,7 @@ def resume(
     ws = _resolve_ws(workspace)
     session = _session(ws)
     result = _drive(session, session.resume(), _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RECOVER)
@@ -564,7 +577,7 @@ def rewind(
             hint="`sas-migrator status` muestra hasta qué fase llegó la migración.",
         ) from exc
     result = _drive(session, result, _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RECOVER)
@@ -657,6 +670,55 @@ def _cost_summary(state_dir: Path) -> dict:
         return {}
 
 
+def _batches_summary(state_dir: Path) -> dict:
+    """Lotes cerrados, lote en curso y flujos pendientes.
+
+    Vacío si el workspace no usa lotes: una migración de una corrida no tiene
+    por qué mostrar una línea que no le aplica.
+    """
+    from sas_migrator.core import batches
+
+    try:
+        doc = batches.load(state_dir)
+        if doc is None:
+            return {}
+        pendientes = batches.pending_flows(state_dir, ignored=_ignored_nodes(state_dir))
+        return {
+            "closed": [
+                {"number": b.number, "flows": b.labels or b.pfd_ids}
+                for b in doc.batches
+                if b.status == "closed"
+            ],
+            "current": next(
+                (
+                    {"number": b.number, "flows": b.labels or b.pfd_ids}
+                    for b in doc.batches
+                    if b.status == "open"
+                ),
+                None,
+            ),
+            "pending_flows": [
+                {
+                    "pfd_id": f.get("pfd_id"),
+                    "label": f.get("pfd_label") or f.get("pfd_id"),
+                    "nodes": f.get("node_count", 0),
+                }
+                for f in pendientes
+            ],
+        }
+    except Exception:
+        return {}
+
+
+def _ignored_nodes(state_dir: Path) -> set[str]:
+    from sas_migrator.core.audit import load_ignored_nodes
+
+    try:
+        return load_ignored_nodes(state_dir)
+    except Exception:
+        return set()
+
+
 def _confidence_summary(state_dir: Path) -> dict:
     """Distribución de confianza de las traducciones + veredictos del
     verificador — antes se descartaban y "qué tan confiable quedó esto" no
@@ -719,6 +781,7 @@ def status(
     trace = _trace_summary(state_dir) if started else {"calls": 0, "by_task": {}}
     conf = _confidence_summary(state_dir) if started else {}
     cost = _cost_summary(state_dir) if started else {}
+    lotes = _batches_summary(state_dir) if started else {}
 
     if as_json:
         typer.echo(
@@ -739,6 +802,7 @@ def status(
                     "needs_human": [i.model_dump(mode="json") for i in items],
                     "llm": trace,
                     "cost": cost,
+                    "batches": lotes,
                     "translation": conf,
                 },
                 indent=2,
@@ -758,6 +822,23 @@ def status(
     typer.echo(f"Estado:   {result.status.value}")
     typer.echo("")
     typer.echo(render_phases(result.phase, result.completed_phases))
+
+    if lotes:
+        partes = []
+        if lotes["closed"]:
+            partes.append(f"{len(lotes['closed'])} cerrado(s)")
+        if lotes["current"]:
+            flujos = ", ".join(lotes["current"]["flows"]) or "sin flujos"
+            partes.append(f"lote {lotes['current']['number']} en curso: {flujos}")
+        if lotes["pending_flows"]:
+            nodos = sum(int(f["nodes"]) for f in lotes["pending_flows"])
+            nombres = ", ".join(str(f["label"]) for f in lotes["pending_flows"])
+            partes.append(
+                f"{len(lotes['pending_flows'])} flujo(s) pendiente(s) "
+                f"({nodos} nodos): {nombres}"
+            )
+        typer.echo("")
+        typer.echo("Lotes: " + " · ".join(partes))
 
     if result.gate_errors:
         # Los errores de gate por needs_human se colapsan a un renglón: el
@@ -836,7 +917,14 @@ def status(
         typer.echo(f"Entrevista pendiente: {card.card_id} — {card.title}{tag}")
 
     if result.status == SessionStatus.COMPLETED:
-        _next_step('sas-migrator iterate "<qué ajustar>"', "la migración base está completa.")
+        if lotes.get("pending_flows"):
+            # "Completa" es del lote, no de la migración: mandarlo a `iterate`
+            # con flujos sin traducir sería el consejo equivocado.
+            _next_step("sas-migrator resume", "abre el lote siguiente con los flujos que faltan.")
+        else:
+            _next_step(
+                'sas-migrator iterate "<qué ajustar>"', "la migración base está completa."
+            )
     elif result.status == SessionStatus.WAITING_USER:
         _next_step("sas-migrator resume", "retoma en la pregunta pendiente.")
     elif items:

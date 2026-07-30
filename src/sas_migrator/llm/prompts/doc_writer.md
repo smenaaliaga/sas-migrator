@@ -19,6 +19,12 @@ equipo que opera los notebooks.
   qué verificar tras correr, qué hacer ante fallos comunes, contactos del
   proceso pendientes de completar.
 
+Si el contexto trae `flujos_diferidos` con elementos, la migración va **por
+lotes** y esos Process Flows todavía no se tradujeron. Nómbralos en `readme`
+(qué cubre esta entrega y qué falta) y en `decisions` (diferido ≠ excluido: se
+migran en un lote posterior). Con la lista vacía, la entrega es completa y no
+hay nada que aclarar.
+
 Reglas: markdown con `#` título en cada doc; concreto y citando los datos del
 contexto (conteos, nombres reales); nada de placeholders "[completar]" salvo
 donde falte información del usuario (dilo explícitamente); sin inventar

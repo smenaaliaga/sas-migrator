@@ -1077,6 +1077,13 @@ def assemble_notebooks(
                 degraded[nid] = failure
             nodes.append(nt)
 
+        if not nodes:
+            # Ningún nodo traducido: el flujo quedó diferido a un lote
+            # posterior. Escribir el .ipynb igual dejaría un notebook de puro
+            # título y celda de configuración — un entregable vacío que aparenta
+            # trabajo hecho. El audit lo declara como diferido; acá no se emite.
+            continue
+
         # Celda de configuración: imports agregados (dedupe, primera aparición).
         imports: list[str] = list(BASELINE_IMPORTS)
         if db_bootstrap:

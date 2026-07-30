@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sas_migrator.core import batches
 from sas_migrator.core.interview._io import load_json, load_yaml
 from sas_migrator.core.models.interview import (
     CardProgress,
@@ -65,6 +66,16 @@ IMPROVEMENT_DETAIL_OPTIONS = ["Aprobar", "Rechazar"]
 CLOSURE_OPTIONS = ["Sí, proceder al plan de traducción", "No, detener aquí"]
 
 
+def _en_scope(node_id: object, scope: set[str] | None) -> bool:
+    """¿Este nodo entra en el lote actual?
+
+    ``scope=None`` es "sin lotes: todo entra" — el caso de siempre. Preguntar
+    por los librefs o las consultas de un flujo que no se va a traducir en esta
+    corrida es cobrarle al usuario tiempo por trabajo que no va a pasar.
+    """
+    return scope is None or str(node_id or "") in scope
+
+
 def _card(card_id: str, block_id: str, title: str, **kwargs) -> InterviewCard:
     return InterviewCard(
         card_id=card_id,
@@ -78,9 +89,15 @@ def _card(card_id: str, block_id: str, title: str, **kwargs) -> InterviewCard:
 
 # ── B1: confirmación de mapping ─────────────────────────────────────────────
 
-def build_mapping_card(state_dir: Path) -> InterviewCard | None:
+def build_mapping_card(
+    state_dir: Path, scope: set[str] | None = None
+) -> InterviewCard | None:
     doc = load_json(Path(state_dir) / "file_mapping.json") or {}
-    mappings = [m for m in doc.get("mappings", []) if isinstance(m, dict)]
+    mappings = [
+        m
+        for m in doc.get("mappings", [])
+        if isinstance(m, dict) and (not m.get("node_id") or _en_scope(m.get("node_id"), scope))
+    ]
     if not mappings:
         return None
 
@@ -165,6 +182,59 @@ def flow_option(flow: dict) -> str:
     return f"{label} ({flow.get('node_count', 0)} nodos) · {flow.get('pfd_id')}"
 
 
+def _flow_dependencies(state_dir: Path) -> dict[str, set[str]]:
+    """pfd_id → flujos de los que depende (aristas del DAG que cruzan flujos).
+
+    Traducir un flujo cuyas entradas las produce un flujo diferido es legítimo
+    —el SAS ya dejó esas tablas en la BD—, pero la fase 7 lo va a reportar como
+    fuente faltante. Que se vea AL ELEGIR, no tres fases después.
+    """
+    index = load_json(Path(state_dir) / "nodes_index.json") or {}
+    pfd_by_node = {
+        str(n["id"]): str(n.get("pfd_id") or "") for n in index.get("nodes", []) if n.get("id")
+    }
+    deps: dict[str, set[str]] = {}
+    fg = load_json(Path(state_dir) / "flow_graph.json") or {}
+    for edge in fg.get("edges", []):
+        origen = pfd_by_node.get(str(edge.get("source")), "")
+        destino = pfd_by_node.get(str(edge.get("target")), "")
+        if origen and destino and origen != destino:
+            deps.setdefault(destino, set()).add(origen)
+    return deps
+
+
+def _batch_question(
+    flows: list[dict], state_dir: Path, *, question_id: str, text: str
+) -> Question:
+    """La pregunta del lote: qué flujos se traducen AHORA.
+
+    Distinta de la exclusión (Q-B2-1): lo que no entra queda **diferido**, no
+    descartado, y vuelve a ofrecerse en el lote siguiente.
+    """
+    labels = {str(f.get("pfd_id")): f.get("pfd_label") or str(f.get("pfd_id")) for f in flows}
+    deps = _flow_dependencies(state_dir)
+    evidence: list[str] = []
+    for flow in flows:
+        pfd = str(flow.get("pfd_id"))
+        previos = sorted(labels[d] for d in deps.get(pfd, set()) if d in labels)
+        if previos:
+            evidence.append(f"{labels[pfd]} recibe datos de: {', '.join(previos)}")
+    if not evidence:
+        evidence.append("flow_graph.json: ningún flujo depende de otro")
+    return Question(
+        id=question_id,
+        text=text,
+        question_type=QuestionType.MULTI_CHOICE,
+        # No requerida a propósito: sin respuesta son todos, que es el
+        # comportamiento de siempre. Un guion de respuestas viejo no puede
+        # empezar a fallar por una pregunta que no existía.
+        required=False,
+        options=[flow_option(f) for f in flows],
+        recommended_default="todos",
+        evidence=evidence,
+    )
+
+
 def _orphan_nodes(state_dir: Path) -> list[str]:
     """Nodos sin ninguna arista en el DAG (candidatos a obsoletos)."""
     fg = load_json(Path(state_dir) / "flow_graph.json") or {}
@@ -177,6 +247,42 @@ def _orphan_nodes(state_dir: Path) -> list[str]:
         n["id"]
         for n in index.get("nodes", [])
         if n["id"] not in connected and not n.get("native_task")
+    )
+
+
+def build_next_batch_card(state_dir: Path) -> InterviewCard | None:
+    """Lote siguiente: el alcance ya está decidido, solo falta qué sigue ahora.
+
+    Aparece cuando ``translation_batches.yaml`` existe — es decir, cuando el
+    usuario ya eligió trabajar por lotes y cerró al menos uno.
+    """
+    doc_ignored = load_yaml(Path(state_dir) / "ignored_nodes.yaml") or {}
+    ignored = {str(n) for n in (doc_ignored.get("ignored_nodes") or [])}
+    pendientes = batches.pending_flows(state_dir, ignored=ignored)
+    if not pendientes:
+        return None
+
+    doc = batches.load(state_dir)
+    hechos = [b for b in (doc.batches if doc else []) if b.status == "closed"]
+    total_nodes = sum(int(f.get("node_count", 0)) for f in pendientes)
+    return _card(
+        "B2-scope:batch",
+        "B2-scope",
+        "Lote siguiente",
+        transition="; ".join(
+            f"lote {b.number} cerrado: {', '.join(b.labels) or len(b.pfd_ids)}" for b in hechos
+        ),
+        questions=[
+            _batch_question(
+                pendientes,
+                state_dir,
+                question_id="Q-B2-1L",
+                text=(
+                    f"Quedan {len(pendientes)} Process Flow(s) sin traducir "
+                    f"({total_nodes} nodos). ¿Cuáles entran en este lote?"
+                ),
+            )
+        ],
     )
 
 
@@ -206,8 +312,25 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
                 "flow_summary.json: resumen por flujo (tipos de nodo, "
                 "entradas y salidas)"
             ],
-        )
+        ),
     ]
+    if len(flows) > 1:
+        # Dos decisiones distintas, no una: Q-B2-1 saca un flujo de la
+        # migración PARA SIEMPRE (ignored_nodes.yaml); Q-B2-1L solo dice qué se
+        # traduce ahora. Un proyecto de 147 nodos no entra en una corrida, y
+        # "lo dejo para después" no puede costar lo mismo que "no lo quiero".
+        # Con un solo flujo no hay lote que elegir: preguntarlo sería ruido.
+        questions.append(
+            _batch_question(
+                flows,
+                state_dir,
+                question_id="Q-B2-1L",
+                text=(
+                    "De los que migramos, ¿cuáles traducimos en este primer lote? "
+                    "Los demás quedan pendientes para lotes siguientes (no se descartan)."
+                ),
+            )
+        )
     orphans = _orphan_nodes(state_dir)
     if orphans:
         questions.append(
@@ -271,7 +394,9 @@ def build_scope_exclusion_confirm_card(
     )
 
 
-def build_codeless_node_cards(state_dir: Path) -> list[InterviewCard]:
+def build_codeless_node_cards(
+    state_dir: Path, scope: set[str] | None = None
+) -> list[InterviewCard]:
     """Nodos sin código SAS extraíble — nunca se omiten en silencio.
 
     Bajo la misma pantalla conviven dos causas con recomendación OPUESTA, y
@@ -297,6 +422,7 @@ def build_codeless_node_cards(state_dir: Path) -> list[InterviewCard]:
             for n in index.get("nodes", [])
             if (n.get("native_task") or n.get("requires_manual_review"))
             and not n.get("query_preview")
+            and _en_scope(n.get("id"), scope)
         ),
         # Las nativas primero: son las que sí piden trabajo del usuario.
         key=lambda x: (not x.get("native_task"), x["id"]),
@@ -391,7 +517,7 @@ def _codeless_node_card(n: dict) -> InterviewCard:
     )
 
 
-def preview_queries(state_dir: Path) -> list[dict]:
+def preview_queries(state_dir: Path, scope: set[str] | None = None) -> list[dict]:
     """Consultas de inspección de EG, en orden estable.
 
     El selector es el flag ``query_preview`` que ya dejó el extractor (salidas
@@ -401,12 +527,18 @@ def preview_queries(state_dir: Path) -> list[dict]:
     """
     index = load_json(Path(state_dir) / "nodes_index.json") or {}
     return sorted(
-        (n for n in index.get("nodes", []) if n.get("query_preview")),
+        (
+            n
+            for n in index.get("nodes", [])
+            if n.get("query_preview") and _en_scope(n.get("id"), scope)
+        ),
         key=lambda n: n["id"],
     )
 
 
-def build_query_policy_card(state_dir: Path) -> InterviewCard | None:
+def build_query_policy_card(
+    state_dir: Path, scope: set[str] | None = None
+) -> InterviewCard | None:
     """UNA pregunta para las N consultas de inspección.
 
     Son N repeticiones de la misma decisión, sobre nodos que el extractor ya
@@ -415,7 +547,7 @@ def build_query_policy_card(state_dir: Path) -> InterviewCard | None:
     (prefijo sin confirmar) y no por cada nodo afectado. Quien igual quiera
     verlas de a una tiene la tercera opción, y ahí sí cada consulta trae su SQL.
     """
-    queries = preview_queries(state_dir)
+    queries = preview_queries(state_dir, scope)
     if not queries:
         return None
     por_flujo: dict[str, int] = {}
@@ -449,14 +581,16 @@ def build_query_policy_card(state_dir: Path) -> InterviewCard | None:
     )
 
 
-def build_query_review_cards(state_dir: Path) -> list[InterviewCard]:
+def build_query_review_cards(
+    state_dir: Path, scope: set[str] | None = None
+) -> list[InterviewCard]:
     """Una tarjeta por consulta, con su SQL — solo si el usuario pidió revisar.
 
     De a una y no las N juntas: la CLI manda las respuestas de una tarjeta
     recién cuando terminó de preguntarlas todas, así que una tarjeta con N
     preguntas convierte un Ctrl-C en la número 20 en 19 respuestas perdidas.
     """
-    queries = preview_queries(state_dir)
+    queries = preview_queries(state_dir, scope)
     total = len(queries)
     cards: list[InterviewCard] = []
     for i, n in enumerate(queries, start=1):
@@ -639,7 +773,7 @@ def build_db_step1_card(state_dir: Path) -> InterviewCard | None:
     )
 
 
-def unconfirmed_prefixes(state_dir: Path) -> list[dict]:
+def unconfirmed_prefixes(state_dir: Path, scope: set[str] | None = None) -> list[dict]:
     """Causas raíz de placement ambiguo: prefijos sin LIBNAME que los confirme.
 
     Un prefijo confirmado (source=libname_statement) NO genera tarjeta — solo
@@ -647,6 +781,12 @@ def unconfirmed_prefixes(state_dir: Path) -> list[dict]:
     """
     ev = _db_evidence(state_dir)
     causes: list[dict] = []
+
+    def _vigente(node_ids: list) -> bool:
+        # Una causa raíz cuyos nodos están todos diferidos se resuelve en el
+        # lote que los traduzca, no en este.
+        return scope is None or any(_en_scope(n, scope) for n in node_ids)
+
     for lr in ev.get("librefs", []):
         if lr.get("source") != "libname_statement":
             causes.append(
@@ -672,12 +812,16 @@ def unconfirmed_prefixes(state_dir: Path) -> list[dict]:
                 "source": "unverified",
             }
         )
-    return sorted(causes, key=lambda c: str(c["prefix"]))
+    return sorted(
+        (c for c in causes if _vigente(c["node_ids"])), key=lambda c: str(c["prefix"])
+    )
 
 
-def build_placement_resolution_cards(state_dir: Path) -> list[InterviewCard]:
+def build_placement_resolution_cards(
+    state_dir: Path, scope: set[str] | None = None
+) -> list[InterviewCard]:
     """Una tarjeta por causa raíz (prefijo sin confirmar), no por nodo."""
-    causes = unconfirmed_prefixes(state_dir)
+    causes = unconfirmed_prefixes(state_dir, scope)
     index = load_json(Path(state_dir) / "nodes_index.json") or {}
     ambiguous = [n for n in index.get("nodes", []) if n.get("placement") == "ambiguous"]
 
@@ -829,14 +973,22 @@ def _http_evidence(state_dir: Path) -> dict:
     return load_json(Path(state_dir) / "http_evidence.json") or {}
 
 
-def build_api_connection_cards(state_dir: Path) -> list[InterviewCard]:
+def build_api_connection_cards(
+    state_dir: Path, scope: set[str] | None = None
+) -> list[InterviewCard]:
     """Una tarjeta por host HTTP detectado en el SAS (causa raíz, no por nodo).
 
     Sin hosts (o sin ``http_evidence.json``) no hay tarjetas: el UX lean jamás
     pregunta sin evidencia. Las URLs dinámicas (macro vars) no generan tarjeta —
     quedan declaradas en la evidencia, nunca se adivina el host.
     """
-    hosts = _http_evidence(state_dir).get("hosts", [])
+    hosts = [
+        h
+        for h in _http_evidence(state_dir).get("hosts", [])
+        # Un host que solo aparece en flujos diferidos se decide en el lote que
+        # los traduzca: el gate 4 lo exige con el mismo criterio.
+        if scope is None or any(_en_scope(n, scope) for n in h.get("node_ids", []))
+    ]
     cards: list[InterviewCard] = []
     for i, h in enumerate(hosts, start=1):
         host = str(h.get("host"))
@@ -882,6 +1034,47 @@ def _improvements(state_dir: Path) -> list[dict]:
     return [i for i in doc.get("improvements", []) if isinstance(i, dict)]
 
 
+def decided_improvements(state_dir: Path) -> dict[str, dict]:
+    """Fichas M-xxx con decisión ya registrada, por id."""
+    doc = load_yaml(Path(state_dir) / "approved_improvements.yaml") or {}
+    return {
+        str(i.get("id")): i
+        for i in doc.get("improvements", [])
+        if isinstance(i, dict) and i.get("id")
+    }
+
+
+def improvement_in_scope(item: dict, scope: set[str] | None) -> bool:
+    """Una ficha sin nodos afectados es del proyecto: entra en cualquier lote."""
+    nodes = [str(n) for n in item.get("affected_nodes", [])]
+    return scope is None or not nodes or any(n in scope for n in nodes)
+
+
+def pending_improvements(state_dir: Path, scope: set[str] | None = None) -> list[dict]:
+    """Fichas que TOCA decidir ahora, en orden de id.
+
+    Se saltean dos grupos: las que ya tienen decisión (un lote nuevo no
+    re-pregunta lo resuelto) y las de flujos diferidos (las decide el lote que
+    los traduzca — ``apply`` las deja ``postponed`` con motivo, no en silencio).
+    Una postergación por diferimiento SÍ vuelve cuando su flujo entra al lote.
+    """
+    # Sin lotes se preguntan todas, como siempre: la entrevista es la única
+    # fuente y un `approved_improvements.yaml` de una corrida anterior no puede
+    # decidir por el usuario.
+    ya = decided_improvements(state_dir) if batches.load(state_dir) is not None else {}
+    pendientes: list[dict] = []
+    for item in sorted(_improvements(state_dir), key=lambda i: str(i.get("id"))):
+        en_lote = improvement_in_scope(item, scope)
+        previa = ya.get(str(item.get("id")))
+        if previa is not None and not (
+            str(previa.get("postponed_reason") or "") == batches.DEFERRED_BATCH and en_lote
+        ):
+            continue
+        if en_lote:
+            pendientes.append(item)
+    return pendientes
+
+
 def _improvement_question(item: dict, *, detail: bool) -> Question:
     imp_id = str(item.get("id"))
     evidence = [
@@ -906,10 +1099,12 @@ def _improvement_question(item: dict, *, detail: bool) -> Question:
     )
 
 
-def build_improvement_cards(state_dir: Path) -> list[InterviewCard]:
+def build_improvement_cards(
+    state_dir: Path, scope: set[str] | None = None
+) -> list[InterviewCard]:
     """Una tarjeta por ficha M-xxx, en orden de id. `postponed` no es opción:
     solo se registra si el usuario lo pide en texto libre."""
-    items = sorted(_improvements(state_dir), key=lambda i: str(i.get("id")))
+    items = pending_improvements(state_dir, scope)
     cards = []
     for i, item in enumerate(items, start=1):
         imp_id = str(item.get("id"))

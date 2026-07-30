@@ -134,6 +134,9 @@ class NodeTranslationAuditSummary(BaseModel):
     nodes_total: int = 0
     nodes_in_scope: int = 0
     ignored_count: int = 0
+    # Nodos de flujos que el lote actual no traduce. Se cuentan aparte de los
+    # ignorados: son trabajo pendiente, no trabajo descartado.
+    deferred_count: int = 0
     mappings_total: int = 0
     missing_mapping_count: int = 0
     extra_mapping_count: int = 0
@@ -148,4 +151,6 @@ class NodeTranslationAuditReport(BaseModel):
 
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     summary: NodeTranslationAuditSummary
+    ignored_nodes: list[str] = Field(default_factory=list)
+    deferred_nodes: list[str] = Field(default_factory=list)
     issues: list[NodeTranslationAuditIssue] = Field(default_factory=list)

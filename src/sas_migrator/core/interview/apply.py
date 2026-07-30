@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from sas_migrator.core import batches
 from sas_migrator.core.interview import post_analysis
 from sas_migrator.core.interview._io import (
     atomic_write_json,
@@ -116,7 +117,9 @@ def parse_renames(free_text: str) -> dict[str, str]:
     return {m.group(1).upper(): m.group(2).upper() for m in _RENAME.finditer(free_text)}
 
 
-def _scope_decisions(state_dir: Path, collected: Collected) -> tuple[set[str], dict[str, str]]:
+def _scope_decisions(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None
+) -> tuple[set[str], dict[str, str]]:
     """(nodos ignorados, translation_notes por nodo) desde las tarjetas B2."""
     ignored: set[str] = set()
     notes: dict[str, str] = {}
@@ -137,7 +140,9 @@ def _scope_decisions(state_dir: Path, collected: Collected) -> tuple[set[str], d
             # Política sobre TODAS las consultas de inspección. "Revisar una
             # por una" no decide nada acá: deciden las tarjetas B2-scope:query.
             if _value_of(ans, "Q-B2-4Q") == "Excluir todas":
-                ignored.update(n["id"] for n in post_analysis.preview_queries(state_dir))
+                # "Todas" son las que se le mostraron: las del lote. Las de un
+                # flujo diferido no las decidió — se le preguntan cuando entre.
+                ignored.update(n["id"] for n in post_analysis.preview_queries(state_dir, scope))
         elif card.card_id.startswith("B2-scope:query:"):
             nid = card.card_id.removeprefix("B2-scope:query:")
             if _value_of(ans, f"Q-B2-4-{nid}") == "Descartar":
@@ -158,6 +163,49 @@ def _scope_decisions(state_dir: Path, collected: Collected) -> tuple[set[str], d
                         ans.free_text.strip() or "(a traducir a mano; sin descripción)"
                     )
     return ignored, notes
+
+
+def _batch_flows(state_dir: Path, collected: Collected) -> list[dict] | None:
+    """Flujos elegidos para el lote actual (Q-B2-1L), o None si van todos.
+
+    None ⇒ no se escribe ``translation_batches.yaml`` y el pipeline se comporta
+    como siempre: sin lotes, todo el alcance se traduce de una.
+    """
+    for card, ans in collected:
+        if card.card_id not in ("B2-scope:flows", "B2-scope:batch"):
+            continue
+        seleccion = (_value_of(ans, "Q-B2-1L") or "").strip()
+        if not seleccion or seleccion.lower() == "todos":
+            # En "B2-scope:batch" el usuario ya está trabajando por lotes:
+            # "todos" significa "lo que queda entra en este lote", no "sin lotes".
+            if card.card_id == "B2-scope:batch":
+                return batches.pending_flows(state_dir)
+            return None
+        elegidas = {p.strip() for p in seleccion.split(";") if p.strip()}
+        candidatos = (
+            batches.pending_flows(state_dir)
+            if card.card_id == "B2-scope:batch"
+            else batches.migratable_flows(state_dir)
+        )
+        return [f for f in candidatos if post_analysis.flow_option(f) in elegidas]
+    return None
+
+
+def _apply_batch_decision(
+    state_dir: Path, elegidos: list[dict] | None, ignored: set[str]
+) -> None:
+    if elegidos is None:
+        return
+    # Un flujo excluido en Q-B2-1 no puede entrar al lote por Q-B2-1L: las dos
+    # preguntas se responden juntas y la exclusión manda.
+    con_trabajo = [
+        f for f in elegidos if {str(n) for n in f.get("node_ids", [])} - ignored
+    ]
+    batches.open_next(
+        state_dir,
+        [str(f.get("pfd_id")) for f in con_trabajo],
+        [str(f.get("pfd_label") or f.get("pfd_id")) for f in con_trabajo],
+    )
 
 
 def _improvement_decisions(collected: Collected) -> dict[str, tuple[str, str]]:
@@ -413,7 +461,18 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     )
 
     # 2. Alcance → ignored_nodes.yaml + translation_notes.
-    ignored, notes = _scope_decisions(state_dir, collected)
+    lote = _batch_flows(state_dir, collected)
+    scope_lote = (
+        None if lote is None else {str(n) for f in lote for n in f.get("node_ids", [])}
+    )
+    ignored, notes = _scope_decisions(state_dir, collected, scope_lote)
+    if batches.load(state_dir) is not None:
+        # Lote ≥2: las tarjetas de alcance ya no se presentan, así que
+        # `collected` no las trae y reescribir el archivo de cero borraría las
+        # exclusiones del lote anterior — el plan cambiaría y con él la
+        # numeración NB-NN de los notebooks ya entregados.
+        previos = load_yaml(state_dir / "ignored_nodes.yaml") or {}
+        ignored |= {str(n) for n in (previos.get("ignored_nodes") or [])}
     atomic_write_yaml(state_dir / "ignored_nodes.yaml", {"ignored_nodes": sorted(ignored)})
     for nid, note in sorted(notes.items()):
         node_path = state_dir / "nodes" / f"{nid}.json"
@@ -422,18 +481,43 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
             node["translation_notes"] = note
             dump_node(node_path, node)
 
+    # 2b. Lote de traducción → translation_batches.yaml (solo si eligió algunos).
+    _apply_batch_decision(state_dir, lote, ignored)
+
     # 3. Mejoras → approved_improvements.yaml (toda M-xxx con decisión).
     decisions = _improvement_decisions(collected)
     proposed = load_yaml(state_dir / "improvements_proposed.yaml") or {}
+    # El lote acota qué fichas se preguntan; las demás no pueden quedar sin
+    # registro (el gate 4 las exige todas decididas) ni fingirse decididas.
+    scope = batches.in_scope_node_ids(state_dir)
+    # Solo con lotes se arrastra lo decidido antes: sin ellos la entrevista es
+    # la única fuente, y un archivo viejo no puede tapar una ficha sin decidir.
+    previas = post_analysis.decided_improvements(state_dir) if scope is not None else {}
     decided = []
     for item in proposed.get("improvements", []):
         item = dict(item)
         imp_id = str(item.get("id"))
         if imp_id not in decisions:
+            previa = previas.get(imp_id)
+            if previa is not None and str(
+                previa.get("postponed_reason") or ""
+            ) != batches.DEFERRED_BATCH:
+                decided.append(dict(previa))  # decidida en un lote anterior
+                continue
+            if not post_analysis.improvement_in_scope(item, scope):
+                item["status"] = "postponed"
+                item["postponed_reason"] = batches.DEFERRED_BATCH
+                item["user_comment"] = (
+                    "sus nodos están en flujos que este lote no traduce; se vuelve a "
+                    "preguntar cuando entren"
+                )
+                decided.append(item)
+                continue
             raise ValueError(f"la ficha {imp_id} quedó sin decisión — la entrevista no cerró")
         status, comment = decisions[imp_id]
         item["status"] = status
         item["user_comment"] = comment
+        item["postponed_reason"] = ""
         decided.append(item)
     atomic_write_yaml(state_dir / "approved_improvements.yaml", {"improvements": decided})
 

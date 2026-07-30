@@ -106,12 +106,29 @@ class MigrationSession:
         nada.
         """
         snapshot = self.graph.get_state(self._config())
-        gate = (snapshot.values or {}).get("last_gate") or {}
+        values = snapshot.values or {}
+        gate = values.get("last_gate") or {}
         terminal = not (snapshot.next or ()) and not snapshot.tasks
         if terminal and gate.get("passed") is False:
             return self.retry_gate()
+        if terminal and self.pending_batch_flows():
+            # El lote cerró bien y quedan flujos: "continuar" es abrir el lote
+            # siguiente. Se rebobina a la fase 4 —donde se elige el lote— en vez
+            # de agregarle un ciclo a la topología del grafo.
+            return self.rewind_to_phase(4)
         result = self.graph.invoke(None, self._config())
         return self._to_result(result)
+
+    def pending_batch_flows(self) -> list[dict]:
+        """Process Flows que ningún lote tomó todavía (vacío si no hay lotes)."""
+        from sas_migrator.core import batches
+        from sas_migrator.core.audit import load_ignored_nodes
+
+        state_dir = self.workspace / "state"
+        try:
+            return batches.pending_flows(state_dir, ignored=load_ignored_nodes(state_dir))
+        except Exception:
+            return []
 
     def retry_gate(self) -> SessionResult:
         """Re-evalúa el gate que bloqueó y, si pasa, la corrida sigue.

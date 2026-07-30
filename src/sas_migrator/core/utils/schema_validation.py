@@ -347,6 +347,20 @@ def _phase3_errors(state_path: Path) -> list[str]:
     return []
 
 
+def _batch_scope(state_path: Path) -> set[str] | None:
+    """Nodos del lote en curso, o None si el workspace no usa lotes.
+
+    Un gate no puede crashear: si el archivo de lotes está corrupto se degrada
+    a "sin lotes" y el error lo reporta la fase, que sí puede fallar fuerte.
+    """
+    from sas_migrator.core import batches
+
+    try:
+        return batches.in_scope_node_ids(state_path)
+    except Exception:
+        return None
+
+
 def _phase4_errors(state_path: Path) -> list[str]:
     """Gate 4: alcance registrado y toda mejora M-xxx con decisión explícita."""
     errors: list[str] = []
@@ -355,6 +369,15 @@ def _phase4_errors(state_path: Path) -> list[str]:
         errors.append(
             "Missing artifact: ignored_nodes.yaml (lista vacía si no se excluyó nada)"
         )
+
+    from sas_migrator.core import batches
+
+    try:
+        batches.load(state_path)
+    except Exception as exc:
+        # El scope de las fases 6-8 sale de acá: ilegible se declara y bloquea,
+        # nunca se degrada a "traducilo todo" sin avisar.
+        errors.append(f"translation_batches.yaml ilegible: {exc}")
 
     proposed = _load_any(state_path / "improvements_proposed.yaml")
     proposed_items = (
@@ -395,10 +418,16 @@ def _phase4_api_errors(state_path: Path) -> list[str]:
     tarjeta B4c no se bloquean retroactivamente.
     """
     evidence = _load_any(state_path / "http_evidence.json")
+    # Un host que solo aparece en flujos diferidos no se preguntó todavía: la
+    # tarjeta B4c se construye con el mismo criterio, y el gate no puede exigir
+    # una decisión que la entrevista no ofreció.
+    scope = _batch_scope(state_path)
     hosts = {
         str(h.get("host", "")).strip().lower()
         for h in (evidence or {}).get("hosts", [])
-        if isinstance(h, dict) and h.get("host")
+        if isinstance(h, dict)
+        and h.get("host")
+        and (scope is None or any(str(n) in scope for n in h.get("node_ids", [])))
     }
     if not hosts:
         return []

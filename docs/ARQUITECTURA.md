@@ -226,6 +226,7 @@ notebook entero) · `strategy_mismatch`.
 
 | Archivo | Qué hace |
 |---|---|
+| `batches.py` | Loader único de `state/translation_batches.yaml` (traducción por lotes). Un lote es un subconjunto de Process Flows que se traduce, valida y documenta ahora; el resto queda diferido. `current_pfd_ids` (lote abierto), `in_scope_pfd_ids` (cerrados ∪ abierto), `out_of_scope_node_ids` (diferidos), `pending_flows`, `open_next`/`close_current`. **Sin el archivo devuelve `None` = "todo en scope"**: es lo que deja intactos los workspaces previos, el stub mode y los golden. Un archivo corrupto levanta `BatchesError` — degradar a "traducilo todo" sería justo lo contrario de lo pedido. |
 | `utils/fsio.py` | Lectura tolerante + **escritura atómica** (temp en el mismo directorio + `os.replace`) — única implementación; un test grepea que no reaparezcan copias. |
 | `utils/needs_human.py` | La cola: upsert por clave natural `(phase, task, node_id, reason)` sobre no-resueltos, IDs `NH-{max+1}`, lock de proceso. |
 | `utils/schema_validation.py` | `check_gate(fase, state)`: valida artefactos contra los JSON Schemas del paquete + chequeos de sustancia + bloqueo por needs_human. JSON corrupto = gate bloqueado con motivo, no traceback. |

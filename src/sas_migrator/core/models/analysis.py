@@ -13,7 +13,8 @@ class NodeReview(BaseModel):
     """Estado de revisión de un nodo en el ledger nodo-por-nodo de Fase 2."""
 
     node_id: str
-    batch: str = ""  # pfd_id del Process Flow (lote de invocación)
+    batch: str = ""  # pfd_id del Process Flow (lote de invocación del analista)
+    batch_label: str = ""  # nombre del flujo en EG — el pfd_id solo no dice nada
     status: str = "pending"  # pending | reviewed
     note: str = ""  # 1 línea del code-analyst: propósito + riesgo de traducción
     reviewed_at: datetime | None = None
@@ -101,6 +102,10 @@ class Improvement(BaseModel):
     affected_nodes: list[str] = Field(default_factory=list)
     status: ImprovementStatus = ImprovementStatus.PROPOSED
     user_comment: str = ""
+    # Por qué quedó postergada, cuando no la postergó el usuario. Hoy vale
+    # ``deferred_batch``: sus nodos están en flujos que este lote no traduce,
+    # así que la ficha se vuelve a preguntar en el lote que sí los tome.
+    postponed_reason: str = ""
 
 
 # ── Resolución de placement (entrevista B4b, Etapa 3) ───────────────────────

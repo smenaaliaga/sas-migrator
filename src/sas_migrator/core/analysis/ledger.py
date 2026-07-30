@@ -74,6 +74,7 @@ def cmd_init(state_dir: Path, *, quiet: bool = False) -> int:
             {
                 "node_id": node_id,
                 "batch": n.get("pfd_id", "") or "",
+                "batch_label": n.get("pfd_label", "") or "",
                 "status": prior.get("status", "pending"),
                 "note": prior.get("note", ""),
                 "reviewed_at": prior.get("reviewed_at"),
@@ -151,7 +152,9 @@ def cmd_status(state_dir: Path) -> int:
     pending_by_batch: dict[str, list[str]] = {}
     for n in ledger.get("nodes", []):
         if n.get("status") != "reviewed":
-            pending_by_batch.setdefault(n.get("batch", "") or "(sin flujo)", []).append(n["node_id"])
+            # Clave legible: el pfd_id solo obliga a cruzar con nodes_index.
+            flujo = n.get("batch_label") or n.get("batch") or "(sin flujo)"
+            pending_by_batch.setdefault(flujo, []).append(n["node_id"])
     print(
         json.dumps(
             {

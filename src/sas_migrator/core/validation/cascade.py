@@ -66,13 +66,27 @@ def load_connections(state_dir: Path) -> list[dict]:
 
 
 def load_target_tables(state_dir: Path) -> list[str]:
-    """Extract all output tables from the translation plan."""
+    """Tablas destino del plan que este lote ya produjo.
+
+    El plan es el universo completo, pero un flujo diferido no escribió su
+    tabla: compararla contra la referencia SAS daría FAIL por trabajo que
+    todavía no se hizo. El scope son los lotes cerrados MÁS el abierto — un
+    lote nuevo revalida lo anterior en vez de olvidarlo. Sin lotes, todo.
+    """
+    from sas_migrator.core import batches
+
     path = state_dir / "translation_plan.json"
     if not path.exists():
         return []
     plan = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        scope = batches.in_scope_pfd_ids(state_dir)
+    except Exception:
+        scope = None
     tables: list[str] = []
     for target in plan.get("targets", []):
+        if scope is not None and str(target.get("pfd_id") or "") not in scope:
+            continue
         for t in target.get("output_tables", []) or []:
             # Normalize "LIB.TABLE" → "TABLE"
             tables.append(t.split(".")[-1].upper())

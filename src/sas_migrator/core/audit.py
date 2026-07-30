@@ -4,7 +4,10 @@
 This script checks:
 1) Structural coverage: every non-ignored node has a mapping, notebook exists,
    cell exists. Nodes excluded by the user (state/ignored_nodes.yaml or
-   translation_plan.ignored_nodes) are reported but never block coverage.
+   translation_plan.ignored_nodes) are reported but never block coverage, y lo
+   mismo vale para los diferidos a un lote posterior
+   (state/translation_batches.yaml) — con su propia sección, porque "no lo
+   quiero" y "todavía no" no son lo mismo.
 2) Traceability anchors: notebook contains node label or homolog marker.
 3) Semantic heuristics for high-risk constructs (e.g. PROC HTTP). Los valores
    contra los que se compara se infieren del propio SAS — el host del URL= y la
@@ -30,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sas_migrator.core import batches
 from sas_migrator.core.http_evidence import extract_http_hosts  # noqa: F401  (re-export histórico)
 from sas_migrator.core.models.validation import NodeTranslationIssueCategory as Cat
 from sas_migrator.core.parser.tokenizer import mask_comments
@@ -381,10 +385,17 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     issues: list[Issue] = []
 
     # Los nodos ignorados por el usuario (entrevista B2) no exigen mapping,
-    # pero se listan en el reporte para auditoría humana.
+    # pero se listan en el reporte para auditoría humana. Los diferidos a un
+    # lote posterior tampoco lo exigen — y son otra cosa: el usuario los quiere
+    # migrados, solo que todavía no. Cada grupo con su nombre; ninguno en
+    # silencio.
     ignored_present = sorted(ignored & set(node_by_id))
+    deferred_present = sorted(
+        (batches.out_of_scope_node_ids(state_dir) & set(node_by_id)) - ignored
+    )
+    fuera = ignored | set(deferred_present)
     missing_mapping = sorted(
-        [nid for nid in node_by_id if nid not in map_by_id and nid not in ignored]
+        [nid for nid in node_by_id if nid not in map_by_id and nid not in fuera]
     )
     extra_mapping = sorted([nid for nid in map_by_id if nid not in node_by_id])
 
@@ -830,8 +841,9 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         "generated_at": datetime.now(UTC).isoformat(),
         "summary": {
             "nodes_total": len(node_by_id),
-            "nodes_in_scope": len(node_by_id) - len(ignored_present),
+            "nodes_in_scope": len(node_by_id) - len(ignored_present) - len(deferred_present),
             "ignored_count": len(ignored_present),
+            "deferred_count": len(deferred_present),
             "mappings_total": len(map_by_id),
             "missing_mapping_count": len(missing_mapping),
             "extra_mapping_count": len(extra_mapping),
@@ -839,6 +851,7 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             "issues_by_severity": sev_counts,
         },
         "ignored_nodes": ignored_present,
+        "deferred_nodes": deferred_present,
         "issues": [asdict(i) for i in issues],
     }
 
@@ -853,7 +866,10 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     lines.append("")
     s = report["summary"]
     lines.append(f"- Nodes total: {s['nodes_total']}")
-    lines.append(f"- Nodes in scope: {s['nodes_in_scope']} (ignored by user: {s['ignored_count']})")
+    lines.append(
+        f"- Nodes in scope: {s['nodes_in_scope']} (ignored by user: {s['ignored_count']}, "
+        f"deferred to a later batch: {s['deferred_count']})"
+    )
     lines.append(f"- Mappings total: {s['mappings_total']}")
     lines.append(f"- Missing mapping: {s['missing_mapping_count']}")
     lines.append(f"- Extra mapping: {s['extra_mapping_count']}")
@@ -868,6 +884,17 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         for nid in ignored_present:
             label = node_by_id.get(nid, {}).get("label", "")
             lines.append(f"- {nid} ({label})")
+        lines.append("")
+    if deferred_present:
+        # No es lo mismo que ignorado: estos nodos SE VAN a migrar, en otro
+        # lote. Sin esta sección, "falta el 60% de los nodos" se leería como
+        # una migración incompleta en vez de una en curso.
+        lines.append("## Deferred nodes (flujos que este lote no traduce todavía)")
+        lines.append("")
+        for nid in deferred_present:
+            n = node_by_id.get(nid, {})
+            flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+            lines.append(f"- {nid} ({n.get('label', '')}) — flujo {flujo}")
         lines.append("")
     lines.append(_issue_list_to_md(issues))
 

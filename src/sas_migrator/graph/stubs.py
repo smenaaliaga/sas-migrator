@@ -88,8 +88,10 @@ def stub_analysis_reviews(state_dir: Path) -> None:
     reviews_dir = state_dir / "analysis_reviews"
     reviews_dir.mkdir(exist_ok=True)
     by_pfd: dict[str, list[dict]] = {}
+    labels: dict[str, str] = {}
     for n in nodes:
         pfd = str(n.get("pfd_id") or "sin_pfd")
+        labels.setdefault(pfd, str(n.get("pfd_label") or pfd))
         by_pfd.setdefault(pfd, []).append(
             {
                 "node_id": n["id"],
@@ -101,7 +103,10 @@ def stub_analysis_reviews(state_dir: Path) -> None:
             }
         )
     for pfd, items in by_pfd.items():
-        _dump_json(reviews_dir / f"{pfd}.json", {"pfd_id": pfd, "reviews": items})
+        _dump_json(
+            reviews_dir / f"{pfd}.json",
+            {"pfd_id": pfd, "pfd_label": labels[pfd], "reviews": items},
+        )
 
     # Descripciones de negocio por flujo migrable.
     summary_path = state_dir / "flow_summary.json"
