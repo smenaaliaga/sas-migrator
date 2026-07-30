@@ -185,10 +185,10 @@ def test_status_muestra_lotes_y_pendientes(ws: Path, tmp_path: Path) -> None:
     assert [f["label"] for f in lotes["pending_flows"]] == ["Flujo Secundario"]
 
 
-def test_un_typo_en_la_pregunta_del_lote_no_borra_el_alcance(ws: Path, monkeypatch) -> None:
-    """El caso real: `Q-B2-1` y `Q-B2-1L` son dos listas largas en la misma
-    tarjeta. Escribir mal el lote rechaza la tarjeta entera, y re-preguntarla
-    entera hacía retipear el alcance que ya estaba bien."""
+def test_un_typo_en_la_pregunta_del_lote_no_rehace_la_tarjeta(ws: Path, monkeypatch) -> None:
+    """Escribir mal el lote rechaza la tarjeta entera; re-preguntarla entera
+    hacía volver a contestar lo que ya estaba bien — y la pregunta del lote es
+    una lista larga, la más fácil de tipear mal."""
     preguntadas: list[str] = []
 
     def _prompt(text, *args, **kwargs):
@@ -205,8 +205,7 @@ def test_un_typo_en_la_pregunta_del_lote_no_borra_el_alcance(ws: Path, monkeypat
     assert result.exit_code == 0, result.output
 
     assert preguntadas.count("Q-B2-1L") == 2, "la culpable sí se re-pregunta"
-    assert preguntadas.count("Q-B2-1") == 1, "el alcance ya era válido: no se retipea"
-    assert preguntadas.count("Q-B2-3") == 1
+    assert preguntadas.count("Q-B2-3") == 1, "lo que ya era válido no se retipea"
 
     # Y el número resolvió al flujo de verdad: un lote con PFD-1 y nada más.
     doc = batches.load(ws / "state")

@@ -154,11 +154,6 @@ def test_snapshot_phase5_plan_approval(synthetic_state, snapshot) -> None:
 
 # ── Guion con ramas ─────────────────────────────────────────────────────────
 
-def test_snapshot_phase4_scope_exclusion_confirm(synthetic_state, snapshot) -> None:
-    card = post_analysis.build_scope_exclusion_confirm_card(synthetic_state, ["PFD-1"])
-    snapshot("phase4_scope_exclusion_confirm", _dump(card))
-
-
 def test_snapshot_phase4_query_review(queries_state, snapshot) -> None:
     """La rama de "Revisar una por una": una tarjeta por consulta, con su SQL."""
     cards = post_analysis.build_query_review_cards(queries_state)

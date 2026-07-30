@@ -123,17 +123,12 @@ def _scope_decisions(
     """(nodos ignorados, translation_notes por nodo) desde las tarjetas B2."""
     ignored: set[str] = set()
     notes: dict[str, str] = {}
-    summary = load_json(state_dir / "flow_summary.json") or {}
-    flows = [f for f in summary.get("flows", []) if f.get("migratable_candidate")]
 
     for card, ans in collected:
         if card.card_id == "B2-scope:flows":
-            selection = _value_of(ans, "Q-B2-1")
-            if selection and selection.strip().lower() != "todos":
-                chosen = {p.strip() for p in selection.split(";") if p.strip()}
-                for flow in flows:
-                    if post_analysis.flow_option(flow) not in chosen:
-                        ignored.update(flow.get("node_ids", []))
+            # Elegir flujos ya NO excluye: lo no elegido va al lote siguiente
+            # (Q-B2-1L → _batch_flows). Acá solo quedan exclusiones de NODO,
+            # que son las que el usuario declara una por una.
             if _value_of(ans, "Q-B2-2") == "Excluirlos":
                 ignored.update(post_analysis._orphan_nodes(state_dir))
         elif card.card_id == "B2-scope:queries":
@@ -196,8 +191,8 @@ def _apply_batch_decision(
 ) -> None:
     if elegidos is None:
         return
-    # Un flujo excluido en Q-B2-1 no puede entrar al lote por Q-B2-1L: las dos
-    # preguntas se responden juntas y la exclusión manda.
+    # Un flujo cuyos nodos quedaron todos excluidos (Q-B2-2/Q-B2-3, o nodos sin
+    # código) no abre lote: no hay nada que traducir en él.
     con_trabajo = [
         f for f in elegidos if {str(n) for n in f.get("node_ids", [])} - ignored
     ]

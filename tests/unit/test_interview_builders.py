@@ -107,9 +107,47 @@ def test_no_migratable_flows_no_scope_card(tmp_path: Path) -> None:
     assert post_analysis.build_scope_flows_card(state) is None
 
 
-def test_exclusion_confirm_only_when_something_excluded(tmp_path: Path) -> None:
-    state = _state(tmp_path, flow_summary={"flows": []})
-    assert post_analysis.build_scope_exclusion_confirm_card(state, []) is None
+def test_elegir_flujos_nunca_excluye(tmp_path: Path) -> None:
+    """Una sola pregunta de flujos, y es la del lote: lo que no entra queda
+    pendiente. Convivían dos listas idénticas —una descartaba para siempre, la
+    otra solo postergaba— y en pantalla eran indistinguibles."""
+    state = _state(
+        tmp_path,
+        flow_summary={
+            "flows": [
+                {"pfd_id": "PFD-1", "pfd_label": "Uno", "node_count": 3,
+                 "node_ids": ["A"], "migratable_candidate": True},
+                {"pfd_id": "PFD-2", "pfd_label": "Dos", "node_count": 4,
+                 "node_ids": ["B"], "migratable_candidate": True},
+            ]
+        },
+        flow_graph={"edges": []},
+        nodes_index={"nodes": []},
+    )
+    card = post_analysis.build_scope_flows_card(state)
+    assert card is not None
+    ids = [q.id for q in card.questions]
+    assert ids == ["Q-B2-1L", "Q-B2-3"], "Q-B2-1 (exclusión definitiva) ya no existe"
+    lote = card.questions[0]
+    assert "quedan pendientes" in lote.text
+    assert lote.options == ["Uno (3 nodos) · PFD-1", "Dos (4 nodos) · PFD-2"]
+
+
+def test_un_solo_flujo_no_pregunta_por_lote(tmp_path: Path) -> None:
+    """Sin nada que repartir, la pregunta del lote es ruido."""
+    state = _state(
+        tmp_path,
+        flow_summary={
+            "flows": [
+                {"pfd_id": "PFD-1", "pfd_label": "Uno", "node_count": 3,
+                 "node_ids": ["A"], "migratable_candidate": True}
+            ]
+        },
+        flow_graph={"edges": []},
+        nodes_index={"nodes": []},
+    )
+    card = post_analysis.build_scope_flows_card(state)
+    assert [q.id for q in card.questions] == ["Q-B2-3"]
 
 
 def test_low_confidence_mapping_becomes_pending_question(tmp_path: Path) -> None:

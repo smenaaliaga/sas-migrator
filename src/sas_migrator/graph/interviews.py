@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from sas_migrator.core import batches
 from sas_migrator.core.interview import apply, initial, plan_approval, post_analysis
-from sas_migrator.core.interview.validate import MULTI_ALL, AnswerError, validate_answers
+from sas_migrator.core.interview.validate import AnswerError, validate_answers
 from sas_migrator.core.models.interview import Answer, CardAnswers, InterviewCard
 
 Collected = list[tuple[InterviewCard, CardAnswers]]
@@ -90,30 +90,11 @@ def _ask_scope_flows(state_dir: Path, collected: Collected) -> None:
     card = post_analysis.build_scope_flows_card(state_dir)
     if card is None:
         return
-    while True:
-        ans = ask(card)
-        selection = _value_of(ans, "Q-B2-1")
-        excluded: list[str] = []
-        if selection and selection.strip().lower() != MULTI_ALL:
-            chosen = {p.strip() for p in selection.split(";") if p.strip()}
-            flows = (
-                post_analysis.load_json(Path(state_dir) / "flow_summary.json") or {}
-            ).get("flows", [])
-            excluded = [
-                str(f.get("pfd_id"))
-                for f in flows
-                if f.get("migratable_candidate") and post_analysis.flow_option(f) not in chosen
-            ]
-        if not excluded:
-            collected.append((card, ans))
-            return
-        confirm = post_analysis.build_scope_exclusion_confirm_card(state_dir, excluded)
-        confirm_ans = ask(confirm)
-        if _value_of(confirm_ans, "Q-B2-1b") == "Confirmar exclusión":
-            collected.append((card, ans))
-            collected.append((confirm, confirm_ans))
-            return
-        # "No, volver a elegir" → re-presentar la selección de flujos.
+    # Un interrupt y se acabó. Antes había una tarjeta de confirmación detrás,
+    # porque elegir flujos podía excluirlos del proyecto para siempre; ahora lo
+    # no elegido queda diferido y `resume` lo vuelve a ofrecer. No hay nada
+    # irreversible que confirmar.
+    collected.append((card, ask(card)))
 
 
 def _ask_query_block(

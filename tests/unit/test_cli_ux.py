@@ -352,8 +352,8 @@ def test_version() -> None:
 # ── Reintento tras una respuesta inválida ────────────────────────────────────
 #
 # Una tarjeta rechazada vuelve entera. Si el cliente la re-pregunta entera, un
-# typo en la pregunta 2 obliga a retipear la 1 y la 3 — y en `B2-scope:flows`
-# esas son dos listas de 16 opciones con ids de EG adentro.
+# typo en la pregunta 1 obliga a retipear las demás — y en `B2-scope:flows` esa
+# primera es una lista de 16 opciones con ids de EG adentro.
 
 OPCIONES = ["Flujo A (3 nodos) · PFD-1", "Flujo B (9 nodos) · PFD-2"]
 
@@ -366,10 +366,10 @@ def _tarjeta(**extra) -> dict:
         "validation_error": None,
         "invalid_question_id": "",
         "questions": [
-            {"id": "Q-B2-1", "text": "¿Cuáles migramos?", "question_type": "multi_choice",
-             "options": OPCIONES, "recommended_default": "todos"},
             {"id": "Q-B2-1L", "text": "¿Cuáles en este lote?", "question_type": "multi_choice",
              "options": OPCIONES, "recommended_default": "todos"},
+            {"id": "Q-B2-2", "text": "¿Excluimos los huérfanos?", "question_type": "approval",
+             "options": ["Excluirlos", "Mantenerlos"], "recommended_default": "Excluirlos"},
             {"id": "Q-B2-3", "text": "¿Algún nodo sin uso?", "question_type": "free_text",
              "options": [], "recommended_default": "no"},
         ],
@@ -397,8 +397,8 @@ def test_reintento_conserva_lo_ya_valido_y_re_pregunta_solo_la_culpable(monkeypa
     previo = {
         "card_id": "B2-scope:flows",
         "answers": [
-            {"question_id": "Q-B2-1", "value": "todos"},
             {"question_id": "Q-B2-1L", "value": "solo 2"},
+            {"question_id": "Q-B2-2", "value": "Excluirlos"},
             {"question_id": "Q-B2-3", "value": "no"},
         ],
         "free_text": "el flujo B lo corre otro equipo",
@@ -413,7 +413,9 @@ def test_reintento_conserva_lo_ya_valido_y_re_pregunta_solo_la_culpable(monkeypa
 
     assert preguntadas == ["Q-B2-1L"], "las otras dos ya eran válidas: no se re-preguntan"
     valores = {a["question_id"]: a["value"] for a in payload["answers"]}
-    assert valores == {"Q-B2-1": "todos", "Q-B2-1L": OPCIONES[1], "Q-B2-3": "no"}
+    assert valores == {
+        "Q-B2-1L": OPCIONES[1], "Q-B2-2": "Excluirlos", "Q-B2-3": "no",
+    }
     # La contrapropuesta viajaba con el intento rechazado; perderla sería
     # perder lo único que el usuario escribió con sus palabras.
     assert "otro equipo" in payload["free_text"]
@@ -427,14 +429,14 @@ def test_reintento_sin_culpable_identificado_re_pregunta_todo(monkeypatch) -> No
 
     previo = {
         "card_id": "B2-scope:flows",
-        "answers": [{"question_id": "Q-B2-1", "value": "todos"}],
+        "answers": [{"question_id": "Q-B2-1L", "value": "todos"}],
         "free_text": "",
     }
-    card = _tarjeta(validation_error="faltan respuestas requeridas: Q-B2-1")
+    card = _tarjeta(validation_error="faltan respuestas requeridas: Q-B2-2")
     preguntadas = _respondedor(monkeypatch, {})
 
     _prompt_card(card, previous=previo)
-    assert preguntadas == ["Q-B2-1", "Q-B2-1L", "Q-B2-3"]
+    assert preguntadas == ["Q-B2-1L", "Q-B2-2", "Q-B2-3"]
 
 
 def test_multi_choice_acepta_varios_numeros(monkeypatch) -> None:
@@ -457,11 +459,11 @@ def test_retencion_no_cruza_tarjetas() -> None:
     from sas_migrator.cli.render import retained_answers
 
     card = _tarjeta(invalid_question_id="Q-B2-1L")
-    otra = {"card_id": "B1-initial", "answers": [{"question_id": "Q-B2-1", "value": "todos"}]}
+    otra = {"card_id": "B1-initial", "answers": [{"question_id": "Q-B2-2", "value": "x"}]}
     assert retained_answers(card, otra) == []
     # Y una culpable que no está en la tarjeta no puede dejar el reintento sin
     # preguntas: sería re-enviar el mismo payload rechazado para siempre.
     huerfana = _tarjeta(invalid_question_id="Q-999")
     previo = {"card_id": "B2-scope:flows",
-              "answers": [{"question_id": "Q-B2-1", "value": "todos"}]}
+              "answers": [{"question_id": "Q-B2-2", "value": "Excluirlos"}]}
     assert retained_answers(huerfana, previo) == []

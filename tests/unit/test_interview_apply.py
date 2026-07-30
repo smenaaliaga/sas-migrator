@@ -58,7 +58,7 @@ def _collect_phase4(state: Path) -> list[tuple[InterviewCard, CardAnswers]]:
     collected: list[tuple[InterviewCard, CardAnswers]] = []
 
     flows = post_analysis.build_scope_flows_card(state)
-    collected.append((flows, _answer(flows, {"Q-B2-1": "todos"})))
+    collected.append((flows, _answer(flows, {"Q-B2-3": "no"})))
 
     for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
@@ -150,7 +150,7 @@ def test_librefs_confirmadas_sin_conectar_igual_dejan_conexion(ws: Path, tmp_pat
 
     collected: list[tuple[InterviewCard, CardAnswers]] = []
     flows = post_analysis.build_scope_flows_card(state)
-    collected.append((flows, _answer(flows, {"Q-B2-1": "todos"})))
+    collected.append((flows, _answer(flows, {"Q-B2-3": "no"})))
     for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
             (card, _answer(card, {card.questions[0].id: "Traducir a mano"},

@@ -206,20 +206,26 @@ def _flow_dependencies(state_dir: Path) -> dict[str, set[str]]:
 def _batch_question(
     flows: list[dict], state_dir: Path, *, question_id: str, text: str
 ) -> Question:
-    """La pregunta del lote: qué flujos se traducen AHORA.
+    """La ÚNICA pregunta de flujos: qué se traduce AHORA.
 
-    Distinta de la exclusión (Q-B2-1): lo que no entra queda **diferido**, no
-    descartado, y vuelve a ofrecerse en el lote siguiente.
+    Lo que no entra queda **diferido**, nunca descartado, y vuelve a ofrecerse
+    en el lote siguiente. No hay una pregunta gemela de exclusión definitiva:
+    convivían dos listas idénticas de N flujos donde una descartaba para
+    siempre y la otra solo postergaba, y en pantalla no se distinguían.
+    Postergar indefinidamente cuesta una línea en `status`; excluir de más
+    cuesta un flujo que nadie vuelve a mirar.
     """
     labels = {str(f.get("pfd_id")): f.get("pfd_label") or str(f.get("pfd_id")) for f in flows}
     deps = _flow_dependencies(state_dir)
-    evidence: list[str] = []
+    evidence: list[str] = [
+        "flow_summary.json: resumen por flujo (tipos de nodo, entradas y salidas)"
+    ]
     for flow in flows:
         pfd = str(flow.get("pfd_id"))
         previos = sorted(labels[d] for d in deps.get(pfd, set()) if d in labels)
         if previos:
             evidence.append(f"{labels[pfd]} recibe datos de: {', '.join(previos)}")
-    if not evidence:
+    if len(evidence) == 1:
         evidence.append("flow_graph.json: ningún flujo depende de otro")
     return Question(
         id=question_id,
@@ -292,42 +298,21 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
     if not flows:
         return None
 
-    options = [flow_option(f) for f in flows]
     total_nodes = sum(int(f.get("node_count", 0)) for f in flows)
-    questions = [
-        Question(
-            id="Q-B2-1",
-            text=(
-                f"El .egp contiene {len(flows)} Process Flow(s) migrable(s) "
-                f"({total_nodes} nodos en total). Cada flujo seleccionado será un notebook "
-                "independiente. ¿Cuáles migramos?"
-            ),
-            question_type=QuestionType.MULTI_CHOICE,
-            options=options,
-            recommended_default="todos",
-            # La evidencia no repite la lista: cada flujo ya está en las
-            # opciones con su nombre y su conteo. Leer dos veces lo mismo no
-            # informa más — lo que falta es dónde mirar el detalle.
-            evidence=[
-                "flow_summary.json: resumen por flujo (tipos de nodo, "
-                "entradas y salidas)"
-            ],
-        ),
-    ]
+    questions: list[Question] = []
+    # Con un solo flujo no hay lote que elegir: preguntarlo sería ruido.
     if len(flows) > 1:
-        # Dos decisiones distintas, no una: Q-B2-1 saca un flujo de la
-        # migración PARA SIEMPRE (ignored_nodes.yaml); Q-B2-1L solo dice qué se
-        # traduce ahora. Un proyecto de 147 nodos no entra en una corrida, y
-        # "lo dejo para después" no puede costar lo mismo que "no lo quiero".
-        # Con un solo flujo no hay lote que elegir: preguntarlo sería ruido.
         questions.append(
             _batch_question(
                 flows,
                 state_dir,
                 question_id="Q-B2-1L",
                 text=(
-                    "De los que migramos, ¿cuáles traducimos en este primer lote? "
-                    "Los demás quedan pendientes para lotes siguientes (no se descartan)."
+                    f"El .egp contiene {len(flows)} Process Flow(s) migrable(s) "
+                    f"({total_nodes} nodos en total). Cada flujo es un notebook "
+                    "independiente. ¿Cuáles traducimos en este primer lote? Los "
+                    "demás quedan pendientes: `sas-migrator resume` los vuelve a "
+                    "ofrecer y no se descarta ninguno."
                 ),
             )
         )
@@ -359,38 +344,6 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
         "B2-scope",
         "Alcance de la migración",
         questions=questions,
-    )
-
-
-def build_scope_exclusion_confirm_card(
-    state_dir: Path, excluded_pfd_ids: list[str]
-) -> InterviewCard | None:
-    """Tarjeta condicional: confirmar la exclusión de flujos completos."""
-    if not excluded_pfd_ids:
-        return None
-    summary = load_json(Path(state_dir) / "flow_summary.json") or {}
-    by_id = {f.get("pfd_id"): f for f in summary.get("flows", [])}
-    affected = sum(int(by_id.get(p, {}).get("node_count", 0)) for p in excluded_pfd_ids)
-    return _card(
-        "B2-scope:confirm-exclusion",
-        "B2-scope",
-        "Confirmar exclusión de flujos",
-        questions=[
-            Question(
-                id="Q-B2-1b",
-                text=(
-                    f"Excluyendo {len(excluded_pfd_ids)} flujo(s): {affected} nodo(s) "
-                    "quedarán fuera del plan. ¿Confirmas?"
-                ),
-                question_type=QuestionType.APPROVAL,
-                options=["Confirmar exclusión", "No, volver a elegir"],
-                recommended_default="Confirmar exclusión",
-                evidence=[
-                    f"flow_summary.json: {flow_option(by_id.get(p) or {'pfd_id': p})}"
-                    for p in excluded_pfd_ids
-                ],
-            )
-        ],
     )
 
 

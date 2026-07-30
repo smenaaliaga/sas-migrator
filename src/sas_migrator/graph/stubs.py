@@ -199,12 +199,12 @@ def stub_post_analysis_interview(state_dir: Path) -> None:
                 title="Alcance",
                 questions=[
                     Question(
-                        id="Q-B2-1",
-                        text="¿Qué Process Flows se migran?",
+                        id="Q-B2-1L",
+                        text="¿Qué Process Flows se traducen en este lote?",
                         question_type="multi_choice",
                     )
                 ],
-                answers=[Answer(question_id="Q-B2-1", value="[stub] todos")],
+                answers=[Answer(question_id="Q-B2-1L", value="[stub] todos")],
             )
         ],
     )
