@@ -27,6 +27,7 @@ import typer
 import yaml
 
 from sas_migrator.cli.render import (
+    BODY,
     FREE_TEXT_HINT,
     PHASE_NAMES,
     answers_from_script,
@@ -34,6 +35,7 @@ from sas_migrator.cli.render import (
     render_card_header,
     render_phases,
     render_question,
+    retained_answers,
 )
 
 # Códigos de salida, estables para scripts y CI.
@@ -193,22 +195,42 @@ def _echo_messages(result) -> None:
             typer.echo(msg)
 
 
-def _prompt_card(card: dict) -> dict:
+def _prompt_card(card: dict, previous: dict | None = None) -> dict:
     """Pregunta una tarjeta en terminal; Enter = default recomendado.
 
     De a una: cada pregunta se muestra pegada a su prompt. Volcar la tarjeta
     entera y después encadenar los prompts deja al usuario emparejando IDs
     (`Q-B2-1 >`) con enunciados que quedaron pantallas más arriba.
+
+    `previous` es el intento que el grafo rechazó. Lo que ahí ya era válido se
+    conserva y solo se re-pregunta la culpable (ver `retained_answers`).
     """
     typer.echo("")
     typer.echo(render_card_header(card))
     if card.get("allow_free_text"):
         typer.echo(FREE_TEXT_HINT)
-    answers: list[dict] = []
+
+    answers: list[dict] = list(retained_answers(card, previous))
     free_parts: list[str] = []
+    ya_respondidas = {a["question_id"] for a in answers}
+    if ya_respondidas:
+        typer.secho(
+            f"{BODY}↩ Se conservan {', '.join(sorted(ya_respondidas))}; "
+            f"solo hay que corregir {card['invalid_question_id']}.",
+            fg=typer.colors.CYAN,
+        )
+        # El texto libre viajaba con las respuestas conservadas: descartarlo
+        # perdería una contrapropuesta que el usuario ya escribió.
+        if previous and previous.get("free_text"):
+            free_parts.append(str(previous["free_text"]))
+
     questions = card.get("questions", [])
     for i, q in enumerate(questions, start=1):
+        if q["id"] in ya_respondidas:
+            continue
         typer.echo("")
+        # La numeración es la de la tarjeta, no la del reintento: en un
+        # reintento parcial "2/3" sigue diciendo dónde está parado.
         typer.echo(render_question(q, i, len(questions)))
         raw = typer.prompt(f"  {q['id']} >", default="", show_default=False)
         value, note = parse_answer_and_note(q, raw)
@@ -229,13 +251,20 @@ def _drive(session, result, script: dict | None):
     exactamente ahí. Decirlo es la diferencia entre una pausa y un susto.
     """
     _echo_messages(result)
+    # El último intento, para que un rechazo no obligue a retipear lo que ya
+    # era válido. Solo se ofrece cuando la tarjeta vuelve con validation_error:
+    # dos tarjetas distintas seguidas no comparten respuestas.
+    ultimo: dict | None = None
     try:
         while result.pending_card is not None:
             card = result.pending_card.model_dump(mode="json")
             if script is not None:
                 payload = answers_from_script(card, script)
             else:
-                payload = _prompt_card(card)
+                payload = _prompt_card(
+                    card, previous=ultimo if card.get("validation_error") else None
+                )
+            ultimo = payload
             result = session.answer(payload)
             _echo_messages(result)
     except (KeyboardInterrupt, click.exceptions.Abort):

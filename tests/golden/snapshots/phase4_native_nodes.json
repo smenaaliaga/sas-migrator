@@ -27,6 +27,7 @@
     ],
     "allow_free_text": true,
     "validation_error": null,
+    "invalid_question_id": "",
     "progress": {
       "index": 1,
       "total": 1

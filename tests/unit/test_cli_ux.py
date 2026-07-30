@@ -347,3 +347,121 @@ def test_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
     assert "sas-migrator" in result.output
+
+
+# ── Reintento tras una respuesta inválida ────────────────────────────────────
+#
+# Una tarjeta rechazada vuelve entera. Si el cliente la re-pregunta entera, un
+# typo en la pregunta 2 obliga a retipear la 1 y la 3 — y en `B2-scope:flows`
+# esas son dos listas de 16 opciones con ids de EG adentro.
+
+OPCIONES = ["Flujo A (3 nodos) · PFD-1", "Flujo B (9 nodos) · PFD-2"]
+
+
+def _tarjeta(**extra) -> dict:
+    card = {
+        "card_id": "B2-scope:flows",
+        "title": "Alcance de la migración",
+        "allow_free_text": True,
+        "validation_error": None,
+        "invalid_question_id": "",
+        "questions": [
+            {"id": "Q-B2-1", "text": "¿Cuáles migramos?", "question_type": "multi_choice",
+             "options": OPCIONES, "recommended_default": "todos"},
+            {"id": "Q-B2-1L", "text": "¿Cuáles en este lote?", "question_type": "multi_choice",
+             "options": OPCIONES, "recommended_default": "todos"},
+            {"id": "Q-B2-3", "text": "¿Algún nodo sin uso?", "question_type": "free_text",
+             "options": [], "recommended_default": "no"},
+        ],
+    }
+    card.update(extra)
+    return card
+
+
+def _respondedor(monkeypatch, guion: dict[str, str]) -> list[str]:
+    """Contesta según el id que la CLI pone en el prompt; registra el orden."""
+    preguntadas: list[str] = []
+
+    def _prompt(text, *args, **kwargs):
+        qid = text.strip().split()[0]
+        preguntadas.append(qid)
+        return guion.get(qid, "")
+
+    monkeypatch.setattr("sas_migrator.cli.main.typer.prompt", _prompt)
+    return preguntadas
+
+
+def test_reintento_conserva_lo_ya_valido_y_re_pregunta_solo_la_culpable(monkeypatch) -> None:
+    from sas_migrator.cli.main import _prompt_card
+
+    previo = {
+        "card_id": "B2-scope:flows",
+        "answers": [
+            {"question_id": "Q-B2-1", "value": "todos"},
+            {"question_id": "Q-B2-1L", "value": "solo 2"},
+            {"question_id": "Q-B2-3", "value": "no"},
+        ],
+        "free_text": "el flujo B lo corre otro equipo",
+    }
+    card = _tarjeta(
+        validation_error="Q-B2-1L: 'solo 2' no es una opción válida",
+        invalid_question_id="Q-B2-1L",
+    )
+    preguntadas = _respondedor(monkeypatch, {"Q-B2-1L": "2"})
+
+    payload = _prompt_card(card, previous=previo)
+
+    assert preguntadas == ["Q-B2-1L"], "las otras dos ya eran válidas: no se re-preguntan"
+    valores = {a["question_id"]: a["value"] for a in payload["answers"]}
+    assert valores == {"Q-B2-1": "todos", "Q-B2-1L": OPCIONES[1], "Q-B2-3": "no"}
+    # La contrapropuesta viajaba con el intento rechazado; perderla sería
+    # perder lo único que el usuario escribió con sus palabras.
+    assert "otro equipo" in payload["free_text"]
+
+
+def test_reintento_sin_culpable_identificado_re_pregunta_todo(monkeypatch) -> None:
+    """Requeridas faltantes o texto libre no admitido son errores de la
+    tarjeta: no hay UNA respuesta que corregir y conservar ocultaría el
+    problema."""
+    from sas_migrator.cli.main import _prompt_card
+
+    previo = {
+        "card_id": "B2-scope:flows",
+        "answers": [{"question_id": "Q-B2-1", "value": "todos"}],
+        "free_text": "",
+    }
+    card = _tarjeta(validation_error="faltan respuestas requeridas: Q-B2-1")
+    preguntadas = _respondedor(monkeypatch, {})
+
+    _prompt_card(card, previous=previo)
+    assert preguntadas == ["Q-B2-1", "Q-B2-1L", "Q-B2-3"]
+
+
+def test_multi_choice_acepta_varios_numeros(monkeypatch) -> None:
+    """La lista viene numerada; sin esto los números solo servían para UNA y
+    elegir 3 de 16 flujos obligaba a tipear las etiquetas con su id de EG."""
+    from sas_migrator.cli.render import parse_answer
+
+    q = _tarjeta()["questions"][0]
+    assert parse_answer(q, "2") == OPCIONES[1]
+    assert parse_answer(q, "1; 2") == "; ".join(OPCIONES)
+    assert parse_answer(q, " 2 ;1 ") == f"{OPCIONES[1]}; {OPCIONES[0]}"
+    assert parse_answer(q, "todos") == "todos"
+    assert parse_answer(q, "") == "todos"  # Enter = recomendado
+    # Todo o nada: una parte que no resuelve no puede producir una selección
+    # parcial que el usuario no escribió — el validador dirá cuál sobra.
+    assert parse_answer(q, "1; solo 2") == "1; solo 2"
+
+
+def test_retencion_no_cruza_tarjetas() -> None:
+    from sas_migrator.cli.render import retained_answers
+
+    card = _tarjeta(invalid_question_id="Q-B2-1L")
+    otra = {"card_id": "B1-initial", "answers": [{"question_id": "Q-B2-1", "value": "todos"}]}
+    assert retained_answers(card, otra) == []
+    # Y una culpable que no está en la tarjeta no puede dejar el reintento sin
+    # preguntas: sería re-enviar el mismo payload rechazado para siempre.
+    huerfana = _tarjeta(invalid_question_id="Q-999")
+    previo = {"card_id": "B2-scope:flows",
+              "answers": [{"question_id": "Q-B2-1", "value": "todos"}]}
+    assert retained_answers(huerfana, previo) == []

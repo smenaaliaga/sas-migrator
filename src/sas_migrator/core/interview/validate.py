@@ -26,7 +26,18 @@ MULTI_ALL = "todos"
 
 
 class AnswerError(ValueError):
-    """Respuesta bien formada pero semánticamente inválida para la tarjeta."""
+    """Respuesta bien formada pero semánticamente inválida para la tarjeta.
+
+    ``question_id`` señala LA pregunta que falló, cuando falló una sola. Es lo
+    que permite al cliente re-preguntar solo esa y conservar el resto de la
+    tarjeta ya validado. Queda vacío a propósito en los errores de tarjeta
+    (id equivocado, requeridas faltantes, texto libre no admitido): ahí no hay
+    una respuesta puntual que corregir.
+    """
+
+    def __init__(self, message: str, *, question_id: str = "") -> None:
+        super().__init__(message)
+        self.question_id = question_id
 
 
 def _check_choice(q: Question, value: str) -> None:
@@ -35,22 +46,27 @@ def _check_choice(q: Question, value: str) -> None:
             return
         parts = [p.strip() for p in value.split(";") if p.strip()]
         if not parts:
-            raise AnswerError(f"{q.id}: selección vacía")
+            raise AnswerError(f"{q.id}: selección vacía", question_id=q.id)
         for part in parts:
             if part not in q.options:
                 raise AnswerError(
-                    f"{q.id}: '{part}' no es una opción válida "
-                    f"(usar '{MULTI_ALL}' o opciones separadas por ';')"
+                    f"{q.id}: '{part}' no es una opción válida — la selección es "
+                    f"'{MULTI_ALL}' o una lista de opciones separadas por ';'",
+                    question_id=q.id,
                 )
         return
     if q.question_type in (QuestionType.SINGLE_CHOICE, QuestionType.APPROVAL):
         if q.options and value not in q.options:
-            raise AnswerError(f"{q.id}: '{value}' no es una opción válida de {q.options}")
+            raise AnswerError(
+                f"{q.id}: '{value}' no es una opción válida de {q.options}", question_id=q.id
+            )
         return
     if q.question_type == QuestionType.YES_NO:
         allowed = set(q.options) if q.options else _YES_NO
         if value.lower() not in {a.lower() for a in allowed}:
-            raise AnswerError(f"{q.id}: '{value}' no es una respuesta sí/no válida")
+            raise AnswerError(
+                f"{q.id}: '{value}' no es una respuesta sí/no válida", question_id=q.id
+            )
 
 
 def validate_answers(card: InterviewCard, ans: CardAnswers) -> None:
@@ -69,10 +85,12 @@ def validate_answers(card: InterviewCard, ans: CardAnswers) -> None:
         if q is None:
             raise AnswerError(f"pregunta desconocida: {a.question_id}")
         if a.question_id in seen:
-            raise AnswerError(f"respuesta duplicada: {a.question_id}")
+            raise AnswerError(
+                f"respuesta duplicada: {a.question_id}", question_id=a.question_id
+            )
         seen.add(a.question_id)
         if not str(a.value).strip():
-            raise AnswerError(f"{a.question_id}: respuesta vacía")
+            raise AnswerError(f"{a.question_id}: respuesta vacía", question_id=a.question_id)
         _check_choice(q, str(a.value))
 
     # Las requeridas deben estar respondidas; el texto libre (contrapropuesta)

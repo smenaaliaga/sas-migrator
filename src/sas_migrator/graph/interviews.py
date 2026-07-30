@@ -34,7 +34,9 @@ def _error_summary(exc: Exception) -> str:
 def ask(card: InterviewCard) -> CardAnswers:
     """Presenta una tarjeta y devuelve respuestas VALIDADAS.
 
-    Inválida ⇒ re-interrupt con la misma tarjeta y ``validation_error``.
+    Inválida ⇒ re-interrupt con la misma tarjeta y ``validation_error``. Si el
+    error es de UNA pregunta, viaja también su id: el cliente re-pregunta solo
+    esa y no obliga a retipear la tarjeta entera por un typo.
     """
     current = card
     while True:
@@ -44,7 +46,14 @@ def ask(card: InterviewCard) -> CardAnswers:
             validate_answers(current, ans)
             return ans
         except (ValidationError, AnswerError) as exc:
-            current = card.model_copy(update={"validation_error": _error_summary(exc)})
+            current = card.model_copy(
+                update={
+                    "validation_error": _error_summary(exc),
+                    # Un ValidationError de Pydantic es de forma, no de una
+                    # pregunta: ahí no hay culpable que señalar.
+                    "invalid_question_id": getattr(exc, "question_id", ""),
+                }
+            )
 
 
 def _value_of(ans: CardAnswers, question_id: str) -> str:

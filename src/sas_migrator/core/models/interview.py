@@ -97,6 +97,12 @@ class InterviewCard(BaseModel):
     questions: list[Question] = Field(default_factory=list)
     allow_free_text: bool = True
     validation_error: str | None = None  # poblado al re-presentar tras respuesta inválida
+    # Cuál de las preguntas causó ``validation_error``, si fue UNA sola. El
+    # cliente re-pregunta solo esa y conserva lo demás: en una tarjeta de tres
+    # preguntas con 16 opciones, un typo no puede costar retipear la tarjeta
+    # entera. Vacío cuando el error es de la tarjeta (id equivocado, requeridas
+    # faltantes) y no hay una sola pregunta a la que volver.
+    invalid_question_id: str = ""
     progress: CardProgress | None = None
 
 

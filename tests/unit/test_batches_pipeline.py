@@ -185,6 +185,36 @@ def test_status_muestra_lotes_y_pendientes(ws: Path, tmp_path: Path) -> None:
     assert [f["label"] for f in lotes["pending_flows"]] == ["Flujo Secundario"]
 
 
+def test_un_typo_en_la_pregunta_del_lote_no_borra_el_alcance(ws: Path, monkeypatch) -> None:
+    """El caso real: `Q-B2-1` y `Q-B2-1L` son dos listas largas en la misma
+    tarjeta. Escribir mal el lote rechaza la tarjeta entera, y re-preguntarla
+    entera hacía retipear el alcance que ya estaba bien."""
+    preguntadas: list[str] = []
+
+    def _prompt(text, *args, **kwargs):
+        qid = text.strip().split()[0]
+        preguntadas.append(qid)
+        # Primer intento inválido en el lote; al reintento, el flujo 1 por
+        # número. El resto por Enter (default recomendado).
+        if qid == "Q-B2-1L":
+            return "solo 1" if preguntadas.count("Q-B2-1L") == 1 else "1"
+        return ""
+
+    monkeypatch.setattr("sas_migrator.cli.main.typer.prompt", _prompt)
+    result = CliRunner().invoke(app, ["run", "--workspace", str(ws), "--no-stub"])
+    assert result.exit_code == 0, result.output
+
+    assert preguntadas.count("Q-B2-1L") == 2, "la culpable sí se re-pregunta"
+    assert preguntadas.count("Q-B2-1") == 1, "el alcance ya era válido: no se retipea"
+    assert preguntadas.count("Q-B2-3") == 1
+
+    # Y el número resolvió al flujo de verdad: un lote con PFD-1 y nada más.
+    doc = batches.load(ws / "state")
+    assert doc is not None
+    assert [(b.number, b.pfd_ids) for b in doc.batches] == [(1, ["PFD-1"])]
+    assert set(_notebooks(ws)) == {"NB-01_flujo_principal.ipynb"}
+
+
 def test_resume_sin_pendientes_no_reabre_nada(ws: Path, tmp_path: Path) -> None:
     """`resume` solo abre lote nuevo si QUEDA algo: sobre una migración
     terminada tiene que seguir siendo un no-op, no un rewind sorpresa."""
