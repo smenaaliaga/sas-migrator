@@ -12,13 +12,13 @@
       "question_type": "multi_choice",
       "required": true,
       "options": [
-        "PFD-1: Flujo Principal (4 nodos)"
+        "Flujo Principal (4 nodos) · PFD-1"
       ],
       "source_finding": "",
       "context": "",
       "recommended_default": "todos",
       "evidence": [
-        "flow_summary.json: Flujo Principal — 4 nodos"
+        "flow_summary.json: resumen por flujo (tipos de nodo, entradas y salidas)"
       ]
     },
     {

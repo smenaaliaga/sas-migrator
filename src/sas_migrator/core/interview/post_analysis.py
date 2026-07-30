@@ -74,13 +74,26 @@ def build_mapping_card(state_dir: Path) -> InterviewCard | None:
     if not mappings:
         return None
 
-    high = [m for m in mappings if float(m.get("confidence") or 0) >= 0.5]
-    low = [m for m in mappings if float(m.get("confidence") or 0) < 0.5]
+    def _weak(m: dict) -> bool:
+        return float(m.get("confidence") or 0) < 0.5
+
+    high = [m for m in mappings if not _weak(m)]
+    # Confianza baja no es lo mismo que duda: el matcher marca
+    # ``needs_confirmation: false`` cuando ya resolvió el caso (un .gitkeep no
+    # es un dato migrable). Eso no se pregunta — pero tampoco desaparece: va
+    # como evidencia de Q-B1M-3, que es justo la pregunta que puede desmentirlo.
+    low = [m for m in mappings if _weak(m) and m.get("needs_confirmation", True)]
+    discarded = [m for m in mappings if _weak(m) and not m.get("needs_confirmation", True)]
 
     def _line(m: dict) -> str:
         name = Path(str(m.get("file_path", ""))).name
         node = m.get("node_id") or "sin nodo"
         return f"file_mapping.json: {name} → {node} (confianza {m.get('confidence', 0)})"
+
+    def _discard_line(m: dict) -> str:
+        name = Path(str(m.get("file_path", ""))).name
+        reason = next((str(r) for r in m.get("reasons", []) if r), "sin coincidencia con la DAG")
+        return f"file_mapping.json: {name} — descartado ({reason})"
 
     questions: list[Question] = []
     if high:
@@ -116,6 +129,7 @@ def build_mapping_card(state_dir: Path) -> InterviewCard | None:
             text="¿Hay archivos de entrada importantes que no aparezcan en la lista?",
             required=False,
             recommended_default="no",
+            evidence=[_discard_line(m) for m in discarded],
         )
     )
     return _card(
@@ -130,9 +144,14 @@ def build_mapping_card(state_dir: Path) -> InterviewCard | None:
 # ── B2: alcance ─────────────────────────────────────────────────────────────
 
 def flow_option(flow: dict) -> str:
-    """Formato canónico de opción de flujo — apply lo parsea por el ':'."""
+    """Formato canónico de opción de flujo — apply la compara por igualdad.
+
+    Primero lo que el usuario reconoce (nombre y tamaño) y al final el id
+    técnico del .egp: ``ProcessFlowContainer-8iloVuuXSe8CJiAb`` es ruido para
+    elegir, pero es el único identificador estable, así que no se oculta.
+    """
     label = flow.get("pfd_label") or "(sin etiqueta)"
-    return f"{flow.get('pfd_id')}: {label} ({flow.get('node_count', 0)} nodos)"
+    return f"{label} ({flow.get('node_count', 0)} nodos) · {flow.get('pfd_id')}"
 
 
 def _orphan_nodes(state_dir: Path) -> list[str]:
@@ -169,10 +188,12 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
             question_type=QuestionType.MULTI_CHOICE,
             options=options,
             recommended_default="todos",
+            # La evidencia no repite la lista: cada flujo ya está en las
+            # opciones con su nombre y su conteo. Leer dos veces lo mismo no
+            # informa más — lo que falta es dónde mirar el detalle.
             evidence=[
-                f"flow_summary.json: {f.get('pfd_label') or f.get('pfd_id')} — "
-                f"{f.get('node_count', 0)} nodos"
-                for f in flows
+                "flow_summary.json: resumen por flujo (tipos de nodo, "
+                "entradas y salidas)"
             ],
         )
     ]
@@ -231,8 +252,7 @@ def build_scope_exclusion_confirm_card(
                 options=["Confirmar exclusión", "No, volver a elegir"],
                 recommended_default="Confirmar exclusión",
                 evidence=[
-                    f"flow_summary.json: {p} — "
-                    f"{by_id.get(p, {}).get('node_count', 0)} nodos"
+                    f"flow_summary.json: {flow_option(by_id.get(p) or {'pfd_id': p})}"
                     for p in excluded_pfd_ids
                 ],
             )

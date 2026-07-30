@@ -19,7 +19,7 @@
       "context": "",
       "recommended_default": "Confirmar exclusión",
       "evidence": [
-        "flow_summary.json: PFD-1 — 4 nodos"
+        "flow_summary.json: Flujo Principal (4 nodos) · PFD-1"
       ]
     }
   ],

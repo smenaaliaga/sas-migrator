@@ -10,6 +10,13 @@ internos viven en los commits y las decisiones en `docs/adr/`.
 
 ## [Unreleased]
 
+### Changed
+- Los flujos se eligen por su nombre: `Salidas Gobierno (12 nodos) · ProcessFlowContainer-8iloVuuXSe8CJiAb` en vez de arrancar por el id. El id del `.egp` es el único identificador estable, así que no se oculta, pero es ruido para decidir y estaba ocupando el lugar donde se lee.
+- La pregunta de alcance ya no repite la lista de flujos como evidencia: cada flujo viene en las opciones con su nombre y su conteo, y leer dos veces lo mismo no informa más. La evidencia ahora dice dónde está el detalle (`flow_summary.json`).
+
+### Fixed
+- La entrevista no pregunta por archivos que el matcher ya resolvió. Un `input/data/.gitkeep` con confianza 0.0 se ofrecía a confirmar como si fuera un dato migrable dudoso, cuando el propio matcher lo había descartado con su razón. Ya no genera pregunta, pero tampoco desaparece: queda como evidencia de «¿falta algún archivo de entrada?», que es justo la pregunta que puede desmentirlo.
+
 ## [2.0.0a2] - 2026-07-29
 
 ### Added

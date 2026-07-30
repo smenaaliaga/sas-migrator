@@ -130,6 +130,36 @@ def test_low_confidence_mapping_becomes_pending_question(tmp_path: Path) -> None
     assert low_q.required is False, "los matches de baja confianza no bloquean"
 
 
+def test_match_ya_resuelto_por_el_matcher_no_se_pregunta(tmp_path: Path) -> None:
+    """`needs_confirmation: false` es el matcher diciendo que ya lo resolvió.
+
+    Un .gitkeep con confianza 0.0 no es una duda que el usuario deba despejar:
+    no genera Q-B1M-2. Pero tampoco se omite en silencio — queda como evidencia
+    del cierre del bloque, la pregunta que sirve para desmentirlo.
+    """
+    state = _state(
+        tmp_path,
+        file_mapping={
+            "mappings": [
+                {
+                    "file_path": "input/data/.gitkeep",
+                    "node_id": None,
+                    "confidence": 0.0,
+                    "needs_confirmation": False,
+                    "reasons": ["Archivos .gitkeep son marcadores de control de versión"],
+                }
+            ]
+        },
+    )
+    card = post_analysis.build_mapping_card(state)
+    assert card is not None
+    assert [q.id for q in card.questions] == ["Q-B1M-3"], (
+        "sin matches que confirmar, solo queda la pregunta de cierre"
+    )
+    cierre = card.questions[0]
+    assert any(".gitkeep" in e and "descartado" in e for e in cierre.evidence)
+
+
 def _state_con_consultas(tmp_path: Path, n_queries: int = 2) -> Path:
     state = _state(
         tmp_path,
