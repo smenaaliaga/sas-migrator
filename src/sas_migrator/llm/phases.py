@@ -1057,22 +1057,34 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
     # se traduce AHORA. Las traducciones de lotes cerrados siguen cargadas, así
     # que el ensamblado reemite sus notebooks idénticos.
     scope = batches.current_pfd_ids(state_dir)
+    del_lote = [
+        t
+        for t in plan.get("targets", [])
+        if scope is None or str(t.get("pfd_id") or "") in scope
+    ]
     translations = _load_valid_translations(state_dir / "translations", setup.allowed)
     pending = [
-        str(t.get("node_id"))
-        for t in plan.get("targets", [])
-        if str(t.get("node_id")) not in translations
-        and (scope is None or str(t.get("pfd_id") or "") in scope)
+        str(t.get("node_id")) for t in del_lote if str(t.get("node_id")) not in translations
     ]
     translations, _, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,
         plan=plan, pending_ids=pending, phase=6, iteration_note=None,
         translations=translations,
     )
+    lote = batches.current_batch(state_dir)
     return {
+        # `translated` es acumulado (las traducciones de lotes cerrados siguen
+        # cargadas, y el ensamblado las reemite) sobre el total del proyecto.
+        # Sirve para el avance global, pero como cifra de ESTA corrida engaña:
+        # de ahí las tres claves del lote.
         "translated": len(translations),
         "assembly_failures": assembly_failures,
         "targets": len(plan.get("targets", [])),
+        "batch_number": lote.number if lote is not None else None,
+        "batch_targets": len(del_lote),
+        "batch_translated": sum(
+            1 for t in del_lote if str(t.get("node_id")) in translations
+        ),
     }
 
 

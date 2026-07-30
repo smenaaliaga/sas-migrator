@@ -214,6 +214,36 @@ def test_un_typo_en_la_pregunta_del_lote_no_rehace_la_tarjeta(ws: Path, monkeypa
     assert set(_notebooks(ws)) == {"NB-01_flujo_principal.ipynb"}
 
 
+def test_el_lote_se_nombra_hasta_el_final_de_la_corrida(ws: Path, monkeypatch) -> None:
+    """El hilo: elegir un flujo acota seis builders y limita la fase 6, y eso
+    tiene que verse. Antes la aprobación anunciaba el plan entero tres tarjetas
+    después de elegir, y se leía como que la elección se había perdido."""
+    def _prompt(text, *args, **kwargs):
+        qid = text.strip().split()[0]
+        return PRINCIPAL if qid == "Q-B2-1L" else ""
+
+    monkeypatch.setattr("sas_migrator.cli.main.typer.prompt", _prompt)
+    result = CliRunner().invoke(app, ["run", "--workspace", str(ws), "--no-stub"])
+    assert result.exit_code == 0, result.output
+    salida = result.output
+
+    # La aprobación del plan habla del lote, no de los 2 flujos del proyecto.
+    assert "Lote 1 · Flujo Principal" in salida
+    assert "este lote traduce: 4 nodo(s) en 1 notebook(s)" in salida
+    assert "notebook: output/NB-02_flujo_secundario.ipynb" not in salida
+
+    # Las fases que trabajan solo sobre el lote lo dicen al arrancar: el
+    # progreso por nodo ya contaba sobre el lote, pero un "[3/4]" sin contexto
+    # se lee como que el proyecto entero son cuatro nodos.
+    for fase in (6, 7, 8):
+        assert f"▶ Fase {fase} ·" in salida
+    assert salida.count("Lote 1 · Flujo Principal (4 nodos)") >= 4  # aprobación + fases 6-8
+
+    # El plan en disco sigue cubriendo el proyecto entero (gate 5).
+    plan = json.loads((ws / "state" / "translation_plan.json").read_text(encoding="utf-8"))
+    assert {str(t["pfd_id"]) for t in plan["targets"]} == {"PFD-1", "PFD-2"}
+
+
 def test_resume_sin_pendientes_no_reabre_nada(ws: Path, tmp_path: Path) -> None:
     """`resume` solo abre lote nuevo si QUEDA algo: sobre una migración
     terminada tiene que seguir siendo un no-op, no un rewind sorpresa."""

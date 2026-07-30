@@ -131,6 +131,51 @@ def test_archivo_corrupto_falla_fuerte(state: Path) -> None:
         batches.current_pfd_ids(state)
 
 
+# ── La línea que ve el usuario ──────────────────────────────────────────────
+
+
+def test_sin_lotes_no_hay_linea(state: Path) -> None:
+    """Un transition vacío no imprime línea: la corrida de un solo lote queda
+    igual que siempre sin un `if` en cada llamador."""
+    assert batches.scope_line(state) == ""
+
+
+def test_la_linea_nombra_lote_flujos_nodos_y_lo_que_queda(state: Path) -> None:
+    batches.open_next(state, [VENTAS], ["Ventas"])
+    assert batches.scope_line(state) == "Lote 1 · Ventas (2 nodos) — 1 flujo(s) quedan pendientes."
+
+
+def test_sin_pendientes_la_linea_no_promete_un_lote_siguiente(state: Path) -> None:
+    batches.open_next(state, [VENTAS, COSTOS], ["Ventas", "Costos"])
+    assert batches.scope_line(state) == "Lote 1 · Ventas, Costos (3 nodos)."
+
+
+def test_la_linea_se_arma_antes_de_que_el_lote_este_en_disco(state: Path) -> None:
+    """La fase 4 la necesita ANTES de escribir el YAML (ADR-0002: nada se
+    persiste hasta cerrar el nodo), y el número tiene que ser el mismo que
+    después usará open_next."""
+    elegidos = [f for f in batches.migratable_flows(state) if f["pfd_id"] == VENTAS]
+    assert batches.scope_line(state, flows=elegidos) == batches.scope_line(
+        state, flows=elegidos
+    )
+    assert "Lote 1 · Ventas (2 nodos)" in batches.scope_line(state, flows=elegidos)
+
+    batches.open_next(state, [VENTAS], ["Ventas"])
+    batches.close_current(state)
+    restantes = [f for f in batches.migratable_flows(state) if f["pfd_id"] == COSTOS]
+    assert batches.scope_line(state, flows=restantes).startswith("Lote 2 · Costos (1 nodos)")
+
+
+def test_la_linea_no_enumera_dieciseis_flujos(state: Path) -> None:
+    """Con el proyecto entero elegido, nombrarlos todos convierte la
+    micro-línea en un párrafo."""
+    muchos = [
+        {"pfd_id": f"PFD-{i}", "pfd_label": f"Flujo {i}", "node_count": 1} for i in range(16)
+    ]
+    linea = batches.scope_line(state, flows=muchos)
+    assert "Flujo 0, Flujo 1, Flujo 2 y 13 más (16 nodos)" in linea
+
+
 def test_el_yaml_se_lee_sin_cruzarlo_con_otro_artefacto(state: Path) -> None:
     batches.open_next(state, [VENTAS], ["Ventas"])
     doc = yaml.safe_load((state / batches.BATCHES_FILE).read_text(encoding="utf-8"))

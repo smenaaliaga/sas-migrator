@@ -150,6 +150,73 @@ def test_un_solo_flujo_no_pregunta_por_lote(tmp_path: Path) -> None:
     assert [q.id for q in card.questions] == ["Q-B2-3"]
 
 
+def _state_con_plan(tmp_path: Path) -> Path:
+    """Dos flujos, un plan que los cubre a los dos (el gate 5 lo exige así)."""
+    state = _state(
+        tmp_path,
+        flow_summary={
+            "flows": [
+                {"pfd_id": "PFD-1", "pfd_label": "Uno", "node_count": 2,
+                 "node_ids": ["A", "B"], "migratable_candidate": True},
+                {"pfd_id": "PFD-2", "pfd_label": "Dos", "node_count": 1,
+                 "node_ids": ["C"], "migratable_candidate": True},
+            ]
+        },
+        nodes_index={
+            "nodes": [
+                {"id": "A", "pfd_id": "PFD-1"},
+                {"id": "B", "pfd_id": "PFD-1"},
+                {"id": "C", "pfd_id": "PFD-2"},
+            ]
+        },
+        translation_plan={
+            "targets": [
+                {"node_id": "A", "pfd_id": "PFD-1", "notebook_path": "output/NB-01_uno.ipynb"},
+                {"node_id": "B", "pfd_id": "PFD-1", "notebook_path": "output/NB-01_uno.ipynb"},
+                {"node_id": "C", "pfd_id": "PFD-2", "notebook_path": "output/NB-02_dos.ipynb"},
+            ],
+            "ignored_nodes": [],
+            "global_improvements": [],
+            "assumptions": [],
+        },
+    )
+    return state
+
+
+def test_aprobacion_sin_lotes_habla_del_plan_entero(tmp_path: Path) -> None:
+    from sas_migrator.core.interview import plan_approval
+
+    card = plan_approval.build_plan_card(_state_con_plan(tmp_path))
+    assert card.transition == "El plan está listo. Una sola decisión:"
+    ev = card.questions[0].evidence
+    assert ev[0] == "translation_plan.json: 3 nodo(s) en 2 notebook(s)"
+    assert "quedan pendientes" not in " ".join(ev)
+
+
+def test_aprobacion_con_lote_habla_del_lote(tmp_path: Path) -> None:
+    """Anunciar el plan entero tres tarjetas después de elegir un flujo se lee
+    como que la elección se perdió."""
+    from sas_migrator.core import batches
+    from sas_migrator.core.interview import plan_approval
+
+    state = _state_con_plan(tmp_path)
+    batches.open_next(state, ["PFD-1"], ["Uno"])
+
+    card = plan_approval.build_plan_card(state)
+    # Sin la cola de pendientes: la evidencia ya los lista con sus nodos, y la
+    # tarjeta no puede decir dos veces lo mismo en cinco líneas.
+    assert card.transition == "Lote 1 · Uno (2 nodos)."
+    ev = card.questions[0].evidence
+    assert ev[0] == "este lote traduce: 2 nodo(s) en 1 notebook(s)"
+    assert "notebook: output/NB-01_uno.ipynb" in ev
+    # El notebook del flujo diferido no se anuncia: no se va a generar ahora.
+    assert "notebook: output/NB-02_dos.ipynb" not in ev
+    assert "quedan pendientes: 1 flujo(s) (1 nodos)" in ev
+    # Y la numeración del plan no se toca: NB-02 sigue reservado para Dos.
+    plan = json.loads((state / "translation_plan.json").read_text(encoding="utf-8"))
+    assert {t["node_id"] for t in plan["targets"]} == {"A", "B", "C"}
+
+
 def test_low_confidence_mapping_becomes_pending_question(tmp_path: Path) -> None:
     state = _state(
         tmp_path,

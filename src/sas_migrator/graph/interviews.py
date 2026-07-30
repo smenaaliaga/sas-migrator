@@ -98,7 +98,7 @@ def _ask_scope_flows(state_dir: Path, collected: Collected) -> None:
 
 
 def _ask_query_block(
-    state_dir: Path, collected: Collected, scope: set[str] | None = None
+    state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
     """Consultas de inspección: una política y, si la piden, la revisión.
 
@@ -109,19 +109,22 @@ def _ask_query_block(
     card = post_analysis.build_query_policy_card(state_dir, scope)
     if card is None:
         return
+    card = _con_lote(card, lote)
     ans = ask(card)
     collected.append((card, ans))
     if _value_of(ans, "Q-B2-4Q") != "Revisar una por una":
         return
     for review in post_analysis.build_query_review_cards(state_dir, scope):
+        review = _con_lote(review, lote)
         collected.append((review, ask(review)))
 
 
 def _ask_improvements(
-    state_dir: Path, collected: Collected, scope: set[str] | None = None
+    state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
     for card in post_analysis.build_improvement_cards(state_dir, scope):
         imp_id = card.card_id.split(":", 1)[1]
+        card = _con_lote(card, lote)
         current = card
         while True:
             ans = ask(current)
@@ -147,8 +150,10 @@ def _ask_improvements(
 
 
 def _ask_db_block(
-    state_dir: Path, collected: Collected, scope: set[str] | None = None
+    state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
+    # Solo las tarjetas de resolución de prefijos se acotan por lote; step1,
+    # la conexión y el mapeo deciden por el proyecto entero y no llevan línea.
     step1 = post_analysis.build_db_step1_card(state_dir)
     if step1 is None:
         return  # sin evidencia de BD: B4b auto-completado, no se pregunta
@@ -157,6 +162,7 @@ def _ask_db_block(
 
     confirmed: list[str] = []
     for card in post_analysis.build_placement_resolution_cards(state_dir, scope):
+        card = _con_lote(card, lote)
         rans = ask(card)
         collected.append((card, rans))
         if _value_of(rans, card.questions[0].id) == post_analysis.PREFIX_OPTIONS[0]:
@@ -172,12 +178,13 @@ def _ask_db_block(
 
 
 def _ask_api_block(
-    state_dir: Path, collected: Collected, scope: set[str] | None = None
+    state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
     """B4c: una tarjeta por host HTTP. Elegir SDK sin nombrar el paquete
     re-presenta la MISMA tarjeta con validation_error (converge en replay)."""
     sdk_option = "Usar una librería/SDK oficial (indico el paquete en texto libre)"
     for card in post_analysis.build_api_connection_cards(state_dir, scope):
+        card = _con_lote(card, lote)
         current = card
         pending_sdk = False
         while True:
@@ -219,6 +226,27 @@ def _scope_nodes(state_dir: Path, collected: Collected) -> set[str] | None:
     return {str(n) for f in lote for n in f.get("node_ids", [])}
 
 
+def _con_lote(card: InterviewCard, linea: str) -> InterviewCard:
+    """Nombra el lote en el ``transition`` de una tarjeta que el lote acota.
+
+    El acotamiento pasaba en silencio: elegir un flujo de dieciséis recortaba
+    seis builders y ninguna tarjeta lo decía, así que "las 12 consultas de
+    inspección" o un ``[3/7]`` —números ya filtrados— se leían como totales del
+    proyecto.
+
+    Solo la llevan las tarjetas acotadas. Que la conexión a la base de datos o
+    el cell logging NO la lleven es la señal de que esas sí preguntan por todo
+    el proyecto; ponerla en todas la volvería decorado.
+
+    Se aplica ANTES de ``ask()``: el reintento por respuesta inválida
+    re-presenta la misma tarjeta y tiene que conservarla.
+    """
+    if not linea:
+        return card
+    previo = card.transition.strip()
+    return card.model_copy(update={"transition": f"{linea} {previo}".strip()})
+
+
 def run_post_analysis_interview(state_dir: Path) -> dict:
     state_dir = Path(state_dir)
     collected: Collected = []
@@ -226,13 +254,20 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
     # El alcance va PRIMERO: define el lote, y el lote acota todo lo que sigue.
     _ask_scope_flows(state_dir, collected)
     scope = _scope_nodes(state_dir, collected)
+    # La misma decisión, dicha: el scope recorta las tarjetas y la línea las
+    # hace decir de qué lote hablan. Vacía si no hay lotes.
+    lote = "" if scope is None else batches.scope_line(
+        state_dir, flows=apply._batch_flows(state_dir, collected)
+    )
 
     mapping = post_analysis.build_mapping_card(state_dir, scope)
     if mapping is not None:
+        mapping = _con_lote(mapping, lote)
         collected.append((mapping, ask(mapping)))
 
-    _ask_query_block(state_dir, collected, scope)
+    _ask_query_block(state_dir, collected, scope, lote)
     for card in post_analysis.build_codeless_node_cards(state_dir, scope):
+        card = _con_lote(card, lote)
         collected.append((card, ask(card)))
 
     prep = post_analysis.build_preprocessing_card(state_dir)
@@ -243,15 +278,15 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
     if amb is not None:
         collected.append((amb, ask(amb)))
 
-    _ask_db_block(state_dir, collected, scope)
-    _ask_api_block(state_dir, collected, scope)
-    _ask_improvements(state_dir, collected, scope)
+    _ask_db_block(state_dir, collected, scope, lote)
+    _ask_api_block(state_dir, collected, scope, lote)
+    _ask_improvements(state_dir, collected, scope, lote)
 
     logcard = post_analysis.build_cell_logging_card(state_dir)
     collected.append((logcard, ask(logcard)))
 
     counts = apply.summarize_counts(state_dir, collected)
-    closure = post_analysis.build_closure_card(state_dir, counts)
+    closure = _con_lote(post_analysis.build_closure_card(state_dir, counts), lote)
     closure_ans = ask(closure)
     collected.append((closure, closure_ans))
     # "No, detener aquí" no aborta el grafo: las decisiones ya tomadas se

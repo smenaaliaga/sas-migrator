@@ -84,6 +84,16 @@ def _anunciando_fase(name: str, fn, anunciadas: set[int]):
         if phase not in anunciadas:
             anunciadas.add(phase)
             print(f"\n▶ Fase {phase} · {etiqueta}", file=sys.stderr, flush=True)
+            # De la 6 en adelante se trabaja SOLO sobre el lote (traducir,
+            # validar, documentar). El progreso por nodo ya cuenta sobre el
+            # lote, pero sin decir de qué lote habla "[3/4]" se lee como que
+            # el proyecto entero son cuatro nodos.
+            if phase >= 6:
+                from sas_migrator.core import batches
+
+                linea = batches.scope_line(Path(state["workspace"]) / "state")
+                if linea:
+                    print(f"  {linea}", file=sys.stderr, flush=True)
         return fn(state)
 
     return con_anuncio

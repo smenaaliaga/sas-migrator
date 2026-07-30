@@ -152,6 +152,88 @@ def pending_flows(state_dir: Path, ignored: set[str] | None = None) -> list[dict
     ]
 
 
+# ── Cómo se le cuenta al usuario ────────────────────────────────────────────
+
+def _next_number(doc: TranslationBatches | None) -> int:
+    """El número que le tocaría al lote que se está eligiendo.
+
+    Mismo criterio que ``open_next``, para que la línea que se muestra en la
+    fase 4 y el lote que después se escribe no digan números distintos.
+    """
+    if doc is None:
+        return 1
+    abierto = next((b for b in doc.batches if b.status == "open"), None)
+    if abierto is not None:
+        return abierto.number
+    return max((b.number for b in doc.batches), default=0) + 1
+
+
+def scope_line(
+    state_dir: Path, *, flows: list[dict] | None = None, pendientes: bool = True
+) -> str:
+    """Micro-línea del lote para el ``transition`` de una tarjeta o una nota.
+
+    Vacía cuando el workspace no usa lotes: no hay nada que anunciar, y un
+    ``transition`` vacío no imprime línea. Es lo que deja intacta la corrida de
+    un solo lote sin un solo ``if`` en el llamador.
+
+    ``flows`` existe para la fase 4, que necesita la línea ANTES de que el lote
+    esté en disco: ``translation_batches.yaml`` lo escribe ``apply`` recién al
+    cerrar la fase (ADR-0002). Con ``flows=None`` se lee el lote abierto, que
+    es el caso de las fases 5 y 6.
+
+    ``pendientes=False`` corta la cola "— N flujo(s) quedan pendientes" para
+    quien ya la dice con más detalle en su propio cuerpo (la tarjeta de
+    aprobación del plan la lista con sus nodos).
+
+    Determinista por diseño (sin reloj ni red): el replay de un nodo
+    interrumpido reconstruye la misma línea y la tarjeta sale byte a byte
+    igual.
+    """
+    state_dir = Path(state_dir)
+    doc = load(state_dir)
+
+    if flows is None:
+        batch = next((b for b in doc.batches if b.status == "open"), None) if doc else None
+        if batch is None:
+            return ""
+        elegidos = set(batch.pfd_ids)
+        numero = batch.number
+        # Preferir los flows del summary: traen node_count y la etiqueta que el
+        # usuario reconoce. batch.labels queda de respaldo por si el summary
+        # cambió debajo.
+        flows = [f for f in migratable_flows(state_dir) if str(f.get("pfd_id")) in elegidos]
+        etiquetas = [str(f.get("pfd_label") or f.get("pfd_id")) for f in flows] or list(
+            batch.labels
+        )
+        faltan = pending_flows(state_dir)
+    else:
+        if not flows:
+            return ""
+        elegidos = {str(f.get("pfd_id")) for f in flows}
+        numero = _next_number(doc)
+        etiquetas = [str(f.get("pfd_label") or f.get("pfd_id")) for f in flows]
+        # Los candidatos son los mismos que mira `apply._batch_flows`: con lotes
+        # previos, lo que quedó pendiente; sin ellos, todo lo migrable.
+        candidatos = pending_flows(state_dir) if doc is not None else migratable_flows(state_dir)
+        faltan = [f for f in candidatos if str(f.get("pfd_id")) not in elegidos]
+
+    if not etiquetas:
+        return ""
+    # Con 16 flujos elegidos, nombrarlos todos convierte una micro-línea en un
+    # párrafo. Los primeros tres alcanzan para reconocer de qué lote se habla.
+    nombres = (
+        f"{', '.join(etiquetas[:3])} y {len(etiquetas) - 3} más"
+        if len(etiquetas) > 3
+        else ", ".join(etiquetas)
+    )
+    nodos = sum(int(f.get("node_count", 0)) for f in flows)
+    linea = f"Lote {numero} · {nombres} ({nodos} nodos)"
+    if faltan and pendientes:
+        linea += f" — {len(faltan)} flujo(s) quedan pendientes"
+    return f"{linea}."
+
+
 # ── Escritura ───────────────────────────────────────────────────────────────
 
 def open_next(

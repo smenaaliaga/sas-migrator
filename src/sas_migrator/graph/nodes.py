@@ -163,10 +163,18 @@ def phase6_generation(state: MigrationGraphState) -> dict:
         from sas_migrator.llm.phases import run_translation
 
         counts = run_translation(st, out, ws)
+        # Con lote, contar sobre el total del proyecto miente sobre la corrida:
+        # "7/176" se lee como que faltan 169 por hacer AHORA. El denominador
+        # tiene que ser lo que esta corrida se propuso traducir.
+        alcance = (
+            f"{counts['batch_translated']}/{counts['batch_targets']} nodos "
+            f"del lote {counts['batch_number']}"
+            if counts.get("batch_number") is not None
+            else f"{counts['translated']}/{counts['targets']} nodos"
+        )
         note = (
             "fase 6: notebooks generados (LLM/ensamblador) — "
-            f"{counts['translated']}/{counts['targets']} nodos, "
-            f"{counts['assembly_failures']} fallos estáticos"
+            f"{alcance}, {counts['assembly_failures']} fallos estáticos"
         )
     write_run_all(out)
 

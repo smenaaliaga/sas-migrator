@@ -161,16 +161,21 @@ explícita; el 7, cero FAIL).
 
 ### 3.1 Migrar por lotes
 
-Un proyecto de 147 nodos en 16 flujos no entra en una corrida. En la fase 4,
-después de elegir el **alcance** (qué flujos se migran, exclusión definitiva),
-se elige el **lote**: qué Process Flows se traducen *ahora*. El resto queda
-**diferido** — ni excluido ni perdido:
+Un proyecto de 147 nodos en 16 flujos no entra en una corrida. En la fase 4 se
+elige el **lote**: qué Process Flows se traducen *ahora*. Es la única pregunta
+de flujos, y no descarta nada — el resto queda **diferido**:
 
 - Solo los flujos del lote se traducen (fase 6), se validan (fase 7) y se
   documentan (fase 8). Cada lote es una entrega completa.
 - El **plan sigue siendo el proyecto entero** (el gate 5 lo exige así), de modo
   que la numeración `NB-NN` no se mueve entre lotes y los notebooks del lote
-  anterior se reescriben byte a byte idénticos.
+  anterior se reescriben byte a byte idénticos. La tarjeta de aprobación, en
+  cambio, habla del lote: cuántos nodos y qué notebooks salen de esta corrida.
+- El lote se nombra donde tiene consecuencia: en las tarjetas que acota, en la
+  aprobación del plan y al arrancar las fases 6, 7 y 8 (`batches.scope_line`).
+  Las preguntas que deciden por el proyecto entero —conexión a la base de
+  datos, preprocesamiento, cell logging— no lo llevan, y esa diferencia es la
+  señal de cuál es cuál.
 - Los nodos diferidos se declaran en `node_translation_audit.json`
   (`deferred_nodes`), en sección propia y sin contar como cobertura faltante.
 - El lote acota las preguntas: librefs, hosts HTTP, consultas de inspección,
