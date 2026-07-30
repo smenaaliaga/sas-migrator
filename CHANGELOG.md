@@ -10,7 +10,12 @@ internos viven en los commits y las decisiones en `docs/adr/`.
 
 ## [Unreleased]
 
+### Added
+- Las consultas de inspección que se migran van a un notebook propio (`NB-NN_consultas_inspeccion.ipynb`) en vez de repartirse por los notebooks de sus flujos: no alimentan a nadie, así que mezclarlas con la cadena de producción solo agrega ruido. Va al final, para no correr la numeración del resto, y por eso `run_all` lo ejecuta último. Se quedan en el notebook de su flujo las que leen alguna tabla `WORK`: esa tabla muere con el notebook que la creó, y moverlas las rompería.
+
 ### Changed
+- Las consultas de inspección de Enterprise Guide se deciden en UNA pregunta y no en una por consulta. En una migración real eran 28 preguntas idénticas seguidas, con el mismo default, sobre nodos que el análisis ya había probado que no alimentan a nadie. Ahora se elige entre excluirlas todas, migrarlas todas o revisarlas de a una; recién esa tercera opción abre una tarjeta por consulta con su SQL. Es el mismo criterio que ya seguía el bloque de base de datos: preguntar por causa raíz y no por nodo afectado.
+- Revisando de a una, cada respuesta queda guardada apenas se contesta. Antes las N preguntas viajaban en una sola tarjeta y no se guardaba nada hasta terminarlas todas: un Ctrl-C en la pregunta 20 tiraba las 19 anteriores, aunque el mensaje prometiera retomar donde estabas.
 - Los flujos se eligen por su nombre: `Salidas Gobierno (12 nodos) · ProcessFlowContainer-8iloVuuXSe8CJiAb` en vez de arrancar por el id. El id del `.egp` es el único identificador estable, así que no se oculta, pero es ruido para decidir y estaba ocupando el lugar donde se lee.
 - La pregunta de alcance ya no repite la lista de flujos como evidencia: cada flujo viene en las opciones con su nombre y su conteo, y leer dos veces lo mismo no informa más. La evidencia ahora dice dónde está el detalle (`flow_summary.json`).
 

@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sas_migrator.core.utils.fsio import dump_json
+from sas_migrator.core.utils.node_io import load_node, work_inputs
 
 try:
     import yaml
@@ -133,6 +134,34 @@ def is_credential_macro(variable: str) -> bool:
 
 def choose_strategy(placement: str | None) -> str:
     return STRATEGY_BY_PLACEMENT.get(placement or "", "pandas")
+
+
+QUERIES_NOTEBOOK_SLUG = "consultas_inspeccion"
+
+
+def queries_notebook_nodes(
+    state: Path, idx: dict, ignored: set[str], output_strategy: str
+) -> set[str]:
+    """Consultas de inspección que van al notebook aparte.
+
+    Tres filtros, y el tercero es el que importa: una consulta que lee
+    ``WORK.X`` depende del nodo que la produce, y ``WORK`` no sobrevive al
+    notebook que lo creó. Moverla la rompería, así que se queda en el de su
+    flujo aunque eso deje el criterio menos parejo — mejor disparejo que roto.
+
+    Con ``output_strategy: single`` no hay a dónde separar: todo va al mismo
+    archivo.
+    """
+    if output_strategy == "single":
+        return set()
+    apart: set[str] = set()
+    for nid, meta in idx.items():
+        if not meta.get("query_preview") or nid in ignored:
+            continue
+        node_doc = load_node(state / "nodes" / f"{nid}.json") or {}
+        if not work_inputs(node_doc):
+            apart.add(nid)
+    return apart
 
 
 def build(state: Path) -> dict:
@@ -265,10 +294,62 @@ def build(state: Path) -> dict:
     placement_overrides = load_placement_overrides(state)
     ambiguous_nodes: list[str] = []
 
+    def make_target(nid: str, pfd_id: str, pfd_label: str, notebook_path: str) -> dict:
+        meta = idx.get(nid, {})
+        deps = sorted({d for d in predecessors.get(nid, []) if d not in ignored})
+        placement = effective_placement({"id": nid, **meta}, placement_overrides)
+        if placement == "ambiguous":
+            ambiguous_nodes.append(nid)
+        # output_tables: salidas calificadas no-WORK del nodo (vista v2) —
+        # son las tablas que la cascada de validación compara contra
+        # referencias SAS.
+        node_doc = load_artifact(state / "nodes" / f"{nid}.json") or {}
+        output_tables = sorted({
+            str(o) for o in node_doc.get("outputs", [])
+            if "." in str(o) and not str(o).upper().startswith("WORK.")
+        })
+        # Datasets del nodo (vista v2 del parser, ya calificados). Antes
+        # quedaban [] "para la fase 6" — pero la fase 6 nunca los
+        # resolvía: el traductor trabajaba a ciegas y los chequeos de
+        # nombres declarados comparaban contra un conjunto vacío.
+        input_datasets = sorted({str(i) for i in node_doc.get("inputs", [])})
+        output_datasets = sorted({str(o) for o in node_doc.get("outputs", [])})
+        return {
+            "node_id": nid,
+            "node_label": meta.get("label", ""),
+            "node_type": meta.get("node_type", ""),
+            "pfd_id": pfd_id,
+            "pfd_label": pfd_label,
+            "strategy": choose_strategy(placement),
+            "placement": placement,
+            "notebook_path": notebook_path,
+            "input_datasets": input_datasets,
+            "output_datasets": output_datasets,
+            "input_dir": None,
+            "input_files": node_inputs.get(nid, []),
+            "output_files": [],
+            "output_tables": output_tables,
+            "reference_csv": node_reference.get(nid),
+            "approved_improvements": node_improvements.get(nid, []),
+            "preprocess_steps": node_preprocess.get(nid, []),
+            "dependencies": deps,
+            "macro_params": sorted(set(node_macro_params.get(nid, []))),
+            "notes": "",
+        }
+
+    # Consultas de inspección que sobrevivieron a la entrevista: van a un
+    # notebook propio en vez de repartirse por los notebooks de sus flujos.
+    # Solo las portables — una consulta que lee WORK.X depende de quien la
+    # produce, y WORK muere con el notebook que lo creó.
+    queries_apart = queries_notebook_nodes(state, idx, ignored, output_strategy)
+
     for flow in flows:
         if not flow.get("migratable_candidate", True):
             continue
-        flow_nodes = [nid for nid in flow.get("node_ids", []) if nid not in ignored]
+        flow_nodes = [
+            nid for nid in flow.get("node_ids", [])
+            if nid not in ignored and nid not in queries_apart
+        ]
         if not flow_nodes:
             continue
 
@@ -287,48 +368,22 @@ def build(state: Path) -> dict:
         flow_nodes.sort(key=lambda nid: idx.get(nid, {}).get("topo_order", 1_000_000))
 
         for nid in flow_nodes:
+            targets.append(make_target(
+                nid, flow.get("pfd_id", ""), flow.get("pfd_label", ""), notebook_path
+            ))
+
+    if queries_apart:
+        # Al final y no intercalado: así la numeración NB-NN de los flujos no
+        # se corre, y como no alimenta a nadie, correr último es lo correcto
+        # (run_all ejecuta por orden alfabético del nombre).
+        nb_index += 1
+        notebook_path = f"output/NB-{nb_index:02d}_{QUERIES_NOTEBOOK_SLUG}.ipynb"
+        notebooks.append(notebook_path)
+        for nid in sorted(queries_apart, key=lambda n: idx.get(n, {}).get("topo_order", 1_000_000)):
             meta = idx.get(nid, {})
-            node_type = meta.get("node_type", "")
-            deps = sorted({d for d in predecessors.get(nid, []) if d not in ignored})
-            placement = effective_placement({"id": nid, **meta}, placement_overrides)
-            if placement == "ambiguous":
-                ambiguous_nodes.append(nid)
-            # output_tables: salidas calificadas no-WORK del nodo (vista v2) —
-            # son las tablas que la cascada de validación compara contra
-            # referencias SAS.
-            node_doc = load_artifact(state / "nodes" / f"{nid}.json") or {}
-            output_tables = sorted({
-                str(o) for o in node_doc.get("outputs", [])
-                if "." in str(o) and not str(o).upper().startswith("WORK.")
-            })
-            # Datasets del nodo (vista v2 del parser, ya calificados). Antes
-            # quedaban [] "para la fase 6" — pero la fase 6 nunca los
-            # resolvía: el traductor trabajaba a ciegas y los chequeos de
-            # nombres declarados comparaban contra un conjunto vacío.
-            input_datasets = sorted({str(i) for i in node_doc.get("inputs", [])})
-            output_datasets = sorted({str(o) for o in node_doc.get("outputs", [])})
-            targets.append({
-                "node_id": nid,
-                "node_label": meta.get("label", ""),
-                "node_type": node_type,
-                "pfd_id": flow.get("pfd_id", ""),
-                "pfd_label": flow.get("pfd_label", ""),
-                "strategy": choose_strategy(placement),
-                "placement": placement,
-                "notebook_path": notebook_path,
-                "input_datasets": input_datasets,
-                "output_datasets": output_datasets,
-                "input_dir": None,
-                "input_files": node_inputs.get(nid, []),
-                "output_files": [],
-                "output_tables": output_tables,
-                "reference_csv": node_reference.get(nid),
-                "approved_improvements": node_improvements.get(nid, []),
-                "preprocess_steps": node_preprocess.get(nid, []),
-                "dependencies": deps,
-                "macro_params": sorted(set(node_macro_params.get(nid, []))),
-                "notes": "",
-            })
+            targets.append(make_target(
+                nid, meta.get("pfd_id", ""), meta.get("pfd_label", ""), notebook_path
+            ))
 
     assumptions = [
         "Plan generado por build_translation_plan.py; el agente debe revisar strategy/notes y el usuario aprobar.",

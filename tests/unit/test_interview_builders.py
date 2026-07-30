@@ -160,7 +160,9 @@ def test_match_ya_resuelto_por_el_matcher_no_se_pregunta(tmp_path: Path) -> None
     assert any(".gitkeep" in e and "descartado" in e for e in cierre.evidence)
 
 
-def _state_con_consultas(tmp_path: Path, n_queries: int = 2) -> Path:
+def _state_con_consultas(
+    tmp_path: Path, n_queries: int = 2, atadas_a_work: tuple[int, ...] = ()
+) -> Path:
     state = _state(
         tmp_path,
         nodes_index={
@@ -192,6 +194,7 @@ def _state_con_consultas(tmp_path: Path, n_queries: int = 2) -> Path:
                 {
                     "code": "PROC SQL;\n  CREATE TABLE WORK.QUERY_FOR_X AS\n"
                     f"  SELECT DISTINCT t1.REGION FROM SRC.C{i} t1;\nQUIT;",
+                    "inputs": ["WORK.PREVIA"] if i in atadas_a_work else [f"SRC.C{i}"],
                     "metadata": {"code_from_last_run": True},
                 }
             ),
@@ -200,38 +203,58 @@ def _state_con_consultas(tmp_path: Path, n_queries: int = 2) -> Path:
     return state
 
 
-def test_query_de_inspeccion_pregunta_con_el_sql_y_recomienda_excluir(
-    tmp_path: Path,
-) -> None:
-    """Decidir sobre una consulta exige ver su SQL, no solo su ID."""
-    state = _state_con_consultas(tmp_path, n_queries=1)
-
-    cards = post_analysis.build_native_node_cards(state)
-    consultas = next(c for c in cards if c.card_id == "B2-scope:queries")
-    question = consultas.questions[0]
-    assert question.id == "Q-B2-4-Query-1"
-    assert question.recommended_default == "Excluir de la migración"
-    assert "CREATE TABLE WORK.QUERY_FOR_X" in question.context
-    assert any("ÚLTIMA ejecución" in e for e in question.evidence)
-
-    # La tarea nativa sin código conserva su default opuesto: excluirla pierde
-    # un paso que nadie puede reconstruir.
-    nativa = next(c for c in cards if c.card_id.endswith("ImportTask-1"))
-    assert nativa.questions[0].recommended_default == "Traducir a mano"
-
-
-def test_las_consultas_de_inspeccion_van_todas_en_una_tarjeta(tmp_path: Path) -> None:
-    """El Query Builder se explica una vez, no una vez por nodo."""
+def test_las_consultas_se_deciden_con_una_pregunta_no_con_N(tmp_path: Path) -> None:
+    """28 consultas son 28 repeticiones de la misma decisión: se pregunta una vez."""
     state = _state_con_consultas(tmp_path, n_queries=4)
 
-    cards = post_analysis.build_native_node_cards(state)
-    consultas = [c for c in cards if c.card_id == "B2-scope:queries"]
-    assert len(consultas) == 1, "las consultas no se preguntan de a una"
-    card = consultas[0]
-    assert [q.id for q in card.questions] == [f"Q-B2-4-Query-{i}" for i in range(1, 5)]
-    # Cada pregunta trae SU propio SQL: agrupar no es fusionar.
-    assert [q.context.count("SRC.C") for q in card.questions] == [1, 1, 1, 1]
-    assert "Enterprise Guide" in card.transition, "el contexto compartido va en la tarjeta"
+    card = post_analysis.build_query_policy_card(state)
+    assert card is not None
+    assert [q.id for q in card.questions] == ["Q-B2-4Q"], "una pregunta, no una por nodo"
+    question = card.questions[0]
+    assert question.options == post_analysis.QUERY_POLICY_OPTIONS
+    assert question.recommended_default == "Excluir todas"
     assert "(4)" in card.title
-    # La tarea nativa sigue teniendo tarjeta propia: pide una descripción.
-    assert any(c.card_id == "B2-scope:native:ImportTask-1" for c in cards)
+    assert any("no corta la cadena" in e for e in question.evidence), (
+        "el default de excluir se sostiene en que no cortan la cadena"
+    )
+
+    # Las consultas ya no viajan con las tareas nativas: esa tarjeta pide una
+    # descripción a mano, y una consulta con SQL no tiene nada que describir.
+    nativas = post_analysis.build_native_node_cards(state)
+    assert [c.card_id for c in nativas] == ["B2-scope:native:ImportTask-1"]
+    assert nativas[0].questions[0].recommended_default == "Traducir a mano"
+
+
+def test_sin_consultas_no_hay_tarjeta_de_politica(tmp_path: Path) -> None:
+    """Sin evidencia no hay tarjeta (ADR-0004)."""
+    state = _state(tmp_path, nodes_index={"nodes": [{"id": "CodeTask-1"}]})
+    assert post_analysis.build_query_policy_card(state) is None
+    assert post_analysis.build_query_review_cards(state) == []
+
+
+def test_revisar_abre_una_tarjeta_por_consulta_con_su_sql(tmp_path: Path) -> None:
+    """Revisar es de a una: cada respuesta queda en el checkpoint al contestarla."""
+    state = _state_con_consultas(tmp_path, n_queries=4)
+
+    cards = post_analysis.build_query_review_cards(state)
+    assert [c.card_id for c in cards] == [f"B2-scope:query:Query-{i}" for i in range(1, 5)]
+    assert [(c.progress.index, c.progress.total) for c in cards] == [
+        (1, 4), (2, 4), (3, 4), (4, 4)
+    ]
+    # Cada tarjeta trae SU propio SQL: separar no es perder el contexto.
+    assert [c.questions[0].context.count("SRC.C") for c in cards] == [1, 1, 1, 1]
+    question = cards[0].questions[0]
+    assert question.id == "Q-B2-4-Query-1", "el node_id viaja en el id de la pregunta"
+    assert question.options == post_analysis.QUERY_REVIEW_OPTIONS
+    assert question.recommended_default == "Descartar"
+    assert any("ÚLTIMA ejecución" in e for e in question.evidence)
+
+
+def test_la_consulta_atada_a_work_lo_dice_en_su_evidencia(tmp_path: Path) -> None:
+    """Aceptarla no la manda al notebook aparte, y el usuario tiene que saberlo."""
+    state = _state_con_consultas(tmp_path, n_queries=2, atadas_a_work=(2,))
+
+    cards = post_analysis.build_query_review_cards(state)
+    portable, atada = cards[0].questions[0], cards[1].questions[0]
+    assert not any("WORK.PREVIA" in e for e in portable.evidence)
+    assert any("WORK.PREVIA" in e and "atada a su flujo" in e for e in atada.evidence)

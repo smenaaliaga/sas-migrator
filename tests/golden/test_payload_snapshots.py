@@ -9,11 +9,45 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from sas_migrator.core.interview import initial, plan_approval, post_analysis
 
 
 def _dump(card) -> dict:
     return card.model_dump(mode="json")
+
+
+@pytest.fixture(scope="module")
+def queries_state(tmp_path_factory):
+    """State con consultas de inspección: el .egp sintético no tiene.
+
+    Dos consultas y una atada a WORK, que es el caso que cambia la evidencia
+    (no viaja al notebook aparte).
+    """
+    state = tmp_path_factory.mktemp("queries") / "state"
+    (state / "nodes").mkdir(parents=True)
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": [
+            {"id": "Query-1", "label": "Constructor de queries", "node_type": "QUERY",
+             "pfd_label": "Salidas", "requires_manual_review": True, "query_preview": True},
+            {"id": "Query-2", "label": "Query Builder 2", "node_type": "QUERY",
+             "pfd_label": "Traspasos", "requires_manual_review": True, "query_preview": True},
+        ]}),
+        encoding="utf-8",
+    )
+    for nid, entrada in (("Query-1", "GG.CLIENTES"), ("Query-2", "WORK.PREVIA")):
+        (state / "nodes" / f"{nid}.json").write_text(
+            json.dumps({
+                "id": nid,
+                "code": f"PROC SQL;\n  CREATE TABLE WORK.QUERY_FOR_X AS\n"
+                        f"  SELECT DISTINCT t1.REGION FROM {entrada} t1;\nQUIT;",
+                "inputs": [entrada],
+                "metadata": {"code_from_last_run": True},
+            }),
+            encoding="utf-8",
+        )
+    return state
 
 
 # ── Guion default ───────────────────────────────────────────────────────────
@@ -33,6 +67,12 @@ def test_snapshot_phase4_native_nodes(synthetic_state, snapshot) -> None:
     cards = post_analysis.build_native_node_cards(synthetic_state)
     assert len(cards) == 1, "el sintético tiene exactamente un nodo nativo (ImportTask-1)"
     snapshot("phase4_native_nodes", [_dump(c) for c in cards])
+
+
+def test_snapshot_phase4_scope_queries(queries_state, snapshot) -> None:
+    card = post_analysis.build_query_policy_card(queries_state)
+    assert len(card.questions) == 1, "N consultas, UNA decisión (como B4b con los prefijos)"
+    snapshot("phase4_scope_queries", _dump(card))
 
 
 def test_blocks_without_evidence_do_not_ask(synthetic_state) -> None:
@@ -90,6 +130,13 @@ def test_snapshot_phase5_plan_approval(synthetic_state, snapshot) -> None:
 def test_snapshot_phase4_scope_exclusion_confirm(synthetic_state, snapshot) -> None:
     card = post_analysis.build_scope_exclusion_confirm_card(synthetic_state, ["PFD-1"])
     snapshot("phase4_scope_exclusion_confirm", _dump(card))
+
+
+def test_snapshot_phase4_query_review(queries_state, snapshot) -> None:
+    """La rama de "Revisar una por una": una tarjeta por consulta, con su SQL."""
+    cards = post_analysis.build_query_review_cards(queries_state)
+    assert [c.card_id for c in cards] == ["B2-scope:query:Query-1", "B2-scope:query:Query-2"]
+    snapshot("phase4_query_review", [_dump(c) for c in cards])
 
 
 def test_snapshot_phase4_improvement_detail(synthetic_state, snapshot) -> None:
@@ -154,10 +201,21 @@ def _all_cards(state_dir):
     return [c for c in cards if c is not None]
 
 
-def test_every_choice_question_has_valid_recommended_default(synthetic_state) -> None:
+def _query_cards(state_dir):
+    """Las tarjetas de consultas viven en su propio fixture (el sintético no
+    tiene query_preview), pero las invariantes del UX lean valen igual."""
+    return [
+        post_analysis.build_query_policy_card(state_dir),
+        *post_analysis.build_query_review_cards(state_dir),
+    ]
+
+
+def test_every_choice_question_has_valid_recommended_default(
+    synthetic_state, queries_state
+) -> None:
     """El default recomendado siempre existe y es una opción real — el camino
     fácil ('no sé' / recomendado) nunca requiere escribir."""
-    for card in _all_cards(synthetic_state):
+    for card in [*_all_cards(synthetic_state), *_query_cards(queries_state)]:
         for q in card.questions:
             if q.options:
                 assert q.recommended_default, f"{card.card_id}/{q.id} sin default recomendado"
@@ -166,7 +224,7 @@ def test_every_choice_question_has_valid_recommended_default(synthetic_state) ->
                 )
 
 
-def test_transitions_are_micro_lines_not_recaps(synthetic_state) -> None:
-    for card in _all_cards(synthetic_state):
+def test_transitions_are_micro_lines_not_recaps(synthetic_state, queries_state) -> None:
+    for card in [*_all_cards(synthetic_state), *_query_cards(queries_state)]:
         assert card.transition.count("\n") == 0, f"{card.card_id}: transición multilínea"
         assert len(card.transition) <= 90, f"{card.card_id}: transición demasiado larga (recap)"

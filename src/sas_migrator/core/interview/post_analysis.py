@@ -6,7 +6,9 @@ cuando la evidencia no amerita preguntar — el UX lean jamás pregunta sin
 evidencia. Reglas heredadas del protocolo v1:
 
 - B2 paso 3: los nodos nativos de EG nunca se omiten en silencio (una tarjeta
-  por nodo, con recomendación).
+  por nodo, con recomendación). Las consultas de inspección son la excepción
+  deliberada: se deciden por política en UNA pregunta, y solo se abren de a
+  una si el usuario lo pide.
 - B4: las ambigüedades no son tarea del usuario; el default es continuar con
   supuestos visibles en el plan.
 - B4b: solo se pregunta lo que la evidencia no resolvió. Una tarjeta por causa
@@ -29,7 +31,7 @@ from sas_migrator.core.models.interview import (
     Question,
     QuestionType,
 )
-from sas_migrator.core.utils.node_io import load_node
+from sas_migrator.core.utils.node_io import load_node, work_inputs
 
 INTERVIEW = "post_analysis"
 PHASE = 4
@@ -38,6 +40,12 @@ PHASE = 4
 MAPPING_CONFIRM_OPTIONS = ["Confirmar todos", "Revisar en texto libre"]
 ORPHAN_OPTIONS = ["Excluirlos", "Mantenerlos"]
 NATIVE_OPTIONS = ["Traducir a mano", "Excluir de la migración"]
+QUERY_POLICY_OPTIONS = [
+    "Excluir todas",
+    "Migrar todas a un notebook aparte",
+    "Revisar una por una",
+]
+QUERY_REVIEW_OPTIONS = ["Descartar", "Agregar al notebook de consultas"]
 PREPROCESS_OPTIONS = ["Sí, automatizar en Python", "No, lo preparo a mano"]
 AMBIGUITY_OPTIONS = ["Dejar como supuestos", "Quiero aclarar alguna"]
 DB_CONNECT_OPTIONS = ["Sí, conectar a la base de datos", "No, usar otra fuente (solo archivos)"]
@@ -261,33 +269,26 @@ def build_scope_exclusion_confirm_card(
 
 
 def build_native_node_cards(state_dir: Path) -> list[InterviewCard]:
-    """Nodos de EG sin código SAS en el .egp — nunca se omiten en silencio.
+    """Tareas nativas de EG sin código extraíble — nunca se omiten en silencio.
 
-    Dos formas distintas porque son dos decisiones distintas. Una tarea nativa
-    sin código exige que el usuario DESCRIBA qué hace: es una tarjeta por nodo,
-    con su texto libre propio. Una consulta de inspección ya trae su SQL a la
-    vista y la decisión es la misma pregunta repetida N veces — van todas en
-    UNA tarjeta, que se lee y se contesta de corrido en vez de hacer al usuario
-    reconstruir el contexto del Query Builder siete veces seguidas.
+    Una tarjeta por nodo, con su texto libre propio: la decisión exige que el
+    usuario DESCRIBA qué hace el nodo, y esa descripción es la especificación
+    que después usa el traductor. Las consultas de inspección salieron de acá
+    (``build_query_policy_card``): sí traen código, así que no hay nada que
+    describir y la decisión es de alcance, no de traducción.
     """
     index = load_json(Path(state_dir) / "nodes_index.json") or {}
-    natives = [
-        n
-        for n in index.get("nodes", [])
-        if n.get("native_task") or n.get("requires_manual_review")
-    ]
-    queries = sorted(
-        (n for n in natives if n.get("query_preview")), key=lambda x: x["id"]
-    )
     others = sorted(
-        (n for n in natives if not n.get("query_preview")), key=lambda x: x["id"]
+        (
+            n
+            for n in index.get("nodes", [])
+            if (n.get("native_task") or n.get("requires_manual_review"))
+            and not n.get("query_preview")
+        ),
+        key=lambda x: x["id"],
     )
 
     cards: list[InterviewCard] = []
-    query_card = _build_query_card(state_dir, queries)
-    if query_card is not None:
-        cards.append(query_card)
-
     for i, n in enumerate(others, start=1):
         label = n.get("label") or n["id"]
         flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
@@ -321,42 +322,105 @@ def build_native_node_cards(state_dir: Path) -> list[InterviewCard]:
     return cards
 
 
-def _build_query_card(state_dir: Path, queries: list[dict]) -> InterviewCard | None:
-    """Las consultas de inspección, todas en una tarjeta, cada una con su SQL."""
+def preview_queries(state_dir: Path) -> list[dict]:
+    """Consultas de inspección de EG, en orden estable.
+
+    El selector es el flag ``query_preview`` que ya dejó el extractor (salidas
+    ``WORK.QUERY_FOR_*`` que nadie consume). Es el MISMO conjunto que rutea la
+    fase 5 al notebook de consultas: si acá y allá divergieran, un nodo podría
+    quedar sin notebook o duplicado en dos.
+    """
+    index = load_json(Path(state_dir) / "nodes_index.json") or {}
+    return sorted(
+        (n for n in index.get("nodes", []) if n.get("query_preview")),
+        key=lambda n: n["id"],
+    )
+
+
+def build_query_policy_card(state_dir: Path) -> InterviewCard | None:
+    """UNA pregunta para las N consultas de inspección.
+
+    Son N repeticiones de la misma decisión, sobre nodos que el extractor ya
+    probó que no alimentan a nadie. Preguntar por nodo cobra N veces algo que
+    se decide una: la misma razón por la que B4b pregunta por causa raíz
+    (prefijo sin confirmar) y no por cada nodo afectado. Quien igual quiera
+    verlas de a una tiene la tercera opción, y ahí sí cada consulta trae su SQL.
+    """
+    queries = preview_queries(state_dir)
     if not queries:
         return None
-    questions = []
+    por_flujo: dict[str, int] = {}
     for n in queries:
+        flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+        por_flujo[flujo] = por_flujo.get(flujo, 0) + 1
+    reparto = " · ".join(
+        f"{flujo} {n}" for flujo, n in sorted(por_flujo.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    return _card(
+        "B2-scope:queries",
+        "B2-scope",
+        f"Consultas de inspección de Enterprise Guide ({len(queries)})",
+        transition="Se armaron en la GUI de EG; ninguna alimenta a otro nodo.",
+        questions=[
+            Question(
+                id="Q-B2-4Q",
+                text=f"¿Qué hacemos con las {len(queries)} consultas de inspección?",
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(QUERY_POLICY_OPTIONS),
+                recommended_default="Excluir todas",
+                evidence=[
+                    f"nodes_index.json: {len(queries)} nodos marcados query_preview",
+                    f"reparto por flujo: {reparto}",
+                    "ninguna de sus salidas la lee otro nodo: excluirlas no corta la cadena",
+                    "el SQL de cada una está en state/nodes/<id>.json",
+                ],
+            )
+        ],
+        progress=CardProgress(index=1, total=1),
+    )
+
+
+def build_query_review_cards(state_dir: Path) -> list[InterviewCard]:
+    """Una tarjeta por consulta, con su SQL — solo si el usuario pidió revisar.
+
+    De a una y no las N juntas: la CLI manda las respuestas de una tarjeta
+    recién cuando terminó de preguntarlas todas, así que una tarjeta con N
+    preguntas convierte un Ctrl-C en la número 20 en 19 respuestas perdidas.
+    """
+    queries = preview_queries(state_dir)
+    total = len(queries)
+    cards: list[InterviewCard] = []
+    for i, n in enumerate(queries, start=1):
         label = n.get("label") or n["id"]
         flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
         evidence = [f"nodes_index.json: {n['id']} — flujo {flujo}"]
         if _from_last_run(state_dir, n["id"]):
             evidence.append("SQL recuperado del log de la ÚLTIMA ejecución en EG")
-        questions.append(
-            Question(
-                id=f"Q-B2-4-{n['id']}",
-                text=f"{label} ({n['id']})",
-                question_type=QuestionType.SINGLE_CHOICE,
-                options=list(NATIVE_OPTIONS),
-                recommended_default="Excluir de la migración",
-                context=_query_sql(state_dir, n["id"]),
-                evidence=evidence,
+        atada = work_inputs(_query_node(state_dir, n["id"]))
+        if atada:
+            evidence.append(
+                f"lee {', '.join(atada)}: atada a su flujo, no va al notebook aparte"
+            )
+        cards.append(
+            _card(
+                f"B2-scope:query:{n['id']}",
+                "B2-scope",
+                f"Consulta {i} de {total}: {label}",
+                questions=[
+                    Question(
+                        id=f"Q-B2-4-{n['id']}",
+                        text=f"{label} ({n['id']})",
+                        question_type=QuestionType.SINGLE_CHOICE,
+                        options=list(QUERY_REVIEW_OPTIONS),
+                        recommended_default="Descartar",
+                        context=_query_sql(state_dir, n["id"]),
+                        evidence=evidence,
+                    )
+                ],
+                progress=CardProgress(index=i, total=total),
             )
         )
-    return _card(
-        "B2-scope:queries",
-        "B2-scope",
-        f"Consultas de inspección de Enterprise Guide ({len(queries)})",
-        transition=(
-            "Estas consultas se armaron en la GUI de Enterprise Guide, así que "
-            "no dejan código en el .egp: el SQL de abajo es el que EG generó al "
-            "ejecutarlas. Ninguna de sus salidas la lee otro nodo, por eso "
-            "excluirlas no corta la cadena — pero la decisión es tuya, una por "
-            "una."
-        ),
-        questions=questions,
-        progress=CardProgress(index=1, total=1),
-    )
+    return cards
 
 
 def _query_node(state_dir: Path, node_id: str) -> dict:

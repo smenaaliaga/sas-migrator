@@ -269,8 +269,8 @@ sas-migrator run --workspace mi_migracion --answers-file respuestas.yaml
 ```yaml
 default: recommended
 answers:
-  B2-scope:queries:                    # las consultas de inspección, todas juntas
-    Q-B2-4-Query-abc123: "Excluir de la migración"
+  B2-scope:queries:                    # las consultas de inspección, de una vez
+    Q-B2-4Q: "Excluir todas"
   B1-initial:
     Q-001: "Síntesis mensual de cuentas nacionales"
 ```

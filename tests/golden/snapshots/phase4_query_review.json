@@ -1,0 +1,69 @@
+[
+  {
+    "card_id": "B2-scope:query:Query-1",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B2-scope",
+    "title": "Consulta 1 de 2: Constructor de queries",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B2-4-Query-1",
+        "text": "Constructor de queries (Query-1)",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Descartar",
+          "Agregar al notebook de consultas"
+        ],
+        "source_finding": "",
+        "context": "PROC SQL;\n  CREATE TABLE WORK.QUERY_FOR_X AS\n  SELECT DISTINCT t1.REGION FROM GG.CLIENTES t1;\nQUIT;",
+        "recommended_default": "Descartar",
+        "evidence": [
+          "nodes_index.json: Query-1 — flujo Salidas",
+          "SQL recuperado del log de la ÚLTIMA ejecución en EG"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "validation_error": null,
+    "progress": {
+      "index": 1,
+      "total": 2
+    }
+  },
+  {
+    "card_id": "B2-scope:query:Query-2",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B2-scope",
+    "title": "Consulta 2 de 2: Query Builder 2",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B2-4-Query-2",
+        "text": "Query Builder 2 (Query-2)",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Descartar",
+          "Agregar al notebook de consultas"
+        ],
+        "source_finding": "",
+        "context": "PROC SQL;\n  CREATE TABLE WORK.QUERY_FOR_X AS\n  SELECT DISTINCT t1.REGION FROM WORK.PREVIA t1;\nQUIT;",
+        "recommended_default": "Descartar",
+        "evidence": [
+          "nodes_index.json: Query-2 — flujo Traspasos",
+          "SQL recuperado del log de la ÚLTIMA ejecución en EG",
+          "lee WORK.PREVIA: atada a su flujo, no va al notebook aparte"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "validation_error": null,
+    "progress": {
+      "index": 2,
+      "total": 2
+    }
+  }
+]

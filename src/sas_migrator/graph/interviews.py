@@ -94,6 +94,24 @@ def _ask_scope_flows(state_dir: Path, collected: Collected) -> None:
         # "No, volver a elegir" → re-presentar la selección de flujos.
 
 
+def _ask_query_block(state_dir: Path, collected: Collected) -> None:
+    """Consultas de inspección: una política y, si la piden, la revisión.
+
+    Misma mecánica que ``_ask_scope_flows``: la respuesta de la primera
+    tarjeta decide si hay una segunda tanda. Con "Excluir todas" o "Migrar
+    todas" el bloque termina en UN interrupt, contra los N que costaba antes.
+    """
+    card = post_analysis.build_query_policy_card(state_dir)
+    if card is None:
+        return
+    ans = ask(card)
+    collected.append((card, ans))
+    if _value_of(ans, "Q-B2-4Q") != "Revisar una por una":
+        return
+    for review in post_analysis.build_query_review_cards(state_dir):
+        collected.append((review, ask(review)))
+
+
 def _ask_improvements(state_dir: Path, collected: Collected) -> None:
     for card in post_analysis.build_improvement_cards(state_dir):
         imp_id = card.card_id.split(":", 1)[1]
@@ -186,6 +204,7 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
         collected.append((mapping, ask(mapping)))
 
     _ask_scope_flows(state_dir, collected)
+    _ask_query_block(state_dir, collected)
     for card in post_analysis.build_native_node_cards(state_dir):
         collected.append((card, ask(card)))
 

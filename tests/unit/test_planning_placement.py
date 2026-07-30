@@ -149,3 +149,87 @@ def test_cell_logging_viaja_en_el_plan(tmp_path: Path) -> None:
         yaml.safe_dump({"cell_logging": {"enabled": False}}), encoding="utf-8"
     )
     assert planning.build(state)["cell_logging"] is False, "la entrevista manda sobre config"
+
+
+# ── Notebook de consultas de inspección ─────────────────────────────────────
+
+def _state_con_consultas(tmp_path: Path) -> Path:
+    """Dos flujos; el segundo tiene dos consultas, una atada a WORK."""
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    (state / "migration_state.json").write_text(
+        json.dumps({"project_name": "demo", "egp_file": "demo.egp",
+                    "output_strategy": "notebook-flow"}),
+        encoding="utf-8",
+    )
+    (state / "flow_summary.json").write_text(
+        json.dumps({"flows": [
+            {"pfd_id": "PFD-1", "pfd_label": "Uno", "migratable_candidate": True,
+             "node_ids": ["A"], "notebook_slug": "uno"},
+            {"pfd_id": "PFD-2", "pfd_label": "Dos", "migratable_candidate": True,
+             "node_ids": ["B", "Query-lib", "Query-work"], "notebook_slug": "dos"},
+        ]}),
+        encoding="utf-8",
+    )
+    nodes = [
+        {"id": "A", "pfd_id": "PFD-1", "pfd_label": "Uno", "topo_order": 0},
+        {"id": "B", "pfd_id": "PFD-2", "pfd_label": "Dos", "topo_order": 1},
+        {"id": "Query-lib", "pfd_id": "PFD-2", "pfd_label": "Dos", "topo_order": 2,
+         "query_preview": True},
+        {"id": "Query-work", "pfd_id": "PFD-2", "pfd_label": "Dos", "topo_order": 3,
+         "query_preview": True},
+    ]
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": nodes}), encoding="utf-8"
+    )
+    (state / "nodes" / "Query-lib.json").write_text(
+        json.dumps({"id": "Query-lib", "inputs": ["GG.CLIENTES"]}), encoding="utf-8"
+    )
+    (state / "nodes" / "Query-work.json").write_text(
+        json.dumps({"id": "Query-work", "inputs": ["WORK.PREVIA"]}), encoding="utf-8"
+    )
+    return state
+
+
+def test_consultas_portables_van_a_su_propio_notebook(tmp_path: Path) -> None:
+    """Y las atadas a WORK se quedan: WORK muere con el notebook que lo creó."""
+    state = _state_con_consultas(tmp_path)
+
+    plan = planning.build(state)
+    by_id = {t["node_id"]: t["notebook_path"] for t in plan["targets"]}
+
+    assert by_id["Query-lib"] == "output/NB-03_consultas_inspeccion.ipynb"
+    assert by_id["Query-work"] == "output/NB-02_dos.ipynb"
+    # La numeración de los flujos no se corre: el notebook nuevo va al final.
+    assert by_id["A"] == "output/NB-01_uno.ipynb"
+    assert by_id["B"] == "output/NB-02_dos.ipynb"
+    # El target conserva su flujo de origen para el encabezado del notebook.
+    origen = next(t for t in plan["targets"] if t["node_id"] == "Query-lib")
+    assert (origen["pfd_id"], origen["pfd_label"]) == ("PFD-2", "Dos")
+
+
+def test_consulta_excluida_no_genera_notebook_de_consultas(tmp_path: Path) -> None:
+    state = _state_con_consultas(tmp_path)
+    (state / "ignored_nodes.yaml").write_text(
+        yaml.safe_dump({"ignored_nodes": ["Query-lib"]}), encoding="utf-8"
+    )
+
+    plan = planning.build(state)
+    paths = {t["notebook_path"] for t in plan["targets"]}
+
+    assert "output/NB-03_consultas_inspeccion.ipynb" not in paths
+    assert not any(t["node_id"] == "Query-lib" for t in plan["targets"])
+
+
+def test_output_strategy_single_no_separa_las_consultas(tmp_path: Path) -> None:
+    """Con un solo notebook no hay a dónde separar."""
+    state = _state_con_consultas(tmp_path)
+    (state / "migration_state.json").write_text(
+        json.dumps({"project_name": "demo", "egp_file": "demo.egp",
+                    "output_strategy": "single"}),
+        encoding="utf-8",
+    )
+
+    plan = planning.build(state)
+
+    assert {t["notebook_path"] for t in plan["targets"]} == {"output/flow.ipynb"}

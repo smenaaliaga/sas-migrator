@@ -133,9 +133,19 @@ def _scope_decisions(state_dir: Path, collected: Collected) -> tuple[set[str], d
                         ignored.update(flow.get("node_ids", []))
             if _value_of(ans, "Q-B2-2") == "Excluirlos":
                 ignored.update(post_analysis._orphan_nodes(state_dir))
-        elif card.card_id.startswith("B2-scope:native:") or card.card_id == "B2-scope:queries":
-            # El node_id viaja en el id de la pregunta, no en el de la tarjeta:
-            # la tarjeta de consultas agrupa N nodos y la de tarea nativa, uno.
+        elif card.card_id == "B2-scope:queries":
+            # Política sobre TODAS las consultas de inspección. "Revisar una
+            # por una" no decide nada acá: deciden las tarjetas B2-scope:query.
+            if _value_of(ans, "Q-B2-4Q") == "Excluir todas":
+                ignored.update(n["id"] for n in post_analysis.preview_queries(state_dir))
+        elif card.card_id.startswith("B2-scope:query:"):
+            nid = card.card_id.removeprefix("B2-scope:query:")
+            if _value_of(ans, f"Q-B2-4-{nid}") == "Descartar":
+                ignored.add(nid)
+            # Aceptada no lleva translation_notes: la consulta TIENE código
+            # (del log de EG), así que no hay nada que describir a mano.
+        elif card.card_id.startswith("B2-scope:native:"):
+            # El node_id viaja en el id de la pregunta, no en el de la tarjeta.
             for question in card.questions:
                 nid = question.id.removeprefix("Q-B2-4-")
                 choice = _value_of(ans, question.id)

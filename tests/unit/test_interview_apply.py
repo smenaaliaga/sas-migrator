@@ -312,3 +312,72 @@ def test_gate4_blocks_when_improvement_left_proposed(ws: Path, tmp_path: Path) -
         assert any("M-" in e or "status" in e.lower() for e in errors), errors
     finally:
         (state / "approved_improvements.yaml").write_text(original, encoding="utf-8")
+
+
+# ── B2: consultas de inspección ─────────────────────────────────────────────
+
+def _state_consultas(tmp_path: Path, n: int = 3) -> Path:
+    """State mínimo con N consultas de inspección y un nodo normal."""
+    import json
+
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    (state / "flow_summary.json").write_text(
+        json.dumps({"flows": []}), encoding="utf-8"
+    )
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": [
+            *({"id": f"Query-{i}", "query_preview": True} for i in range(1, n + 1)),
+            {"id": "CodeTask-1"},
+        ]}),
+        encoding="utf-8",
+    )
+    return state
+
+
+def _politica(state: Path, valor: str) -> tuple[InterviewCard, CardAnswers]:
+    card = post_analysis.build_query_policy_card(state)
+    ans = _answer(card, {"Q-B2-4Q": valor})
+    validate_answers(card, ans)
+    return card, ans
+
+
+def test_excluir_todas_ignora_las_consultas_de_una(tmp_path: Path) -> None:
+    """Una respuesta decide por las N: eso es lo que compra la tarjeta única."""
+    state = _state_consultas(tmp_path, n=3)
+
+    ignored, notes = apply._scope_decisions(state, [_politica(state, "Excluir todas")])
+
+    assert ignored == {"Query-1", "Query-2", "Query-3"}
+    assert notes == {}, "una consulta tiene código: no lleva translation_notes"
+
+
+def test_migrar_todas_no_ignora_ninguna(tmp_path: Path) -> None:
+    state = _state_consultas(tmp_path, n=3)
+
+    ignored, _ = apply._scope_decisions(
+        state, [_politica(state, "Migrar todas a un notebook aparte")]
+    )
+
+    assert ignored == set()
+
+
+def test_revisar_deja_decidir_a_las_tarjetas_de_detalle(tmp_path: Path) -> None:
+    """La política de revisar no excluye nada por sí misma; deciden las N."""
+    state = _state_consultas(tmp_path, n=3)
+    collected = [_politica(state, "Revisar una por una")]
+
+    solo_politica, _ = apply._scope_decisions(state, collected)
+    assert solo_politica == set(), "revisar no es excluir"
+
+    elecciones = {"Query-1": "Descartar", "Query-2": "Agregar al notebook de consultas",
+                  "Query-3": "Descartar"}
+    for card in post_analysis.build_query_review_cards(state):
+        nid = card.card_id.removeprefix("B2-scope:query:")
+        ans = _answer(card, {f"Q-B2-4-{nid}": elecciones[nid]})
+        validate_answers(card, ans)
+        collected.append((card, ans))
+
+    ignored, notes = apply._scope_decisions(state, collected)
+    assert ignored == {"Query-1", "Query-3"}
+    assert notes == {}
