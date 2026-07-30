@@ -415,9 +415,20 @@ def _write_api_connections(state_dir: Path, collected: Collected) -> None:
 
 
 def summarize_counts(state_dir: Path, collected: Collected) -> dict:
-    """Conteos para la tarjeta B6 — misma fuente que los artefactos finales."""
+    """Conteos para la tarjeta B6 — misma fuente que los artefactos finales.
+
+    "Misma fuente" incluye el lote: se resuelve con el MISMO ``scope_lote`` que
+    usa ``apply_post_analysis`` para escribir. Sin él, el resumen contaba
+    exclusiones de consultas de flujos diferidos que el archivo final no iba a
+    tener, y supuestos de prefijos que a este lote ni se le preguntaron —
+    números que no cuadraban con nada.
+    """
     state_dir = Path(state_dir)
-    ignored, _ = _scope_decisions(state_dir, collected)
+    lote = _batch_flows(state_dir, collected)
+    scope_lote = (
+        None if lote is None else {str(n) for f in lote for n in f.get("node_ids", [])}
+    )
+    ignored, _ = _scope_decisions(state_dir, collected, scope_lote)
     improvements = _improvement_decisions(collected)
     approved = sum(1 for status, _ in improvements.values() if status == "approved")
     index = load_json(state_dir / "nodes_index.json") or {}
@@ -428,7 +439,7 @@ def summarize_counts(state_dir: Path, collected: Collected) -> dict:
     resueltos = {*confirmed, *noise, *excel}
     unresolved = [
         c["prefix"]
-        for c in post_analysis.unconfirmed_prefixes(state_dir)
+        for c in post_analysis.unconfirmed_prefixes(state_dir, scope_lote)
         if c["prefix"] not in resueltos
     ]
     ev = load_json(state_dir / "analysis_evidence.json") or {}
@@ -438,6 +449,9 @@ def summarize_counts(state_dir: Path, collected: Collected) -> dict:
         "excluded": len(ignored),
         "improvements": approved,
         "assumptions": assumptions,
+        # Lo que sale de ESTA corrida: los nodos del lote que no quedaron
+        # excluidos. None sin lotes, donde el proyecto y la corrida coinciden.
+        "batch": None if scope_lote is None else len(scope_lote - ignored),
     }
 
 

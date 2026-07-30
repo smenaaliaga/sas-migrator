@@ -1129,7 +1129,22 @@ def build_cell_logging_card(state_dir: Path) -> InterviewCard:
 def build_closure_card(state_dir: Path, counts: dict) -> InterviewCard:
     """Q6.1 con conteos calculados desde las decisiones de los bloques previos.
     Q6.2 del protocolo v1 se eliminó: la revisión del plan es el interrupt de
-    aprobación de la Fase 5 (una decisión a la vez)."""
+    aprobación de la Fase 5 (una decisión a la vez).
+
+    Con lote, el resumen abre por lo que sale de ESTA corrida. "Migraremos 150
+    nodos" es cierto del proyecto y falso de la corrida, y puesto solo —encima
+    de un lote de 31— se lee como que la elección del lote no tuvo efecto.
+    """
+    lote = counts.get("batch")
+    proyecto = (
+        f"migraremos {counts.get('migrate', 0)} nodo(s), "
+        f"excluiremos {counts.get('excluded', 0)}"
+    )
+    resumen = (
+        f"Resumen: {proyecto}"
+        if lote is None
+        else f"Resumen: este lote traduce {lote} nodo(s); en todo el proyecto {proyecto}"
+    )
     return _card(
         "B6-closure",
         "B6-closure",
@@ -1138,8 +1153,7 @@ def build_closure_card(state_dir: Path, counts: dict) -> InterviewCard:
             Question(
                 id="Q-B6-1",
                 text=(
-                    f"Resumen: migraremos {counts.get('migrate', 0)} nodo(s), "
-                    f"excluiremos {counts.get('excluded', 0)}, aplicaremos "
+                    f"{resumen}, aplicaremos "
                     f"{counts.get('improvements', 0)} mejora(s) y quedan "
                     f"{counts.get('assumptions', 0)} supuesto(s) visibles. "
                     "¿Procedemos con el plan de traducción?"

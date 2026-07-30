@@ -232,6 +232,11 @@ def test_el_lote_se_nombra_hasta_el_final_de_la_corrida(ws: Path, monkeypatch) -
     assert "este lote traduce: 4 nodo(s) en 1 notebook(s)" in salida
     assert "notebook: output/NB-02_flujo_secundario.ipynb" not in salida
 
+    # El cierre de la fase 4 abre por lo que sale de esta corrida: "migraremos
+    # N" es cierto del proyecto y falso del lote, y solo se leía como que
+    # elegir el lote no había tenido efecto.
+    assert "Resumen: este lote traduce 4 nodo(s); en todo el proyecto" in salida
+
     # Las fases que trabajan solo sobre el lote lo dicen al arrancar: el
     # progreso por nodo ya contaba sobre el lote, pero un "[3/4]" sin contexto
     # se lee como que el proyecto entero son cuatro nodos.
