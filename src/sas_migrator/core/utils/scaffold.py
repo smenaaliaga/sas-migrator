@@ -40,8 +40,10 @@ KEEP_DIRS = ("input/egp", "input/data", "input/docs")
 # Template en el paquete → nombre en el workspace. El gitignore se guarda sin
 # punto: un `.gitignore` dentro del paquete serían reglas reales para esa
 # carpeta, no un template.
+CONFIG_TEMPLATE = "project_config.yaml"
+
 TEMPLATES = {
-    "project_config.yaml": CONFIG_FILENAME,
+    CONFIG_TEMPLATE: CONFIG_FILENAME,
     "env.example": ".env.example",
     "gitignore": ".gitignore",
 }
@@ -68,6 +70,41 @@ def template_text(name: str) -> str:
     return (files("sas_migrator") / "templates" / name).read_text(encoding="utf-8")
 
 
+# Las líneas del template que `init` reescribe según la máquina. Son anclas
+# literales a propósito: sustituir texto preserva los comentarios, que es la
+# mitad del valor del archivo. Un `yaml.safe_dump` los borraría todos.
+PROVIDER_ANCHOR = 'provider: "anthropic"'
+RESOURCE_ANCHOR = 'foundry_resource: ""'
+
+
+def config_text(
+    provider: str | None = None, foundry_resource: str | None = None
+) -> str:
+    """El template de config, con el proveedor ya elegido si se sabe cuál.
+
+    El default del esquema es ``anthropic``, pero una máquina con solo
+    ``ANTHROPIC_FOUNDRY_API_KEY`` en su ``.env`` recibía un workspace que
+    ``doctor`` bloqueaba de entrada, por una credencial que el usuario SÍ tenía
+    —para el otro backend—. Escribir el proveedor correcto convierte ese
+    bloqueo en cero pasos.
+
+    Recibe el proveedor en vez de deducirlo: mirar el entorno es leer
+    credenciales, y ``core/`` no puede depender de ``llm/`` (ni de un entorno).
+    Quien llama sabe de dónde sacarlo — la CLI, de ``llm.env.detect_provider``.
+
+    Sin proveedor no se inventa nada: queda el default del esquema y ``doctor``
+    explica qué falta, que es su trabajo.
+    """
+    text = template_text(CONFIG_TEMPLATE)
+    if provider and provider != "anthropic":
+        text = text.replace(PROVIDER_ANCHOR, f'provider: "{provider}"', 1)
+    if provider == "foundry" and foundry_resource:
+        text = text.replace(
+            RESOURCE_ANCHOR, f'foundry_resource: "{foundry_resource}"', 1
+        )
+    return text
+
+
 def _write_if_absent(path: Path, text: str, rel: str) -> Item:
     if path.exists():
         return Item(rel, EXISTED)
@@ -88,12 +125,22 @@ def _check_egp(egp: Path) -> Path:
     return egp
 
 
-def init_workspace(workspace: Path | str, egp: Path | str | None = None) -> list[Item]:
+def init_workspace(
+    workspace: Path | str,
+    egp: Path | str | None = None,
+    *,
+    provider: str | None = None,
+    foundry_resource: str | None = None,
+) -> list[Item]:
     """Crea (o completa) el workspace y devuelve qué se escribió.
 
     ``egp`` es opcional: sin él, ``input/egp/`` queda vacío y ``doctor`` dice que
     falta. Con él, el archivo se COPIA — el original del usuario no se mueve de
     donde estaba.
+
+    ``provider`` y ``foundry_resource`` los resuelve el caller mirando el
+    entorno (ver ``config_text``); omitidos, el config sale con los defaults
+    del esquema.
     """
     ws = Path(workspace)
     source = _check_egp(Path(egp)) if egp is not None else None
@@ -121,7 +168,15 @@ def init_workspace(workspace: Path | str, egp: Path | str | None = None) -> list
             (target / ".gitkeep").write_text("", encoding="utf-8")
 
     for name, dest in TEMPLATES.items():
-        items.append(_write_if_absent(ws / dest, template_text(name), dest))
+        # El config es el único template que depende de la máquina; el resto se
+        # copia tal cual. La rama va acá y no en `template_text` para que ese
+        # siga siendo "leé el archivo del paquete", sin efectos.
+        text = (
+            config_text(provider, foundry_resource)
+            if name == CONFIG_TEMPLATE
+            else template_text(name)
+        )
+        items.append(_write_if_absent(ws / dest, text, dest))
 
     if source is not None:
         dest = ws / "input" / "egp" / source.name

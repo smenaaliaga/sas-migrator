@@ -18,6 +18,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # solo para anotar; en runtime la config se importa perezosa
+    from sas_migrator.core.config import ProjectConfig
 
 OK = "ok"
 WARN = "warn"
@@ -175,21 +179,67 @@ def check_config(workspace: Path) -> list[Check]:
                 "La fase 7 (verify_tables + cascada) la necesita. Las fases 0-6 corren igual.",
             )
         )
-    if config.run.macro_params:
-        checks.append(
-            Check("run.macro_params", OK, ", ".join(f"{k}={v}" for k, v in config.run.macro_params.items()))
-        )
-    else:
-        checks.append(
-            Check(
-                "run.macro_params",
-                WARN,
-                "vacío",
-                "Las macro vars que el .egp heredaba del entorno (período, "
-                "trimestre) van acá; sin valor el notebook falla al ejecutar.",
-            )
-        )
+    checks.append(_check_macro_params(workspace, config))
     return checks
+
+
+def _macro_vars_del_egp(workspace: Path) -> list[str]:
+    """Las macro vars que ESTE .egp hereda del entorno, si ya se analizó.
+
+    Salen de ``state/analysis_evidence.json`` (fase 2), la MISMA fuente que usa
+    el planner para decidir qué sube a la celda ``parameters``. Antes de esa
+    fase la lista está vacía y el chequeo solo puede decir "vacío"; después
+    puede nombrarlas, que es la diferencia entre un aviso y una instrucción.
+
+    Las credenciales quedan fuera: su destino es ``os.environ``, no este YAML
+    —que se commitea—. Es la regla que ya aplican el planner y el ensamblador.
+    """
+    from sas_migrator.core.planning import as_list, is_credential_macro, load_artifact
+
+    try:
+        evidencia = load_artifact(Path(workspace) / "state" / "analysis_evidence.json")
+    except Exception:
+        return []  # artefacto a medio escribir: no es asunto del preflight
+    nombres = {
+        str(entry.get("variable", "")).strip()
+        for entry in as_list(evidencia, "macro_variables")
+        if isinstance(entry, dict)
+    }
+    return sorted(v for v in nombres if v and not is_credential_macro(v))
+
+
+def _check_macro_params(workspace: Path, config: ProjectConfig) -> Check:
+    """``run.macro_params`` contra lo que el .egp realmente pide.
+
+    La comparación es por nombre EXACTO, igual que el ensamblador
+    (``notebook.py`` → celda ``parameters``): si acá pasara un nombre que allá
+    queda en ``None``, el chequeo estaría mintiendo.
+    """
+    declaradas = config.run.macro_params
+    faltan = [v for v in _macro_vars_del_egp(workspace) if v not in declaradas]
+    resumen = ", ".join(f"{k}={v}" for k, v in declaradas.items())
+
+    if declaradas and not faltan:
+        return Check("run.macro_params", OK, resumen)
+    remedio = (
+        "Sin valor, el notebook falla al ejecutar diciendo cuál falta, en vez "
+        "de correr con un período equivocado."
+    )
+    if faltan:
+        return Check(
+            "run.macro_params",
+            WARN,
+            (f"{resumen} — falta(n) " if declaradas else "vacío — el .egp usa ")
+            + ", ".join(faltan),
+            f"Declaralas en project_config.yaml → run.macro_params. {remedio}",
+        )
+    return Check(
+        "run.macro_params",
+        WARN,
+        "vacío",
+        "Las macro vars que el .egp heredaba del entorno (período, trimestre) "
+        f"van acá; se nombran solas después de la fase 2. {remedio}",
+    )
 
 
 def check_credential(workspace: Path) -> list[Check]:
@@ -311,36 +361,59 @@ def check_dependencies(*, stub: bool = False) -> list[Check]:
     return checks
 
 
-def check_target_env(workspace: Path) -> list[Check]:
-    """¿El entorno local puede EJECUTAR lo que las traducciones pueden importar?
+REQUIREMENTS_FILE = "requirements.txt"
 
-    La allowlist define qué puede importar el código destino; la fase 7 lo
-    ejecuta acá. Una librería permitida y no instalada no rompe la traducción
-    (el chequeo estático no mira el entorno) pero sí la ejecución — mejor
-    saberlo antes que en el notebook 14 de 17.
+
+def check_target_env(workspace: Path) -> list[Check]:
+    """¿El entorno local puede EJECUTAR los notebooks generados?
+
+    Se mide contra ``output/requirements.txt`` —lo que el ensamblador vio que
+    las traducciones importan DE VERDAD— y no contra
+    ``translation.allowed_imports``, que es una lista blanca de PERMISOS.
+
+    La diferencia no es cosmética: la allowlist default permite matplotlib,
+    pyreadstat y scipy, así que un workspace recién creado disparaba el warning
+    aunque ningún notebook las tocara — y encima antes de que exista una sola
+    traducción. Un chequeo que siempre se queja deja de leerse.
     """
-    from sas_migrator.core.config import load_project_config
+    reqs = Path(workspace) / "output" / REQUIREMENTS_FILE
+    if not reqs.is_file():
+        # Todavía no hay traducciones: no hay contrato que verificar. Decirlo
+        # es mejor que callar, porque el chequeo reaparece más tarde.
+        return [
+            Check(
+                "entorno destino",
+                OK,
+                f"se evalúa contra output/{REQUIREMENTS_FILE} (aún sin ensamblar)",
+            )
+        ]
 
     try:
-        allowed = load_project_config(workspace).translation.allowed_imports
-    except Exception:
-        return []  # config rota: ya la reportó check_config
+        lines = reqs.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:  # pragma: no cover - permisos/disco
+        return [Check("entorno destino", WARN, f"no se pudo leer {reqs}: {exc}")]
+
+    required = sorted({
+        line.strip() for line in lines if line.strip() and not line.startswith("#")
+    })
     missing = []
-    for name in sorted(set(allowed)):
+    for name in required:
         try:
             if find_spec(name) is None:
                 missing.append(name)
         except (ImportError, ValueError):
             missing.append(name)
     if not missing:
-        return [Check("translation.allowed_imports", OK, "todas instaladas localmente")]
+        return [
+            Check("entorno destino", OK, f"{len(required)} librería(s) instaladas")
+        ]
     return [
         Check(
-            "translation.allowed_imports",
+            "entorno destino",
             WARN,
             f"sin instalar localmente: {', '.join(missing)}",
-            "La traducción no las necesita, pero la fase 7 ejecuta los "
-            f"notebooks acá: pip install {' '.join(missing)}",
+            f"Los notebooks las importan (output/{REQUIREMENTS_FILE}) y la fase "
+            f"7 los ejecuta acá: pip install {' '.join(missing)}",
         )
     ]
 

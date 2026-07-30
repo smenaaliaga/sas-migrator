@@ -89,3 +89,45 @@ def user_env_hint() -> str:
     return (
         f"Para una key por máquina (sirve desde cualquier carpeta): {USER_ENV}"
     )
+
+
+# Qué variable implica qué backend. El orden es la precedencia: con las dos
+# definidas gana la API directa, que es el default del schema.
+_PROVIDER_BY_VAR = (
+    ("ANTHROPIC_API_KEY", "anthropic"),
+    ("ANTHROPIC_FOUNDRY_API_KEY", "foundry"),
+)
+
+
+def detect_provider(workspace: Path | str | None = None) -> str | None:
+    """Qué backend implica la credencial que hay a mano. None = ninguna.
+
+    Existe para que `init` escriba el proveedor que la máquina puede usar en
+    vez del default del schema. Con una sola key de Foundry en
+    `~/.sas-migrator/.env`, el config neutro (`provider: anthropic`) hace que
+    `doctor` bloquee cada workspace nuevo por una credencial que el usuario ya
+    tiene — solo que para el otro backend.
+
+    No valida la key contra el API: mira qué variable existe, igual que el
+    preflight. Una key equivocada sigue siendo problema de la primera llamada.
+    """
+    import os
+
+    load_env(workspace)
+    for var, provider in _PROVIDER_BY_VAR:
+        if os.environ.get(var):
+            return provider
+    return None
+
+
+def detect_foundry_resource(workspace: Path | str | None = None) -> str | None:
+    """El recurso de Azure declarado en el entorno, si lo hay.
+
+    `ANTHROPIC_FOUNDRY_RESOURCE` ya pisa la config en el cliente y en el
+    preflight; leerlo acá deja que `init` lo escriba en el YAML, que es donde
+    el usuario lo va a buscar. No es secreto: es un nombre de infraestructura.
+    """
+    import os
+
+    load_env(workspace)
+    return os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or None

@@ -95,6 +95,62 @@ def test_doctor_advierte_peculiaridades_de_foundry_y_haiku(tmp_path: Path, monke
     assert "4096" in warns
 
 
+def test_doctor_nombra_las_macro_vars_que_el_egp_necesita(tmp_path: Path) -> None:
+    """Decir «vacío» obliga a ir a buscar cuáles. Después de la fase 2 el
+    migrador YA las sabe: son las que van a la celda `parameters`."""
+    from sas_migrator.service.preflight import check_config
+
+    ws = make_workspace(tmp_path)
+    # Sin config, `check_config` corta antes de llegar a las macro vars.
+    (ws / "project_config.yaml").write_text("", encoding="utf-8")
+    (ws / "state").mkdir()
+    (ws / "state" / "analysis_evidence.json").write_text(
+        json.dumps({"macro_variables": [
+            {"variable": "ANIO", "node_ids": ["1"]},
+            {"variable": "TRIM", "node_ids": ["1"]},
+            # Las credenciales van a os.environ, nunca a este YAML: pedirlas acá
+            # sería empujar al usuario a commitear un secreto.
+            {"variable": "DB_PASSWORD", "node_ids": ["1"]},
+        ]}),
+        encoding="utf-8",
+    )
+
+    macro = next(c for c in check_config(ws) if c.name == "run.macro_params")
+    assert macro.status == WARN
+    assert "ANIO" in macro.detail and "TRIM" in macro.detail
+    assert "PASSWORD" not in macro.detail
+
+    # Declarada una, el chequeo solo reclama la que falta.
+    (ws / "project_config.yaml").write_text(
+        "run:\n  macro_params:\n    ANIO: 2024\n", encoding="utf-8"
+    )
+    macro = next(c for c in check_config(ws) if c.name == "run.macro_params")
+    assert macro.status == WARN
+    assert "TRIM" in macro.detail and "falta" in macro.detail
+
+
+def test_doctor_no_advierte_por_librerias_solo_permitidas(tmp_path: Path) -> None:
+    """`allowed_imports` es una lista BLANCA, no de dependencias: su default
+    permite scipy y pyreadstat, así que compararla contra el entorno hacía que
+    todo workspace nuevo naciera con un warning que nadie podía accionar."""
+    from sas_migrator.service.preflight import check_target_env
+
+    ws = make_workspace(tmp_path)
+    (checks,) = check_target_env(ws)
+    assert checks.status == OK, checks.detail
+
+    # Ensamblado ya: ahora sí hay un contrato real que verificar.
+    (ws / "output").mkdir(exist_ok=True)
+    (ws / "output" / "requirements.txt").write_text(
+        "# emitido por el ensamblador\npandas\nmodulo_que_no_existe\n",
+        encoding="utf-8",
+    )
+    (checks,) = check_target_env(ws)
+    assert checks.status == WARN
+    assert "modulo_que_no_existe" in checks.detail
+    assert "pandas" not in checks.detail, "pandas está instalado; no es un faltante"
+
+
 def test_preflight_sin_directorio_no_sigue_chequeando(tmp_path: Path) -> None:
     report = run_checks(tmp_path / "no-existe")
     assert [c.status for c in report.checks] == [FAIL]

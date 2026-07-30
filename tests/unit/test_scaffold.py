@@ -19,6 +19,8 @@ from sas_migrator.core.config import CONFIG_FILENAME, ProjectConfig, load_projec
 from sas_migrator.core.utils.scaffold import (
     CREATED,
     EXISTED,
+    PROVIDER_ANCHOR,
+    RESOURCE_ANCHOR,
     TEMPLATES,
     WS_DIRS,
     init_workspace,
@@ -37,6 +39,27 @@ def _fake_llm():
     runtime.set_caller(default_fake_caller())
     yield
     runtime.set_caller(None)
+
+
+@pytest.fixture(autouse=True)
+def _sin_credenciales(monkeypatch):
+    """`init` elige el proveedor mirando el entorno; acá ese entorno es vacío.
+
+    Sin esto el test dependería de la máquina: el repo tiene su propio `.env` y
+    `~/.sas-migrator/.env` existe en las de desarrollo, así que `load_env`
+    inyectaría una key real y el config escrito cambiaría según quién corra los
+    tests. Se neutraliza la lectura de archivos, no la lógica de detección:
+    qué variable implica qué backend se sigue ejercitando de verdad.
+    """
+    from sas_migrator.llm import env as env_mod
+
+    monkeypatch.setattr(env_mod, "load_env", lambda workspace=None: None)
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 def test_init_deja_un_workspace_que_doctor_acepta(tmp_path: Path) -> None:
@@ -113,7 +136,86 @@ def test_el_config_escrito_carga_sin_errores(tmp_path: Path) -> None:
     config = load_project_config(ws)
     # Neutro salvo lo que el usuario complete: nada de infraestructura ajena.
     assert config.db.default_server == ""
+    # Sin credencial a la vista no se adivina: rige el default del esquema.
     assert config.llm.provider == "anthropic"
+
+
+def test_init_escribe_el_proveedor_que_la_maquina_puede_usar(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Una máquina con solo la key de Foundry recibía un workspace que `doctor`
+    bloqueaba de entrada, por una credencial que el usuario SÍ tenía.
+
+    Por la CLI y no por `init_workspace`: la detección vive ahí a propósito
+    —`core/` no puede leer credenciales— así que probarla por el scaffold no
+    probaría nada."""
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "mi-recurso")
+    ws = tmp_path / "ws"
+
+    result = CliRunner().invoke(app, ["init", "-w", str(ws)])
+    assert result.exit_code == 0, result.output
+
+    llm = load_project_config(ws).llm
+    assert llm.provider == "foundry"
+    # El recurso no es secreto: si el entorno lo declara, se escribe.
+    assert llm.foundry_resource == "mi-recurso"
+
+
+def test_con_las_dos_keys_gana_la_api_directa(tmp_path: Path, monkeypatch) -> None:
+    """Empate resuelto por el default del esquema, no por el orden del entorno."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "no-es-una-key")
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
+    ws = tmp_path / "ws"
+
+    result = CliRunner().invoke(app, ["init", "-w", str(ws)])
+    assert result.exit_code == 0, result.output
+
+    assert load_project_config(ws).llm.provider == "anthropic"
+
+
+def test_las_anclas_de_sustitucion_siguen_en_el_template() -> None:
+    """`init` reescribe el proveedor por reemplazo de texto —para no perder los
+    comentarios—, así que renombrar la línea en el template lo rompería en
+    silencio: se seguiría escribiendo el config, con el proveedor equivocado."""
+    texto = template_text("project_config.yaml")
+    assert texto.count(PROVIDER_ANCHOR) == 1, PROVIDER_ANCHOR
+    assert texto.count(RESOURCE_ANCHOR) == 1, RESOURCE_ANCHOR
+
+
+# Techo de salida por modelo (tokens). Pedir más es un 400 del API, y con
+# `models_by_task` el techo aplicable cambia por tarea.
+_MAX_OUTPUT = {
+    "claude-haiku-4-5": 64_000,
+    "claude-sonnet-5": 128_000,
+    "claude-opus-5": 128_000,
+}
+
+
+def test_los_defaults_de_llm_son_validos_para_sus_modelos(tmp_path: Path) -> None:
+    """El template ya no trae una config neutra sino una recomendada, así que
+    puede estar MAL: un max_tokens sobre el techo del modelo, o un `effort` a
+    Haiku 4.5 —que lo rechaza—, son errores del API en la primera llamada de
+    una fase, después de que el usuario aprobó el plan."""
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    llm = load_project_config(ws).llm
+
+    def modelo_de(tarea: str) -> str:
+        return llm.models_by_task.get(tarea) or llm.model
+
+    for modelo in {llm.model, *llm.models_by_task.values()}:
+        assert modelo in _MAX_OUTPUT, f"modelo sin techo conocido: {modelo}"
+
+    assert llm.max_tokens <= _MAX_OUTPUT[llm.model]
+    for tarea, tope in llm.max_tokens_by_task.items():
+        assert tope <= _MAX_OUTPUT[modelo_de(tarea)], tarea
+
+    # `effort` y `thinking: adaptive` son de la generación 4.6+: Haiku 4.5 los
+    # rechaza. Por eso el template los pone POR TAREA y no global.
+    assert llm.effort is None and llm.thinking is None
+    for tarea in {*llm.effort_by_task, *llm.thinking_by_task}:
+        assert "haiku" not in modelo_de(tarea).lower(), tarea
 
 
 def test_el_template_nombra_todas_las_claves_del_modelo() -> None:

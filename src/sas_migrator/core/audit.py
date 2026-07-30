@@ -63,14 +63,25 @@ def load_json(path: Path) -> Any:
 # consulta, tablas que puebla) no viven acá: se infieren nodo por nodo, para que
 # las reglas de deriva corran en cualquier proyecto sin configurar nada. Acá
 # queda solo lo que el SAS no dice: política de secretos y qué DataFrames vigilar.
-DEFAULT_HEURISTICS: dict[str, list[str]] = {
-    "env_secret_markers": ["os.environ", "dotenv"],
-    "runtime_df_checks": [],
-}
+#
+# Se DERIVA de `AuditConfig`, que es el esquema: escribir los mismos valores en
+# los dos lados dejaba que se separaran en silencio —cambiar el default en el
+# esquema no cambiaba el de la auditoría—. De paso, el juego de claves
+# overrideables pasa a ser el de la sección, sin lista que mantener.
+def _defaults_del_esquema() -> dict[str, list[str]]:
+    from sas_migrator.core.config import AuditConfig
+
+    seccion = AuditConfig()
+    return {name: list(getattr(seccion, name)) for name in AuditConfig.model_fields}
+
+
+DEFAULT_HEURISTICS: dict[str, list[str]] = _defaults_del_esquema()
 
 
 def load_heuristics(state_dir: Path) -> dict[str, list[str]]:
-    heuristics = dict(DEFAULT_HEURISTICS)
+    # Copia por clave: el shallow copy compartía las listas con la constante de
+    # módulo, así que un caller que mutara la suya cambiaba el default global.
+    heuristics = {key: list(value) for key, value in DEFAULT_HEURISTICS.items()}
 
     # Capa 1: project_config.yaml del workspace (sección audit).
     try:
