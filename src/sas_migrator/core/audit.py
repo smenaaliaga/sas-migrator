@@ -32,6 +32,7 @@ from typing import Any
 
 from sas_migrator.core.http_evidence import extract_http_hosts  # noqa: F401  (re-export histórico)
 from sas_migrator.core.models.validation import NodeTranslationIssueCategory as Cat
+from sas_migrator.core.parser.tokenizer import mask_comments
 from sas_migrator.core.utils.fsio import atomic_write_text, dump_json
 from sas_migrator.core.utils.node_io import load_node
 
@@ -473,15 +474,20 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         return nb_cache[key]
 
     # Cache del código SAS por nodo: se lee en el pre-pass y se reusa en el loop.
+    # Se cachea YA enmascarado — todo consumidor de acá son reglas de deriva por
+    # regex, y un `/* PROC HTTP ... */` comentado no es una fuente que el Python
+    # esté obligado a respetar. `mask_comments` deja los strings, así que las
+    # URLs y las rutas siguen legibles.
     sas_by_id: dict[str, str] = {}
 
     def _sas_code(node_id: str) -> str:
         if node_id not in sas_by_id:
             node_file = state_dir / "nodes" / f"{node_id}.json"
             try:
-                sas_by_id[node_id] = str((load_node(node_file) or {}).get("code", ""))
+                raw = str((load_node(node_file) or {}).get("code", ""))
             except Exception:
-                sas_by_id[node_id] = ""
+                raw = ""
+            sas_by_id[node_id] = mask_comments(raw)
         return sas_by_id[node_id]
 
     # Pre-pass: qué tablas puebla el flujo a partir de una llamada HTTP. Se mira

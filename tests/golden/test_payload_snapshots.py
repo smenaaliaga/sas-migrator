@@ -50,6 +50,26 @@ def queries_state(tmp_path_factory):
     return state
 
 
+@pytest.fixture(scope="module")
+def codeless_state(tmp_path_factory):
+    """State con un CodeTask vacío: el .egp sintético solo tiene la nativa.
+
+    Es el caso real: la tarea existe en ``project.xml`` y el ZIP no trae su
+    ``code.sas``, así que no hay lógica en ningún formato.
+    """
+    state = tmp_path_factory.mktemp("codeless") / "state"
+    state.mkdir(parents=True)
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": [
+            {"id": "CodeTask-vacio", "label": "Salida_Actual", "node_type": "OTHER",
+             "pfd_label": "Proceso Sit_Patri_MUN", "requires_manual_review": True,
+             "native_task": False, "loc": 0, "n_inputs": 0, "n_outputs": 0},
+        ]}),
+        encoding="utf-8",
+    )
+    return state
+
+
 # ── Guion default ───────────────────────────────────────────────────────────
 
 def test_snapshot_phase1_initial(synthetic_state, snapshot) -> None:
@@ -64,9 +84,16 @@ def test_snapshot_phase4_scope_flows(synthetic_state, snapshot) -> None:
 
 
 def test_snapshot_phase4_native_nodes(synthetic_state, snapshot) -> None:
-    cards = post_analysis.build_native_node_cards(synthetic_state)
+    cards = post_analysis.build_codeless_node_cards(synthetic_state)
     assert len(cards) == 1, "el sintético tiene exactamente un nodo nativo (ImportTask-1)"
     snapshot("phase4_native_nodes", [_dump(c) for c in cards])
+
+
+def test_snapshot_phase4_codeless_nodes(codeless_state, snapshot) -> None:
+    """El otro caso de la misma pantalla, con el default opuesto."""
+    cards = post_analysis.build_codeless_node_cards(codeless_state)
+    assert [c.card_id for c in cards] == ["B2-scope:codeless:CodeTask-vacio"]
+    snapshot("phase4_codeless_nodes", [_dump(c) for c in cards])
 
 
 def test_snapshot_phase4_scope_queries(queries_state, snapshot) -> None:
@@ -188,7 +215,7 @@ def _all_cards(state_dir):
     cards = [
         initial.build_initial_card(state_dir),
         post_analysis.build_scope_flows_card(state_dir),
-        *post_analysis.build_native_node_cards(state_dir),
+        *post_analysis.build_codeless_node_cards(state_dir),
         post_analysis.build_db_step1_card(state_dir),
         *post_analysis.build_placement_resolution_cards(state_dir),
         *post_analysis.build_api_connection_cards(state_dir),

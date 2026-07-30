@@ -26,7 +26,7 @@ from pathlib import Path
 
 from sas_migrator.core.utils.fsio import dump_json
 
-DATA_SUFFIXES = {".csv", ".xlsx", ".xls", ".parquet"}
+DATA_SUFFIXES = {".csv", ".xlsx", ".xls", ".xlsb", ".parquet"}
 DOC_SUFFIXES = {".md", ".docx", ".pdf", ".html", ".txt"}
 
 

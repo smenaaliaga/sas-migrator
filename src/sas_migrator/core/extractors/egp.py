@@ -33,16 +33,17 @@ from sas_migrator.core.models.graph import (
     SASNode,
 )
 from sas_migrator.core.parser.statements import parse_sas_code
+from sas_migrator.core.parser.tokenizer import mask_comments
 from sas_migrator.core.utils.node_io import dump_node
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _classify_code(code: str) -> NodeType:
     """Classify SAS code into a NodeType based on leading keywords."""
-    stripped = code.replace('\ufeff', '')  # remove BOM
-    stripped = re.sub(r'/\*.*?\*/', '', stripped, flags=re.DOTALL)  # remove block comments
-    stripped = re.sub(r'\*[^;]*;', '', stripped)  # remove line comments
-    stripped = stripped.strip().upper()
+    # El `re.sub(r'\*[^;]*;')` que hab\u00eda ac\u00e1 es el bug que documenta el
+    # tokenizer: se com\u00eda `monto = a * b;` entero. mask_comments aplica la
+    # sem\u00e1ntica real de SAS (`*` es comentario solo si abre un statement).
+    stripped = mask_comments(code.replace('\ufeff', '')).strip().upper()
 
     # Match leading keyword first
     if re.match(r'PROC\s+SQL\b', stripped):
@@ -90,7 +91,7 @@ def _detect_constructs(code: str) -> list[str]:
     CodeTask con DATA step + PROC SQL reporta ambos. Se guarda en
     ``node.metadata["sas_constructs"]``.
     """
-    cleaned = re.sub(r'/\*.*?\*/', '', code.replace('﻿', ''), flags=re.DOTALL)
+    cleaned = mask_comments(code.replace('﻿', ''))
     constructs: list[str] = []
     for m in _CONSTRUCT_PATTERN.finditer(cleaned):
         if m.group(1):

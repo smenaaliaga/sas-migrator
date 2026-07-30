@@ -152,6 +152,16 @@
           "title": "Macro Params",
           "type": "array"
         },
+        "file_imports": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "File Imports",
+          "type": "array"
+        },
         "notes": {
           "default": "",
           "title": "Notes",

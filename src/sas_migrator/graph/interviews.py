@@ -150,7 +150,7 @@ def _ask_db_block(state_dir: Path, collected: Collected) -> None:
     for card in post_analysis.build_placement_resolution_cards(state_dir):
         rans = ask(card)
         collected.append((card, rans))
-        if _value_of(rans, card.questions[0].id) == "Es una base de datos":
+        if _value_of(rans, card.questions[0].id) == post_analysis.PREFIX_OPTIONS[0]:
             confirmed.append(card.card_id.split("B4b:resolve:", 1)[1])
 
     if _value_of(ans1, "Q-B4b-1") != "Sí, conectar a la base de datos":
@@ -205,7 +205,7 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
 
     _ask_scope_flows(state_dir, collected)
     _ask_query_block(state_dir, collected)
-    for card in post_analysis.build_native_node_cards(state_dir):
+    for card in post_analysis.build_codeless_node_cards(state_dir):
         collected.append((card, ask(card)))
 
     prep = post_analysis.build_preprocessing_card(state_dir)

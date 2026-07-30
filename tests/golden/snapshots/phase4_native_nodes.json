@@ -21,7 +21,7 @@
         "recommended_default": "Traducir a mano",
         "evidence": [
           "nodes_index.json: ImportTask-1 — tipo IMPORT, flujo Flujo Principal",
-          "el extractor no encontró código; excluirlo pierde el paso"
+          "el asistente no guarda SAS (lo genera al ejecutar); excluirlo pierde el paso"
         ]
       }
     ],

@@ -144,7 +144,9 @@ def _scope_decisions(state_dir: Path, collected: Collected) -> tuple[set[str], d
                 ignored.add(nid)
             # Aceptada no lleva translation_notes: la consulta TIENE código
             # (del log de EG), así que no hay nada que describir a mano.
-        elif card.card_id.startswith("B2-scope:native:"):
+        elif card.card_id.startswith(("B2-scope:native:", "B2-scope:codeless:")):
+            # Nativas y nodos sin payload difieren en el texto y en el default,
+            # no en qué significa cada respuesta: se aplican igual.
             # El node_id viaja en el id de la pregunta, no en el de la tarjeta.
             for question in card.questions:
                 nid = question.id.removeprefix("Q-B2-4-")
@@ -171,23 +173,33 @@ def _improvement_decisions(collected: Collected) -> dict[str, tuple[str, str]]:
     return decisions
 
 
-def _db_decisions(state_dir: Path, collected: Collected) -> tuple[bool, list[str], list[str]]:
-    """(conectar a BD, prefijos confirmados BD, prefijos ruta/no-BD)."""
+def _db_decisions(
+    state_dir: Path, collected: Collected
+) -> tuple[bool, list[str], list[str], list[str]]:
+    """(conectar a BD, prefijos BD, prefijos ruta/no-BD, prefijos Excel).
+
+    Excel y ruta de archivos resuelven al mismo placement —ninguno es una BD—;
+    se separan para que la razón del `placement_decisions.yaml` diga cuál fue,
+    y para que el traductor sepa que esas tablas se leen con `pd.read_excel`.
+    """
     connect = False
     confirmed: list[str] = []
     noise: list[str] = []
+    excel: list[str] = []
     for card, ans in collected:
         if card.card_id == "B4b:step1":
             connect = _value_of(ans, "Q-B4b-1") == "Sí, conectar a la base de datos"
         elif card.card_id.startswith("B4b:resolve:"):
             prefix = card.card_id.split("B4b:resolve:", 1)[1]
             choice = _value_of(ans, card.questions[0].id)
-            if choice == "Es una base de datos":
+            if choice == post_analysis.PREFIX_OPTIONS[0]:
                 confirmed.append(prefix)
-            elif choice == "Es una ruta de archivos (no BD)":
+            elif choice == post_analysis.PREFIX_OPTIONS[1]:
+                excel.append(prefix)
+            elif choice == post_analysis.PREFIX_OPTIONS[2]:
                 noise.append(prefix)
             # "No sé" → el nodo queda ambiguous y visible; no se adivina.
-    return connect, sorted(confirmed), sorted(noise)
+    return connect, sorted(confirmed), sorted(noise), sorted(excel)
 
 
 def _cell_logging_decision(collected: Collected) -> bool:
@@ -236,10 +248,24 @@ def _write_db_connections(
     )
 
 
+def _local_reason(unknown: set[str], noise: list[str], excel: list[str]) -> str:
+    """Por qué un nodo dejó de ser ambiguo, nombrando qué dijo el usuario."""
+    partes = []
+    if xs := sorted(unknown & set(excel)):
+        partes.append("prefijos confirmados como archivo Excel: " + ", ".join(xs))
+    if ns := sorted(unknown & set(noise)):
+        partes.append("prefijos confirmados como ruta de archivos: " + ", ".join(ns))
+    return "; ".join(partes)
+
+
 def _write_placement_decisions(
-    state_dir: Path, confirmed: list[str], noise: list[str]
+    state_dir: Path, confirmed: list[str], noise: list[str], excel: list[str] | None = None
 ) -> int:
     """Re-clasifica los nodos ambiguos con los prefijos resueltos por B4b."""
+    excel = excel or []
+    # Excel y "ruta de archivos" son el mismo caso para el placement: no son
+    # BD. La distinción sobrevive en la razón y en el YAML.
+    local = sorted(set(noise) | set(excel))
     from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
     from sas_migrator.core.parser.statements import parse_sas_code, resolve_db_engines
 
@@ -247,7 +273,7 @@ def _write_placement_decisions(
     ambiguous = [n for n in index.get("nodes", []) if n.get("placement") == "ambiguous"]
     resolutions: list[PlacementResolution] = []
 
-    if ambiguous and (confirmed or noise):
+    if ambiguous and (confirmed or local):
         engines = resolve_db_engines(Path(state_dir).parent)
         parses = {}
         for n in ambiguous:
@@ -272,7 +298,7 @@ def _write_placement_decisions(
                 for r in [*parse.inputs, *parse.outputs]
                 if r.libref != "WORK" and r.libref not in db_libs
             }
-            if unknown and unknown <= set(noise):
+            if unknown and unknown <= set(local):
                 touches_db = any(
                     r.libref in db_libs for r in [*parse.inputs, *parse.outputs]
                 )
@@ -280,10 +306,7 @@ def _write_placement_decisions(
                     PlacementResolution(
                         node_id=nid,
                         placement="hybrid" if touches_db else "pandas",
-                        reason=(
-                            "prefijos confirmados como ruta de archivos: "
-                            + ", ".join(sorted(unknown))
-                        ),
+                        reason=_local_reason(unknown, noise, excel),
                     )
                 )
             # sino: sigue ambiguous ("No sé") — visible para la Etapa 4.
@@ -292,6 +315,7 @@ def _write_placement_decisions(
         decisions=resolutions,
         confirmed_prefixes=confirmed,
         noise_prefixes=noise,
+        excel_prefixes=excel,
     )
     atomic_write_yaml(state_dir / "placement_decisions.yaml", _model_dump(doc))
     return len(resolutions)
@@ -355,11 +379,14 @@ def summarize_counts(state_dir: Path, collected: Collected) -> dict:
     approved = sum(1 for status, _ in improvements.values() if status == "approved")
     index = load_json(state_dir / "nodes_index.json") or {}
     total = len(index.get("nodes", []))
-    _, confirmed, noise = _db_decisions(state_dir, collected)
+    _, confirmed, noise, excel = _db_decisions(state_dir, collected)
+    # Supuesto = el usuario no dijo qué era. Cualquiera de las tres respuestas
+    # lo resuelve; solo "No sé" deja el prefijo sin decidir.
+    resueltos = {*confirmed, *noise, *excel}
     unresolved = [
         c["prefix"]
         for c in post_analysis.unconfirmed_prefixes(state_dir)
-        if c["prefix"] not in confirmed and c["prefix"] not in noise
+        if c["prefix"] not in resueltos
     ]
     ev = load_json(state_dir / "analysis_evidence.json") or {}
     assumptions = len(unresolved) + (1 if ev.get("macro_variables") else 0)
@@ -411,7 +438,7 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     atomic_write_yaml(state_dir / "approved_improvements.yaml", {"improvements": decided})
 
     # 4. B4b → db_connections.yaml + placement_decisions.yaml.
-    connect, confirmed, noise = _db_decisions(state_dir, collected)
+    connect, confirmed, noise, excel = _db_decisions(state_dir, collected)
     # Si el usuario nombró librefs como base de datos, hay base de datos. Las
     # tarjetas B4b:resolve:* se preguntan ANTES de cortar por Q-B4b-1, así que
     # `connect=False` con prefijos confirmados es un estado alcanzable — y así
@@ -420,7 +447,7 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     # confirmados se escribe igual, marcado como supuesto.
     if connect or confirmed:
         _write_db_connections(state_dir, collected, confirmed, assumed=not connect)
-    resolved = _write_placement_decisions(state_dir, confirmed, noise)
+    resolved = _write_placement_decisions(state_dir, confirmed, noise, excel)
 
     # 5. B4c → api_connections.yaml (solo si hubo tarjetas de conexión externa).
     _write_api_connections(state_dir, collected)

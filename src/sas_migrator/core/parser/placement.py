@@ -37,7 +37,7 @@ corre su traducción (en ningún motor de datos). Un nodo puede ser
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from sas_migrator.core.parser.statements import DEFAULT_DB_ENGINES, NodeParse
 
@@ -129,6 +129,7 @@ def classify_placement(
         "procedural_evidence": parse.procedural_evidence,
         "order_dependent_procs": procs_de_orden,
         "dataset_files": parse.dataset_files,
+        "file_imports": [asdict(fi) for fi in parse.file_imports],
         "sql_first": sql_first,
         "work_as_temp_table": work_is_db,
     }

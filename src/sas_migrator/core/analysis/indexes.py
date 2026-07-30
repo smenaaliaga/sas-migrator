@@ -28,6 +28,7 @@ from pathlib import Path
 
 from sas_migrator.core.http_evidence import build_http_evidence
 from sas_migrator.core.parser.statements import resolve_db_engines
+from sas_migrator.core.parser.tokenizer import mask_comments, mask_noncode
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import decode_node_code
 
@@ -35,7 +36,7 @@ from sas_migrator.core.utils.node_io import decode_node_code
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-FILE_EXTENSIONS = {"XLSX", "XLS", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
+FILE_EXTENSIONS = {"XLSX", "XLS", "XLSB", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
 SQL_KEYWORDS = {"ON", "WHERE", "GROUP", "ORDER", "LEFT", "RIGHT", "INNER",
                 "OUTER", "FULL", "JOIN", "AS", "USING"}
 
@@ -104,7 +105,14 @@ def declared_libnames(code_upper: str, db_engines: frozenset[str]) -> dict[str, 
 
 
 def qualified_refs(code_upper: str) -> set[tuple[str, str]]:
-    """Referencias LIBREF.TABLA excluyendo WORK, aliases SQL, formatos y extensiones."""
+    """Referencias LIBREF.TABLA excluyendo WORK, aliases SQL, formatos y extensiones.
+
+    Espera el código YA enmascarado (``mask_noncode``): ni un comentario ni un
+    string declaran un libref. La prosa de un comentario calza cualquier cosa
+    (``/*IIi.PROPONE ...*/``), y un hostname citado también
+    (``SERVER_NAME="SRVSPCFILES.BCCH.LOCAL"`` → libref ``BCCH``, tabla
+    ``LOCAL``, en los 8 nodos que copiaron el mismo PROC IMPORT).
+    """
     aliases = sql_aliases(code_upper)
     refs = set()
     for m in re.finditer(r"\b([A-Z][A-Z0-9_]{1,7})\.([A-Z0-9_]+)\b", code_upper):
@@ -149,7 +157,8 @@ def build(state_dir: Path | str) -> None:
     # ── nodes_index.json ────────────────────────────────────────
     declared_db: dict[str, str] = {}   # libref → engine (de todos los LIBNAME del proyecto)
     for n in nodes:
-        for libref, engine in declared_libnames(n.get("code", "").upper(), db_engines).items():
+        upper_code = mask_noncode(n.get("code", "")).upper()
+        for libref, engine in declared_libnames(upper_code, db_engines).items():
             if engine:
                 declared_db[libref] = engine
 
@@ -159,10 +168,20 @@ def build(state_dir: Path | str) -> None:
 
     for n in nodes:
         code = n.get("code", "")
-        upper = code.upper()
+        # Dos vistas del mismo código, porque hay dos clases de detector acá:
+        # - `code_only` (sin comentarios NI strings) para los de SINTAXIS. Un
+        #   `/*IIi.PROPONE ...*/` no declara un libref, un `/* proc import */`
+        #   comentado no declara una importación, y un hostname citado como
+        #   `SERVER_NAME="SRVSPCFILES.BCCH.LOCAL"` tampoco.
+        # - `visible` (sin comentarios, strings intactos) solo para `has_macro`:
+        #   `SERVERPASS="&Password_PASSWORD"` es una macro var de verdad, en SAS
+        #   un string con comillas dobles la resuelve.
+        code_only = mask_noncode(code)
+        visible = mask_comments(code)
+        upper = code_only.upper()
         meta = n.get("metadata", {})
         refs = qualified_refs(upper)
-        writes = write_refs(code)
+        writes = write_refs(code_only)
 
         db_refs = sorted(f"{lib}.{tab}" for lib, tab in refs)
         index_nodes.append({
@@ -190,7 +209,7 @@ def build(state_dir: Path | str) -> None:
             "code_source": meta.get("code_source", ""),
             "flags": {
                 "has_db": bool(refs),
-                "has_macro": "&" in code or "%MACRO" in upper,
+                "has_macro": "&" in visible or "%MACRO" in upper,
                 "has_import_file": "PROC IMPORT" in upper,
                 "has_export_file": "PROC EXPORT" in upper,
                 "native_task": bool(meta.get("native_task", False)),
@@ -255,6 +274,9 @@ def build(state_dir: Path | str) -> None:
         "connect_to_statements": connect_to,
         "detection_notes": [
             "librefs detectados desde el código (LIBNAME + referencias calificadas), no desde metadata de nodos",
+            "los comentarios (/* */ y * ... ;) se ignoran: su prosa no declara librefs ni tablas",
+            "el contenido de los strings se ignora: una ruta o un hostname citado no declara un libref",
+            "en contrapartida, un LIBREF.TABLA que solo exista dentro de código generado (CALL EXECUTE, %STR) no se detecta",
             "se excluyen WORK, aliases SQL declarados en FROM/JOIN, formatos numéricos y extensiones de archivo",
             "unverified_prefixes: prefijos sin LIBNAME y con poca evidencia — confirmar con el usuario en el bloque B4b",
         ],

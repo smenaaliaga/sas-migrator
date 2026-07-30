@@ -334,6 +334,9 @@ def build(state: Path) -> dict:
             "preprocess_steps": node_preprocess.get(nid, []),
             "dependencies": deps,
             "macro_params": sorted(set(node_macro_params.get(nid, []))),
+            # Opciones del PROC IMPORT leídas por el parser (hoja, rango,
+            # formato): el traductor no las adivina del SAS crudo.
+            "file_imports": meta.get("file_imports", []),
             "notes": "",
         }
 

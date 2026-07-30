@@ -60,7 +60,7 @@ def _collect_phase4(state: Path) -> list[tuple[InterviewCard, CardAnswers]]:
     flows = post_analysis.build_scope_flows_card(state)
     collected.append((flows, _answer(flows, {"Q-B2-1": "todos"})))
 
-    for card in post_analysis.build_native_node_cards(state):
+    for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
             (card, _answer(card, {card.questions[0].id: "Traducir a mano"},
                            free_text="Importa el Excel de clientes a WORK."))
@@ -151,7 +151,7 @@ def test_librefs_confirmadas_sin_conectar_igual_dejan_conexion(ws: Path, tmp_pat
     collected: list[tuple[InterviewCard, CardAnswers]] = []
     flows = post_analysis.build_scope_flows_card(state)
     collected.append((flows, _answer(flows, {"Q-B2-1": "todos"})))
-    for card in post_analysis.build_native_node_cards(state):
+    for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
             (card, _answer(card, {card.questions[0].id: "Traducir a mano"},
                            free_text="Importa el Excel de clientes a WORK."))
@@ -185,6 +185,30 @@ def test_librefs_confirmadas_sin_conectar_igual_dejan_conexion(ws: Path, tmp_pat
     assert conns["connections"][0]["assumed"] is True
 
 
+def test_excluir_un_nodo_sin_payload_lo_saca_del_plan(tmp_path: Path) -> None:
+    """La tarjeta `codeless` se aplica igual que la nativa: mismo significado.
+
+    El prefijo del card_id cambió al separar los dos casos; si apply.py mira
+    solo `B2-scope:native:`, la respuesta se pierde y el nodo vacío entra al
+    plan como si nadie hubiera decidido nada.
+    """
+    state = tmp_path / "state"
+    state.mkdir(parents=True)
+    (state / "nodes_index.json").write_text(
+        '{"nodes": [{"id": "CodeTask-vacio", "label": "Salida_Actual", '
+        '"node_type": "OTHER", "requires_manual_review": true, "loc": 0}]}',
+        encoding="utf-8",
+    )
+
+    (card,) = post_analysis.build_codeless_node_cards(state)
+    ans = _answer(card, {card.questions[0].id: "Excluir de la migración"})
+    validate_answers(card, ans)
+
+    ignored, notes = apply._scope_decisions(state, [(card, ans)])
+    assert ignored == {"CodeTask-vacio"}
+    assert notes == {}, "excluido no lleva translation_notes"
+
+
 def test_cell_logging_defaults_off_without_card(ws: Path) -> None:
     """Entrevistas legadas (sin tarjeta B5b) jamás activan el feature solas."""
     state = ws / "state"
@@ -211,10 +235,40 @@ def test_noise_prefix_resolves_to_local_placement(ws: Path) -> None:
         (state / "placement_decisions.yaml").read_text(encoding="utf-8")
     )
     assert decisions["noise_prefixes"] == ["SRC"]
+    assert decisions["excel_prefixes"] == []
     resolved = {d["node_id"]: d["placement"] for d in decisions["decisions"]}
     # SRC como ruta: los nodos trabajan con archivos/WORK → pandas
     assert resolved.get("CodeTask-1") == "pandas"
     assert resolved.get("Query-1") == "pandas"
+
+
+def test_excel_prefix_resolves_like_a_path_but_says_so(ws: Path) -> None:
+    """Un libro Excel no es una BD: el placement es el mismo que el de una ruta.
+
+    Lo que cambia es la trazabilidad —la razón dice qué contestó el usuario— y
+    que el traductor recibe la lista para leer esas tablas con pd.read_excel.
+    """
+    state = ws / "state"
+    collected = []
+    for card in post_analysis.build_placement_resolution_cards(state):
+        collected.append(
+            (card, _answer(card, {card.questions[0].id: "Es un archivo Excel"}))
+        )
+    for card in post_analysis.build_improvement_cards(state):
+        collected.append((card, _answer(card, {card.questions[0].id: "Rechazar"})))
+
+    apply.apply_post_analysis(state, collected)
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["excel_prefixes"] == ["SRC"]
+    assert decisions["noise_prefixes"] == []
+    assert decisions["confirmed_prefixes"] == []
+    resolved = {d["node_id"]: d["placement"] for d in decisions["decisions"]}
+    assert resolved.get("CodeTask-1") == "pandas"
+    assert resolved.get("Query-1") == "pandas"
+    razon = next(d["reason"] for d in decisions["decisions"] if d["node_id"] == "CodeTask-1")
+    assert "Excel" in razon and "SRC" in razon
 
 
 # ── Fase 5 ──────────────────────────────────────────────────────────────────

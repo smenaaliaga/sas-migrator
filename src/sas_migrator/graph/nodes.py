@@ -88,12 +88,11 @@ def phase3_profiling(state: MigrationGraphState) -> dict:
     data_dir = ws / "input" / "data"
     profiles = []
     if data_dir.exists():
-        for f in sorted(data_dir.iterdir()):
-            if f.is_file():
-                try:
-                    profiles.append(core_profiling.profile_file(f))
-                except Exception as exc:  # perfil fallido se reporta, no revienta
-                    profiles.append({"file_path": str(f), "file_type": f.suffix.lstrip("."), "error": str(exc)})
+        for f in core_profiling.data_files(data_dir):
+            try:
+                profiles.append(core_profiling.profile_file(f))
+            except Exception as exc:  # perfil fallido se reporta, no revienta
+                profiles.append({"file_path": str(f), "file_type": f.suffix.lstrip("."), "error": str(exc)})
     _dump_json(st / "profile_report.json", profiles)
 
     if state.get("stub_mode", True):

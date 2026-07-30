@@ -121,3 +121,7 @@ class PlacementDecisions(BaseModel):
     decisions: list[PlacementResolution] = Field(default_factory=list)
     confirmed_prefixes: list[str] = Field(default_factory=list)  # librefs que SÍ son BD
     noise_prefixes: list[str] = Field(default_factory=list)  # falsos positivos (no BD)
+    # Librefs que el usuario identificó como libros Excel. Para el placement son
+    # como los anteriores (no son BD); se separan porque el traductor tiene que
+    # saber que esas tablas se leen con pd.read_excel y no con una conexión.
+    excel_prefixes: list[str] = Field(default_factory=list)

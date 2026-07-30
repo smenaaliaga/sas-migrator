@@ -133,20 +133,20 @@ def test_low_confidence_mapping_becomes_pending_question(tmp_path: Path) -> None
 def test_match_ya_resuelto_por_el_matcher_no_se_pregunta(tmp_path: Path) -> None:
     """`needs_confirmation: false` es el matcher diciendo que ya lo resolvió.
 
-    Un .gitkeep con confianza 0.0 no es una duda que el usuario deba despejar:
-    no genera Q-B1M-2. Pero tampoco se omite en silencio — queda como evidencia
-    del cierre del bloque, la pregunta que sirve para desmentirlo.
+    Confianza baja no es lo mismo que duda: un archivo que el matcher descartó
+    con su razón no genera Q-B1M-2. Pero tampoco se omite en silencio — queda
+    como evidencia del cierre del bloque, la pregunta que sirve para desmentirlo.
     """
     state = _state(
         tmp_path,
         file_mapping={
             "mappings": [
                 {
-                    "file_path": "input/data/.gitkeep",
+                    "file_path": "input/data/salidas_2023.csv",
                     "node_id": None,
                     "confidence": 0.0,
                     "needs_confirmation": False,
-                    "reasons": ["Archivos .gitkeep son marcadores de control de versión"],
+                    "reasons": ["es una salida del propio SAS, no una entrada"],
                 }
             ]
         },
@@ -157,7 +157,7 @@ def test_match_ya_resuelto_por_el_matcher_no_se_pregunta(tmp_path: Path) -> None
         "sin matches que confirmar, solo queda la pregunta de cierre"
     )
     cierre = card.questions[0]
-    assert any(".gitkeep" in e and "descartado" in e for e in cierre.evidence)
+    assert any("salidas_2023.csv" in e and "descartado" in e for e in cierre.evidence)
 
 
 def _state_con_consultas(
@@ -220,9 +220,86 @@ def test_las_consultas_se_deciden_con_una_pregunta_no_con_N(tmp_path: Path) -> N
 
     # Las consultas ya no viajan con las tareas nativas: esa tarjeta pide una
     # descripción a mano, y una consulta con SQL no tiene nada que describir.
-    nativas = post_analysis.build_native_node_cards(state)
+    nativas = post_analysis.build_codeless_node_cards(state)
     assert [c.card_id for c in nativas] == ["B2-scope:native:ImportTask-1"]
     assert nativas[0].questions[0].recommended_default == "Traducir a mano"
+
+
+def test_nodo_sin_payload_recomienda_excluir_no_traducir(tmp_path: Path) -> None:
+    """Nativa y nodo vacío son dos casos, no uno: el default es el opuesto.
+
+    Una nativa esconde su lógica en la configuración del asistente, así que
+    describirla recupera un paso real. Un CodeTask declarado en project.xml
+    sin ``code.sas`` en el .egp está vacío en el origen: recomendar «traducir
+    a mano» le pide al usuario que describa de memoria un nodo que no corre.
+    """
+    state = _state(
+        tmp_path,
+        nodes_index={
+            "nodes": [
+                {
+                    "id": "CodeTask-vacio",
+                    "label": "Salida_Actual",
+                    "node_type": "OTHER",
+                    "pfd_label": "Proceso Sit_Patri_MUN",
+                    "requires_manual_review": True,
+                    "native_task": False,
+                    "loc": 0,
+                    "n_inputs": 0,
+                    "n_outputs": 0,
+                },
+                {
+                    "id": "ImportTask-1",
+                    "label": "Importar Excel",
+                    "node_type": "IMPORT",
+                    "native_task": True,
+                },
+            ]
+        },
+    )
+
+    cards = post_analysis.build_codeless_node_cards(state)
+    assert [c.card_id for c in cards] == [
+        "B2-scope:native:ImportTask-1",
+        "B2-scope:codeless:CodeTask-vacio",
+    ], "las nativas primero: son las únicas que piden trabajo del usuario"
+
+    nativa, vacio = cards
+    assert nativa.questions[0].recommended_default == "Traducir a mano"
+    assert vacio.questions[0].recommended_default == "Excluir de la migración"
+    assert "Nodo sin código en el .egp" in vacio.title, (
+        "llamarlo 'tarea nativa de EG' es la confusión que justifica el default"
+    )
+    # Mismas opciones y mismo id de pregunta: apply.py aplica las dos igual.
+    assert vacio.questions[0].options == post_analysis.CODELESS_OPTIONS
+    assert vacio.questions[0].id == "Q-B2-4-CodeTask-vacio"
+    assert any("no trae su code.sas" in e for e in vacio.questions[0].evidence)
+    assert [(c.progress.index, c.progress.total) for c in cards] == [(1, 2), (2, 2)]
+
+
+def test_consulta_sin_payload_dice_que_el_log_tampoco_la_trae(tmp_path: Path) -> None:
+    """La evidencia nombra la fuente que faltó, no una genérica."""
+    state = _state(
+        tmp_path,
+        nodes_index={
+            "nodes": [
+                {
+                    "id": "Query-9",
+                    "label": "Consulta sin payload",
+                    "node_type": "QUERY",
+                    "pfd_label": "Salidas",
+                    "requires_manual_review": True,
+                    "query_preview": False,
+                }
+            ]
+        },
+    )
+
+    (card,) = post_analysis.build_codeless_node_cards(state)
+    assert card.card_id == "B2-scope:codeless:Query-9"
+    assert any(
+        "log de la última corrida" in e for e in card.questions[0].evidence
+    ), "el rescate desde el log de EG existe; si falló, hay que decirlo"
 
 
 def test_sin_consultas_no_hay_tarjeta_de_politica(tmp_path: Path) -> None:

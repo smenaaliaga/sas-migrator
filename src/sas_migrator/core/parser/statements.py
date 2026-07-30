@@ -106,6 +106,11 @@ _FILE_AS_TARGET = re.compile(r"create\s+table\s*['\"]", re.IGNORECASE)
 # Palabras que siguen a FROM/JOIN pero no son datasets.
 _SQL_STOPWORDS = {"connection", "select", "where", "on", "as", "dual"}
 
+# Opciones de PROC IMPORT que cambian cómo se lee el archivo. El resto
+# (SERVER_NAME=, SERVERUSER=, SERVERPASS= del bridge PC Files Server) no se
+# traduce: en Python el archivo se lee por su ruta, sin servidor intermedio.
+_IMPORT_OPTIONS = {"sheet", "range", "getnames", "datarow"}
+
 
 @dataclass
 class DatasetRef:
@@ -116,6 +121,25 @@ class DatasetRef:
     raw: str
     statement_kind: str  # data | set | merge | sql_from | sql_join | sql_create | ...
     macro_dependent: bool = False
+
+
+@dataclass
+class FileImport:
+    """Un ``PROC IMPORT`` con las opciones que deciden cómo se lee el archivo.
+
+    El ``DATAFILE=`` ya viajaba en ``file_reads``, pero solo la ruta: el resto
+    quedaba en el código y el traductor tenía que adivinar de qué hoja leer.
+    Las opciones no están en el statement del PROC —SAS las separa por ``;``—,
+    así que se juntan acá recorriendo hasta el ``RUN;``.
+    """
+
+    path: str = ""          # DATAFILE=, sin comillas
+    dbms: str = ""          # XLSX | XLSB | EXCEL | EXCELCS | CSV | ...
+    out: str = ""           # dataset destino, "LIBREF.TABLA"
+    sheet: str = ""         # SHEET="TCONS"
+    cell_range: str = ""    # RANGE="Hoja1$A1:D100"
+    getnames: str = ""      # YES | NO
+    datarow: str = ""       # el número, como string
 
 
 @dataclass
@@ -137,6 +161,7 @@ class NodeParse:
     has_sql_expressible_logic: bool = False  # asignaciones, if-then, subsetting if
     procedural_evidence: list[str] = field(default_factory=list)
     dataset_files: list[str] = field(default_factory=list)  # rutas .sas7bdat citadas
+    file_imports: list[FileImport] = field(default_factory=list)  # PROC IMPORT con sus opciones
     statements_total: int = 0
 
 
@@ -258,6 +283,9 @@ def parse_sas_code(code: str) -> NodeParse:
 
     in_sql = False
     in_data_step = False
+    # El PROC IMPORT abierto: sus opciones (SHEET=, RANGE=, ...) llegan como
+    # statements sueltos hasta el RUN;, así que hay que recordar a quién van.
+    in_import: FileImport | None = None
 
     for stmt in statements:
         toks = words(stmt)
@@ -282,10 +310,14 @@ def parse_sas_code(code: str) -> NodeParse:
             parse.procs.append(proc_name)
             in_data_step = False
             in_sql = proc_name == "sql"
+            # Un PROC nuevo cierra el IMPORT anterior aunque no haya RUN;
+            # (es legal en SAS cuando otro PROC lo sigue).
+            in_import = None
             # data= / out= genéricos de PROCs — sobre el statement crudo,
             # porque words() destruye los '=' (era código muerto en el primer
             # borrador; el test de PROC SORT lo protege ahora).
             clean = _DS_OPTS.sub(" ", stmt)
+            out_ref: DatasetRef | None = None
             for m in re.finditer(r"\b(data|out|outdata|base)\s*=\s*([\w&.]+)", clean,
                                  flags=re.IGNORECASE):
                 kind_key = m.group(1).lower()
@@ -297,21 +329,47 @@ def parse_sas_code(code: str) -> NodeParse:
                     parse.macro_refs.append(ref.table)
                 else:
                     target.append(ref)
+                    if kind_key == "out":
+                        out_ref = ref
             # IMPORT/EXPORT: archivos
             if proc_name in ("import", "export"):
                 m = re.search(r"(datafile|outfile)\s*=\s*(\"[^\"]+\"|'[^']+'|\S+)", stmt,
                               flags=re.IGNORECASE)
-                if m:
-                    path = m.group(2).strip("\"'")
+                path = m.group(2).strip("\"'") if m else ""
+                if path:
                     if proc_name == "import":
                         parse.file_reads.append(path)
                     else:
                         parse.file_writes.append(path)
+                if proc_name == "import":
+                    dbms = re.search(r"\bdbms\s*=\s*(\w+)", stmt, flags=re.IGNORECASE)
+                    in_import = FileImport(
+                        path=path,
+                        dbms=dbms.group(1).upper() if dbms else "",
+                        out=f"{out_ref.libref}.{out_ref.table}" if out_ref else "",
+                    )
+                    parse.file_imports.append(in_import)
+            continue
+
+        # Opciones del PROC IMPORT abierto. Se leen del statement CRUDO porque
+        # words() reemplaza los strings por un marcador.
+        if in_import is not None and head in _IMPORT_OPTIONS:
+            m = re.match(rf"\s*{head}\s*=\s*(\"[^\"]*\"|'[^']*'|\S+)", stmt,
+                         flags=re.IGNORECASE)
+            if m:
+                value = m.group(1).strip("\"'")
+                if head == "range":
+                    in_import.cell_range = value
+                elif head == "getnames":
+                    in_import.getnames = value.upper()
+                else:
+                    setattr(in_import, head, value)
             continue
 
         if head in ("quit", "run"):
             in_sql = False
             in_data_step = False
+            in_import = None
             continue
 
         if in_sql:

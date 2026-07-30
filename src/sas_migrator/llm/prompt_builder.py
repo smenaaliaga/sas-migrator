@@ -128,6 +128,7 @@ def build_project_context(
     macro_param_values: dict,
     allowed_imports: list[str] | None = None,
     api_connections: list[dict] | None = None,
+    excel_prefixes: list[str] | None = None,
     cell_logging: bool = False,
 ) -> str | None:
     """Bloque system con lo que el proyecto sabe y el traductor necesitaba.
@@ -168,6 +169,14 @@ def build_project_context(
                     f"- `{host}` → replica la llamada con requests al MISMO host "
                     "y método que el SAS; credenciales por os.environ."
                 )
+    if excel_prefixes:
+        libros = ", ".join(f"`{p}`" for p in excel_prefixes)
+        parts.append(
+            "\n## Librefs que son libros Excel (dicho por el usuario en B4b)\n"
+            f"{libros} NO son bases de datos: sus tablas son hojas de un Excel. "
+            "Se leen con `pd.read_excel(...)` — nunca con una conexión ni con "
+            "`pd.read_sql`."
+        )
     if improvements:
         parts.append(
             "\n## Mejoras aprobadas por el usuario (M-xxx)\n"
@@ -298,23 +307,26 @@ def build_translation_user(
     review_note: str | None = None,
     dependencies_context: dict | None = None,
 ) -> str:
-    head = header_line(
-        {
-            "node_id": target.get("node_id"),
-            "node_label": target.get("node_label", ""),
-            "strategy": target.get("strategy", "pandas"),
-            "placement": target.get("placement"),
-            "dependencies": target.get("dependencies", []),
-            "approved_improvements": target.get("approved_improvements", []),
-            "db_aliases": db_aliases,
-            # Vista v2 del parser: qué consume y qué produce este nodo. Sin
-            # esto el modelo adivinaba los nombres de los DataFrames.
-            "input_datasets": target.get("input_datasets", []),
-            "output_datasets": target.get("output_datasets", []),
-            "output_tables": target.get("output_tables", []),
-            "macro_params": target.get("macro_params", []),
-        }
-    )
+    payload = {
+        "node_id": target.get("node_id"),
+        "node_label": target.get("node_label", ""),
+        "strategy": target.get("strategy", "pandas"),
+        "placement": target.get("placement"),
+        "dependencies": target.get("dependencies", []),
+        "approved_improvements": target.get("approved_improvements", []),
+        "db_aliases": db_aliases,
+        # Vista v2 del parser: qué consume y qué produce este nodo. Sin
+        # esto el modelo adivinaba los nombres de los DataFrames.
+        "input_datasets": target.get("input_datasets", []),
+        "output_datasets": target.get("output_datasets", []),
+        "output_tables": target.get("output_tables", []),
+        "macro_params": target.get("macro_params", []),
+    }
+    # Solo cuando el nodo importa un archivo. Presente siempre —aunque vacía—
+    # cambiaría el header de TODOS los nodos, incluidos los prompts grabados.
+    if target.get("file_imports"):
+        payload["file_imports"] = target["file_imports"]
+    head = header_line(payload)
     user = head
     if dependencies_context:
         user += (

@@ -162,10 +162,10 @@ usan el MISMO ensamblador. El pipeline completo corre sin API key.
 | Archivo | Qué hace |
 |---|---|
 | `extractors/egp.py` | Abre el `.egp` (zip XML), extrae los nodos de código SAS, flujos (PFDs), edges, metadata; escribe `state/nodes/*.json`, `flow_graph.json`, `flow_summary.json` y el **residuo de extracción** (todo lo que no supo interpretar queda declarado). Validado con `.egp` reales de 84 y 175 nodos. |
-| `parser/tokenizer.py` | Semántica SAS real: `/* */`, `* …;` solo si abre statement (el bug v1 destruía `a * b`), strings con comillas escapadas, split por statements. `mask_noncode()` devuelve el fuente con comentarios/strings blanqueados manteniendo la longitud — así los offsets de un regex valen sobre el original (lo usa el split de nodos grandes). |
-| `parser/statements.py` | Parsers dirigidos: `DATA a b;` (ambos outputs), `SET/MERGE`, `CREATE TABLE`, JOINs, `INSERT/DELETE/UPDATE`, LIBNAME, `CONNECT TO`, PROC IMPORT/EXPORT, `&lib..tabla`. `DEFAULT_DB_ENGINES` (~30 engines SAS/ACCESS) + `resolve_db_engines()` con extras/ignores de config. |
+| `parser/tokenizer.py` | Semántica SAS real: `/* */`, `* …;` solo si abre statement (el bug v1 destruía `a * b`), strings con comillas escapadas, split por statements. `mask_noncode()` devuelve el fuente con comentarios/strings blanqueados manteniendo la longitud — así los offsets de un regex valen sobre el original. Es la vista de los detectores de **sintaxis** (`LIBREF.TABLA`, `LIBNAME`, `CONNECT TO`, el split de nodos grandes); `mask_comments()` blanquea solo los comentarios y es la de los detectores del **dato citado** (URLs, rutas y credenciales hardcodeadas, macro vars). |
+| `parser/statements.py` | Parsers dirigidos: `DATA a b;` (ambos outputs), `SET/MERGE`, `CREATE TABLE`, JOINs, `INSERT/DELETE/UPDATE`, LIBNAME, `CONNECT TO`, PROC IMPORT/EXPORT (con sus opciones `DBMS=`/`SHEET=`/`RANGE=`/`GETNAMES=`/`DATAROW=`, que llegan hasta el prompt del traductor), `&lib..tabla`. `DEFAULT_DB_ENGINES` (~30 engines SAS/ACCESS) + `resolve_db_engines()` con extras/ignores de config. |
 | `parser/placement.py` | Clasifica cada nodo: `sql_passthrough / sql_pushdown / pandas / hybrid / utility / ambiguous`, derivado de la estructura (origen BD/WORK/archivo de cada dataset), con evidencia. Regla: replica la localidad que SAS tenía; lo ambiguo va a entrevista B4b, jamás se adivina. |
-| `parser/enrich.py` | Corre en fase 2 tras los índices: agrega placement/razones/macro_refs a `nodes_index.json`. |
+| `parser/enrich.py` | Corre en fase 2 tras los índices: agrega placement/razones/macro_refs y, si el nodo importa archivos, `file_imports` a `nodes_index.json`. |
 
 ### 6.2 Análisis e índices
 

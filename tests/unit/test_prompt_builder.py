@@ -141,6 +141,27 @@ def test_user_sin_extras_no_agrega_secciones_vacias() -> None:
     assert "Nota del analista" not in user
 
 
+def test_el_header_declara_las_opciones_del_proc_import() -> None:
+    """La hoja de un Excel es un dato del SAS, no algo que el modelo deduzca."""
+    target = _target() | {"file_imports": [
+        {"path": "\\\\FS\\CHECK_TCONS.xlsb", "dbms": "EXCELCS", "out": "WORK.T",
+         "sheet": "TCONS", "cell_range": "", "getnames": "", "datarow": ""},
+    ]}
+    head = json.loads(
+        prompt_builder.build_translation_user(target, "PROC IMPORT; RUN;", []).splitlines()[0]
+    )
+    assert head["file_imports"][0]["sheet"] == "TCONS"
+    assert head["file_imports"][0]["dbms"] == "EXCELCS"
+
+
+def test_sin_proc_import_la_clave_no_aparece_en_el_header() -> None:
+    """Un campo vacío en el header cambiaría el prompt de TODOS los nodos."""
+    head = json.loads(
+        prompt_builder.build_translation_user(_target(), "DATA x; RUN;", []).splitlines()[0]
+    )
+    assert "file_imports" not in head
+
+
 # ── json_excerpt: recorte que sigue siendo JSON ─────────────────────────────
 
 def test_json_excerpt_bajo_el_limite_no_toca_nada() -> None:

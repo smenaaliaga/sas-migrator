@@ -198,6 +198,7 @@ class TranslationConfig(_StrictSection):
             "openpyxl",
             "pandas",
             "pyreadstat",
+            "pyxlsb",
             "requests",
             "scipy",
             "sqlalchemy",

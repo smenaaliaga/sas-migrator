@@ -71,6 +71,36 @@ def test_enrich_uses_custom_db_engines_from_project_config(tmp_path: Path) -> No
     assert idx["nodes"][0]["placement"] == "sql_pushdown"
 
 
+def test_las_opciones_del_proc_import_llegan_al_indice(tmp_path: Path) -> None:
+    """El nodo que importa un Excel deja sus opciones en nodes_index.json; el
+    que no importa nada no agrega la clave (el índice lo lee todo el pipeline)."""
+    ws = tmp_path / "ws"
+    state = ws / "state"
+    (state / "nodes").mkdir(parents=True)
+    nodes = [
+        {"id": "CodeTask-IMP", "label": "Importa",
+         "code": ("proc import datafile='\\\\FS\\CHECK_TCONS.xlsb' out=work.t "
+                  "dbms=excelcs replace; sheet='TCONS'; run;")},
+        {"id": "CodeTask-SIN", "label": "Sin import",
+         "code": "data work.b; set work.t; run;"},
+    ]
+    for n in nodes:
+        (state / "nodes" / f"{n['id']}.json").write_text(json.dumps(n), encoding="utf-8")
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": [{"id": n["id"]} for n in nodes]}), encoding="utf-8"
+    )
+
+    enrich_state(state)
+
+    by_id = {n["id"]: n for n in
+             json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))["nodes"]}
+    imports = by_id["CodeTask-IMP"]["file_imports"]
+    assert len(imports) == 1
+    assert imports[0]["sheet"] == "TCONS" and imports[0]["dbms"] == "EXCELCS"
+    assert imports[0]["path"] == "\\\\FS\\CHECK_TCONS.xlsb"
+    assert "file_imports" not in by_id["CodeTask-SIN"]
+
+
 def test_synthetic_placements_route_unconfirmed_librefs_to_interview(tmp_path: Path) -> None:
     """Comportamiento diseñado sobre el .egp sintético:
 

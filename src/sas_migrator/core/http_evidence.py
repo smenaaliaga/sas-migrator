@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from sas_migrator.core.parser.tokenizer import mask_comments
+
 # Cubre `PROC HTTP URL="..."` y `FILENAME f URL "..."` (este sin `=`).
 _URL_RE = re.compile(r"""\burl\s*=?\s*(["'])(.+?)\1""", flags=re.IGNORECASE)
 _SCHEME_HOST_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://([^/\s?\"']+)", flags=re.IGNORECASE)
@@ -43,7 +45,7 @@ def extract_http_hosts(sas_code: str) -> list[str]:
     se descarta: mejor no inferir que inferir mal y reportar un falso positivo.
     """
     hosts: list[str] = []
-    for _, raw in _URL_RE.findall(sas_code):
+    for _, raw in _URL_RE.findall(mask_comments(sas_code)):
         host = _host_of(raw)
         if host and host not in hosts:
             hosts.append(host)
@@ -61,7 +63,12 @@ def extract_http_calls(sas_code: str) -> dict[str, Any]:
     ``sources`` describe el mecanismo SAS (``proc_http`` / ``filename_url``) a
     nivel de nodo — el código SAS no ata cada URL= a su statement sin un parser
     completo, y para la entrevista alcanza saber cómo consulta el nodo.
+
+    Un ``PROC HTTP`` comentado no es una conexión externa: la lectura corre
+    sobre ``mask_comments``, que blanquea los comentarios y deja los strings —
+    la URL misma— intactos.
     """
+    sas_code = mask_comments(sas_code)
     calls: list[dict[str, Any]] = []
     has_dynamic = False
     for _, raw in _URL_RE.findall(sas_code):
@@ -134,6 +141,7 @@ def build_http_evidence(nodes: list[dict], generated_at: str) -> dict[str, Any]:
         "nodes_with_dynamic_url": sorted(dynamic_nodes),
         "detection_notes": [
             "hosts leídos del URL= literal del propio SAS (PROC HTTP / FILENAME URL)",
+            "el código comentado no cuenta: un PROC HTTP dentro de /* */ no es una conexión",
             "URLs armadas con macro variables quedan declaradas en nodes_with_dynamic_url, nunca inferidas",
         ],
     }

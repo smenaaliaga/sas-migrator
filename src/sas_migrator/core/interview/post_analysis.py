@@ -5,8 +5,9 @@ condicionales, de respuestas previas). Devuelven ``InterviewCard`` o ``None``
 cuando la evidencia no amerita preguntar — el UX lean jamás pregunta sin
 evidencia. Reglas heredadas del protocolo v1:
 
-- B2 paso 3: los nodos nativos de EG nunca se omiten en silencio (una tarjeta
-  por nodo, con recomendación). Las consultas de inspección son la excepción
+- B2 paso 3: los nodos sin código extraíble nunca se omiten en silencio (una
+  tarjeta por nodo, con recomendación; nativa de EG y nodo sin payload
+  recomiendan lo opuesto). Las consultas de inspección son la excepción
   deliberada: se deciden por política en UNA pregunta, y solo se abren de a
   una si el usuario lo pide.
 - B4: las ambigüedades no son tarea del usuario; el default es continuar con
@@ -39,7 +40,7 @@ PHASE = 4
 # Opciones canónicas (los tests de snapshot las protegen por regresión).
 MAPPING_CONFIRM_OPTIONS = ["Confirmar todos", "Revisar en texto libre"]
 ORPHAN_OPTIONS = ["Excluirlos", "Mantenerlos"]
-NATIVE_OPTIONS = ["Traducir a mano", "Excluir de la migración"]
+CODELESS_OPTIONS = ["Traducir a mano", "Excluir de la migración"]
 QUERY_POLICY_OPTIONS = [
     "Excluir todas",
     "Migrar todas a un notebook aparte",
@@ -49,7 +50,8 @@ QUERY_REVIEW_OPTIONS = ["Descartar", "Agregar al notebook de consultas"]
 PREPROCESS_OPTIONS = ["Sí, automatizar en Python", "No, lo preparo a mano"]
 AMBIGUITY_OPTIONS = ["Dejar como supuestos", "Quiero aclarar alguna"]
 DB_CONNECT_OPTIONS = ["Sí, conectar a la base de datos", "No, usar otra fuente (solo archivos)"]
-PREFIX_OPTIONS = ["Es una base de datos", "Es una ruta de archivos (no BD)", "No sé"]
+PREFIX_OPTIONS = ["Es una base de datos", "Es un archivo Excel",
+                  "Es una ruta de archivos (no BD)", "No sé"]
 DB_CONNECTION_OPTIONS = ["Usar la conexión por defecto del proyecto", "Especificar otra conexión"]
 DB_ROLE_OPTIONS = ["Solo lectura (fuente)", "Solo escritura (destino)", "Lectura y escritura"]
 DB_MAPPING_OPTIONS = ["Mantener todos los nombres", "Renombrar alguna base"]
@@ -87,9 +89,10 @@ def build_mapping_card(state_dir: Path) -> InterviewCard | None:
 
     high = [m for m in mappings if not _weak(m)]
     # Confianza baja no es lo mismo que duda: el matcher marca
-    # ``needs_confirmation: false`` cuando ya resolvió el caso (un .gitkeep no
-    # es un dato migrable). Eso no se pregunta — pero tampoco desaparece: va
-    # como evidencia de Q-B1M-3, que es justo la pregunta que puede desmentirlo.
+    # ``needs_confirmation: false`` cuando ya resolvió el caso (una salida del
+    # propio SAS no es una entrada). Eso no se pregunta — pero tampoco
+    # desaparece: va como evidencia de Q-B1M-3, que es justo la pregunta que
+    # puede desmentirlo.
     low = [m for m in mappings if _weak(m) and m.get("needs_confirmation", True)]
     discarded = [m for m in mappings if _weak(m) and not m.get("needs_confirmation", True)]
 
@@ -268,14 +271,24 @@ def build_scope_exclusion_confirm_card(
     )
 
 
-def build_native_node_cards(state_dir: Path) -> list[InterviewCard]:
-    """Tareas nativas de EG sin código extraíble — nunca se omiten en silencio.
+def build_codeless_node_cards(state_dir: Path) -> list[InterviewCard]:
+    """Nodos sin código SAS extraíble — nunca se omiten en silencio.
 
-    Una tarjeta por nodo, con su texto libre propio: la decisión exige que el
-    usuario DESCRIBA qué hace el nodo, y esa descripción es la especificación
-    que después usa el traductor. Las consultas de inspección salieron de acá
-    (``build_query_policy_card``): sí traen código, así que no hay nada que
-    describir y la decisión es de alcance, no de traducción.
+    Bajo la misma pantalla conviven dos causas con recomendación OPUESTA, y
+    por eso son dos tarjetas y no una:
+
+    - Tarea nativa de EG (``native_task``): un asistente point-and-click. La
+      lógica existe, pero EG la guarda como configuración y genera el SAS al
+      ejecutar; excluirla pierde un paso real. Default: traducir a mano, y el
+      texto libre del usuario es la especificación que usa el traductor.
+    - Nodo sin payload: una tarea declarada en ``project.xml`` cuyo código no
+      viene en el .egp (``tasks_without_code`` / ``queries_without_payload``
+      del residuo). No hay lógica que describir — pedir una descripción es
+      pedir que se invente. Default: excluir.
+
+    Las consultas de inspección salieron de acá (``build_query_policy_card``):
+    sí traen código, así que no hay nada que describir y la decisión es de
+    alcance, no de traducción.
     """
     index = load_json(Path(state_dir) / "nodes_index.json") or {}
     others = sorted(
@@ -285,41 +298,97 @@ def build_native_node_cards(state_dir: Path) -> list[InterviewCard]:
             if (n.get("native_task") or n.get("requires_manual_review"))
             and not n.get("query_preview")
         ),
-        key=lambda x: x["id"],
+        # Las nativas primero: son las que sí piden trabajo del usuario.
+        key=lambda x: (not x.get("native_task"), x["id"]),
     )
 
     cards: list[InterviewCard] = []
     for i, n in enumerate(others, start=1):
-        label = n.get("label") or n["id"]
-        flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+        card = (
+            _native_node_card(n) if n.get("native_task") else _codeless_node_card(n)
+        )
         cards.append(
-            _card(
-                f"B2-scope:native:{n['id']}",
-                "B2-scope",
-                f"Tarea nativa de EG: {label}",
-                questions=[
-                    Question(
-                        id=f"Q-B2-4-{n['id']}",
-                        text=(
-                            f"El nodo '{label}' ({n['id']}) es una tarea de "
-                            "Enterprise Guide sin código SAS extraíble. ¿Lo "
-                            "excluimos, o lo traducimos a mano con tu "
-                            "descripción de lo que hace?"
-                        ),
-                        question_type=QuestionType.SINGLE_CHOICE,
-                        options=list(NATIVE_OPTIONS),
-                        recommended_default="Traducir a mano",
-                        evidence=[
-                            f"nodes_index.json: {n['id']} — tipo "
-                            f"{n.get('node_type', '?')}, flujo {flujo}",
-                            "el extractor no encontró código; excluirlo pierde el paso",
-                        ],
-                    )
-                ],
-                progress=CardProgress(index=i, total=len(others)),
+            card.model_copy(
+                update={"progress": CardProgress(index=i, total=len(others))}
             )
         )
     return cards
+
+
+def _native_node_card(n: dict) -> InterviewCard:
+    label = n.get("label") or n["id"]
+    flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+    return _card(
+        f"B2-scope:native:{n['id']}",
+        "B2-scope",
+        f"Tarea nativa de EG: {label}",
+        questions=[
+            Question(
+                id=f"Q-B2-4-{n['id']}",
+                text=(
+                    f"El nodo '{label}' ({n['id']}) es una tarea de "
+                    "Enterprise Guide sin código SAS extraíble. ¿Lo "
+                    "excluimos, o lo traducimos a mano con tu "
+                    "descripción de lo que hace?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(CODELESS_OPTIONS),
+                recommended_default="Traducir a mano",
+                evidence=[
+                    f"nodes_index.json: {n['id']} — tipo "
+                    f"{n.get('node_type', '?')}, flujo {flujo}",
+                    "el asistente no guarda SAS (lo genera al ejecutar); "
+                    "excluirlo pierde el paso",
+                ],
+            )
+        ],
+    )
+
+
+def _codeless_node_card(n: dict) -> InterviewCard:
+    """Tarea con código declarado pero ausente del .egp: nada que describir."""
+    label = n.get("label") or n["id"]
+    flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+    es_consulta = str(n.get("node_type", "")).upper() == "QUERY"
+    faltante = (
+        "el .egp no trae el SQL de la consulta ni se pudo recuperar del log "
+        "de la última corrida"
+        if es_consulta
+        else "el .egp declara el nodo pero no trae su code.sas: está vacío"
+    )
+    return _card(
+        f"B2-scope:codeless:{n['id']}",
+        "B2-scope",
+        f"Nodo sin código en el .egp: {label}",
+        questions=[
+            Question(
+                id=f"Q-B2-4-{n['id']}",
+                text=(
+                    f"El nodo '{label}' ({n['id']}) está declarado en el flujo "
+                    "pero el .egp no trae su código. ¿Lo excluimos, o lo "
+                    "traducimos a mano con tu descripción de lo que hace?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(CODELESS_OPTIONS),
+                # Al revés que la nativa: acá no hay lógica guardada en otro
+                # formato, no hay nada. Recomendar «traducir a mano» sería
+                # pedirle al usuario que describa un nodo vacío de memoria.
+                recommended_default="Excluir de la migración",
+                evidence=[
+                    f"nodes_index.json: {n['id']} — tipo "
+                    f"{n.get('node_type', '?')}, {n.get('loc', 0)} líneas, "
+                    f"flujo {flujo}",
+                    faltante,
+                    *(
+                        ["sin datasets de entrada ni salida: ningún nodo "
+                         "depende de sus datos"]
+                        if not n.get("n_inputs") and not n.get("n_outputs")
+                        else []
+                    ),
+                ],
+            )
+        ],
+    )
 
 
 def preview_queries(state_dir: Path) -> list[dict]:
@@ -620,8 +689,8 @@ def build_placement_resolution_cards(state_dir: Path) -> list[InterviewCard]:
             for n in ambiguous
             if any(prefix in str(r) for r in n.get("placement_reasons", []))
         ) or cause["node_ids"]
-        recommended = "Es una base de datos" if (cause["writes"] or len(cause["tables"]) > 2) \
-            else "No sé"
+        recommended = PREFIX_OPTIONS[0] if (cause["writes"] or len(cause["tables"]) > 2) \
+            else PREFIX_OPTIONS[-1]
         evidence = [
             f"db_evidence.json: prefijo {prefix} ({cause['source']}) — "
             f"tablas: {', '.join(map(str, cause['tables'][:6])) or '—'}",
@@ -637,7 +706,7 @@ def build_placement_resolution_cards(state_dir: Path) -> list[InterviewCard]:
                         id=f"Q-B4b-R-{prefix}",
                         text=(
                             f"'{prefix}' se usa como LIBREF.TABLA pero ningún LIBNAME lo "
-                            "declara. ¿Es una base de datos, o una ruta de archivos?"
+                            "declara. ¿De dónde salen esos datos?"
                         ),
                         question_type=QuestionType.SINGLE_CHOICE,
                         options=list(PREFIX_OPTIONS),

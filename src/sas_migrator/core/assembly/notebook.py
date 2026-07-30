@@ -64,7 +64,7 @@ _ESCAPE_ROW_LOOP = re.compile(r"#\s*sas-migrator:\s*permitir-loop-filas\s*[—-]
 # contra el entorno del MIGRADOR era el bug: los notebooks corren en OTRO
 # entorno, documentado por output/requirements.txt.
 DEFAULT_ALLOWED_IMPORTS = frozenset({
-    "matplotlib", "numpy", "openpyxl", "pandas", "pyreadstat", "requests",
+    "matplotlib", "numpy", "openpyxl", "pandas", "pyreadstat", "pyxlsb", "requests",
     "scipy", "sqlalchemy",
 })
 # drop table / if_exists=replace: destruyen DDL (permisos, índices) — el

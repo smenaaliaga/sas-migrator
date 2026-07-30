@@ -13,6 +13,7 @@ integración (tests/integration) sigue siendo la puerta de entrada de cada
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
@@ -98,6 +99,10 @@ def enrich_state(state_dir: Path) -> dict:
             entry["placement_reasons"] = decision.reasons
         entry["macro_refs"] = parse.macro_refs
         entry["dataset_files"] = parse.dataset_files
+        # Solo si hay: nodes_index.json lo lee todo el pipeline y la mayoría de
+        # los nodos no importa archivos. Los lectores usan .get(..., []).
+        if parse.file_imports:
+            entry["file_imports"] = [asdict(fi) for fi in parse.file_imports]
         placements[entry["placement"]] = placements.get(entry["placement"], 0) + 1
         enriched += 1
 

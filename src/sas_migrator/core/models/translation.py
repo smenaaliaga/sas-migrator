@@ -44,6 +44,11 @@ class TranslationTarget(BaseModel):
     # Variables macro que el nodo usa (&ANIO): suben a la celda de parámetros
     # del notebook. Sin este campo en el modelo, validar el plan las borraba.
     macro_params: list[str] = Field(default_factory=list)
+    # Opciones de cada PROC IMPORT del nodo (path, dbms, out, sheet, range,
+    # getnames, datarow) tal como las leyó el parser. Es un pass-through hacia
+    # el prompt y por eso viaja como dict: un modelo anidado obligaría a
+    # versionar el schema del plan cada vez que se soporte una opción más.
+    file_imports: list[dict[str, str]] = Field(default_factory=list)
     notes: str = ""
 
 

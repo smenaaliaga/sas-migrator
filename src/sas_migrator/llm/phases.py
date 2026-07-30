@@ -618,12 +618,19 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
     # unresolvable_import los acepta y requirements.txt los documenta si se usan.
     allowed = sorted(set(tcfg.allowed_imports) | set(sdk_packages(state_dir)))
     cell_logging = bool(plan.get("cell_logging"))
+    # Librefs que el usuario marcó como libros Excel en B4b: para el placement
+    # son "no BD" como cualquier ruta, pero el traductor necesita saber que se
+    # leen con pd.read_excel y no inventarles una conexión.
+    from sas_migrator.core.planning import load_artifact
+
+    decisions = load_artifact(state_dir / "placement_decisions.yaml") or {}
     context_block = prompt_builder.build_project_context(
         connections=conns,
         improvements=_approved_improvements(state_dir),
         macro_param_values=plan.get("macro_param_values") or {},
         allowed_imports=allowed,
         api_connections=load_api_connections(state_dir),
+        excel_prefixes=[str(p) for p in decisions.get("excel_prefixes", [])],
         cell_logging=cell_logging,
     )
     return TranslationSetup(

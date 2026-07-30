@@ -134,6 +134,7 @@ translation:
     - openpyxl
     - pandas
     - pyreadstat
+    - pyxlsb
     - requests
     - scipy
     - sqlalchemy
