@@ -54,6 +54,18 @@ class TracingCaller:
         # serializan — dos workers no pueden intercalar media línea cada uno.
         self._lock = threading.Lock()
 
+    def anunciar_config(self, *tasks: str) -> None:
+        """Delega el anuncio al caller de adentro; no hay nada que trazar.
+
+        Sin esto el método sería inalcanzable en una corrida real: el caller
+        SIEMPRE viaja envuelto en este decorador, así que la fase que quisiera
+        adelantar su anuncio se comería un AttributeError. Los callers que no
+        lo implementan (los fakes viejos de un test) no rompen: se ignora.
+        """
+        anunciar = getattr(self._inner, "anunciar_config", None)
+        if anunciar is not None:
+            anunciar(*tasks)
+
     def _write(self, record: dict) -> None:
         self._trace_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:

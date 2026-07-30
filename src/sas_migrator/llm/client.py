@@ -25,6 +25,7 @@ YAML. Un proveedor que no sea Claude implicaría una clase nueva que cumpla
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -33,6 +34,21 @@ from sas_migrator.core.config import LlmConfig
 from sas_migrator.llm.errors import NeedsHuman
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass(frozen=True)
+class TaskConfig:
+    """Los cuatro parámetros que la config resuelve POR TAREA.
+
+    Existe para que el request y el anuncio no puedan divergir: los dos salen
+    de `_resolver_tarea`, así que adelantar el anuncio a antes de la primera
+    llamada no lo convierte en un cálculo aparte que puede quedar viejo.
+    """
+
+    model: str
+    max_tokens: int
+    thinking: str | None
+    effort: str | None
 
 
 class StructuredCaller(Protocol):
@@ -45,6 +61,8 @@ class StructuredCaller(Protocol):
         output_model: type[T],
         max_tokens: int | None = None,
     ) -> T: ...
+
+    def anunciar_config(self, *tasks: str) -> None: ...
 
 
 class AnthropicCaller:
@@ -74,8 +92,10 @@ class AnthropicCaller:
         self._tls = threading.local()
         # Tareas cuya configuración ya se anunció (una vez por corrida, no por
         # llamada). Se comparte entre threads a propósito: con max_workers>1 el
-        # anuncio de `translation` tiene que salir una sola vez, no ocho.
+        # anuncio de `translation` tiene que salir una sola vez, no ocho — y el
+        # lock es lo que lo garantiza, porque el test-and-set no es atómico.
         self._config_anunciada: set[str] = set()
+        self._anuncio_lock = threading.Lock()
         self._client = self._build_client(anthropic, self.config)
         # "auto" arranca nativo y degrada a tool en el primer rechazo del
         # backend; el modo resuelto se conserva para el resto de la corrida.
@@ -266,27 +286,48 @@ class AnthropicCaller:
                 thinking=thinking, effort=effort,
             )
 
-    def _anunciar_config(
-        self,
-        task: str,
-        model: str,
-        max_tokens: int,
-        thinking: str | None,
-        effort: str | None,
-    ) -> None:
-        """Dice con qué se está llamando, la primera vez que se usa cada tarea.
+    def _resolver_tarea(self, task: str, max_tokens: int | None = None) -> TaskConfig:
+        """Modelo, tope de salida, razonamiento y esfuerzo de una tarea.
 
-        Sale de las MISMAS variables resueltas que viajan en el request, así que
-        no puede mentir: si alguien cambia la resolución por tarea, el anuncio
-        cambia solo. Y vive acá y no en cada fase porque así cubre las siete
-        tareas sin que ninguna tenga que acordarse de anunciarse.
-
-        Una vez por tarea, no por llamada: la fase 6 son cientos de llamadas con
-        la misma configuración.
+        Punto ÚNICO de resolución: lo consume el request y lo consume el
+        anuncio. Mientras siga así, el anuncio no puede describir una llamada
+        distinta de la que se hace.
         """
-        if task in self._config_anunciada:
-            return
-        self._config_anunciada.add(task)
+        return TaskConfig(
+            model=self.config.models_by_task.get(task) or self.config.model,
+            max_tokens=(
+                max_tokens
+                or self.config.max_tokens_by_task.get(task)
+                or self.config.max_tokens
+            ),
+            # Con modelos mezclados, mandarle `effort` al que no lo soporta es
+            # un 400: por eso también se resuelven por tarea.
+            thinking=self.config.thinking_by_task.get(task) or self.config.thinking,
+            effort=self.config.effort_by_task.get(task) or self.config.effort,
+        )
+
+    def anunciar_config(self, *tasks: str) -> None:
+        """Declara con qué se va a llamar a cada tarea. Una vez por tarea.
+
+        Público y variádico para que una fase ADELANTE el anuncio de las tareas
+        que sabe que va a usar, antes de abrir su bloque de progreso. Sin eso el
+        anuncio salía dentro del primer item —indentado bajo él— y se leía como
+        una propiedad de ESE item y no de la fase entera; con max_workers>1 era
+        peor, porque el de `verify` aterrizaba en medio del progreso paralelo,
+        pegado a una línea con la que no tiene nada que ver.
+
+        Adelantarlo no lo desacopla del request: sale de `_resolver_tarea`, el
+        mismo que arma la llamada. Y `call` sigue anunciando lo que nadie
+        adelantó — ninguna tarea puede correr sin declarar con qué corre.
+        """
+        for task in tasks:
+            self._anunciar(task, self._resolver_tarea(task))
+
+    def _anunciar(self, task: str, cfg: TaskConfig) -> None:
+        with self._anuncio_lock:
+            if task in self._config_anunciada:
+                return
+            self._config_anunciada.add(task)
 
         import sys
 
@@ -294,12 +335,14 @@ class AnthropicCaller:
         # decide distinto (Haiku 4.5 no piensa, Sonnet 5 sí). Escribir un valor
         # concreto que no mandamos sería inventar.
         partes = [
-            model,
-            f"max_tokens {max_tokens:,}",
-            f"thinking {thinking or '—'}",
-            f"effort {effort or '—'}",
+            cfg.model,
+            f"max_tokens {cfg.max_tokens:,}",
+            f"thinking {cfg.thinking or '—'}",
+            f"effort {cfg.effort or '—'}",
         ]
-        print(f"    LLM · {task}: " + " · ".join(partes), file=sys.stderr, flush=True)
+        # Dos espacios: es hermano de las líneas de progreso de la fase, no
+        # hijo de ninguna. La sangría de cuatro lo colgaba del item de al lado.
+        print(f"  LLM · {task}: " + " · ".join(partes), file=sys.stderr, flush=True)
 
     @staticmethod
     def _validate_repairing(payload: Any, output_model: type[T]) -> T:
@@ -378,24 +421,17 @@ class AnthropicCaller:
         # Sin reset, una llamada que falla en transporte deja el usage de la
         # llamada ANTERIOR y el trace le atribuye tokens que no consumió.
         self.last_usage = None
-        resolved_max_tokens = (
-            max_tokens
-            or self.config.max_tokens_by_task.get(task)
-            or self.config.max_tokens
-        )
-        # Modelo por tarea; last_model queda expuesto para que el trace (y el
-        # costo) registren el modelo REAL de cada llamada, no el default.
-        resolved_model = self.config.models_by_task.get(task) or self.config.model
+        cfg = self._resolver_tarea(task, max_tokens)
+        resolved_max_tokens = cfg.max_tokens
+        resolved_model = cfg.model
+        resolved_thinking = cfg.thinking
+        resolved_effort = cfg.effort
+        # last_model queda expuesto para que el trace (y el costo) registren el
+        # modelo REAL de cada llamada, no el default.
         self.last_model = resolved_model
-        # Razonamiento y esfuerzo, con la misma resolución por tarea: con
-        # modelos mezclados, mandarle `effort` al que no lo soporta es un 400.
-        resolved_thinking = (
-            self.config.thinking_by_task.get(task) or self.config.thinking
-        )
-        resolved_effort = self.config.effort_by_task.get(task) or self.config.effort
-        self._anunciar_config(
-            task, resolved_model, resolved_max_tokens, resolved_thinking, resolved_effort
-        )
+        # Red de seguridad: la fase pudo no adelantar esta tarea, y nada corre
+        # sin declarar con qué corre.
+        self._anunciar(task, cfg)
 
         for attempts in range(1, retries + 1):
             try:
