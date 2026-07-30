@@ -10,6 +10,8 @@ internos viven en los commits y las decisiones en `docs/adr/`.
 
 ## [Unreleased]
 
+## [2.0.0a2] - 2026-07-29
+
 ### Added
 - `sas-migrator init` crea el workspace de una migración: `input/{egp,data,docs}`, `state/`, `output/`, un `project_config.yaml` comentado, `.env.example` y un `.gitignore`. Con `--egp <ruta>` copia además el proyecto a `input/egp/`. Armarlo era 100% a mano y el único hint que había —«copiá `project_config.example.yaml`»— era imposible de seguir con el comando instalado global: ese archivo vivía en la raíz del repo y no viajaba en el wheel. Ahora el template va dentro del paquete. No pisa nada (lo que ya existe se reporta y se deja igual) y no escribe `.env`: la credencial la pone el usuario.
 - `init` escribe el proveedor de LLM que la máquina puede usar, mirando qué credencial hay a mano (`ANTHROPIC_API_KEY` o `ANTHROPIC_FOUNDRY_API_KEY`, en el entorno o en cualquiera de los `.env`), y copia el recurso de Azure si `ANTHROPIC_FOUNDRY_RESOURCE` está declarado. Con una sola key de Foundry en la máquina, cada workspace nuevo nacía con `provider: anthropic` y `doctor` lo bloqueaba de entrada — por una credencial que el usuario sí tenía, para el otro backend. Sin credencial a la vista no se adivina nada.
