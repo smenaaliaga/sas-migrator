@@ -420,6 +420,42 @@ def build(state: Path) -> dict:
     }
 
 
+# Claves que cambian sin que el plan cambie: `generated_at` es un reloj, y
+# `user_approved` lo escribe la aprobación DESPUÉS de construirlo. Compararlas
+# haría "distinto" a todo plan ya aprobado.
+VOLATILE_KEYS = ("generated_at", "user_approved")
+
+
+def _same_plan(a: dict, b: dict) -> bool:
+    return {k: v for k, v in a.items() if k not in VOLATILE_KEYS} == {
+        k: v for k, v in b.items() if k not in VOLATILE_KEYS
+    }
+
+
+def sync(state: Path) -> bool:
+    """Deja ``translation_plan.json`` al día con las decisiones de la fase 4.
+
+    Devuelve True si lo (re)escribió. Reescribirlo baja ``user_approved`` a
+    false a propósito: lo que el usuario aprobó era otro plan.
+
+    Existe porque el plan no se puede escribir ni siempre ni una sola vez. Si
+    se reescribe en cada re-ejecución del nodo (el de la fase 5 se re-ejecuta
+    al reanudar tras el interrupt de aprobación) borra la aprobación recién
+    dada y el pipeline no avanza nunca. Si solo se escribe cuando el archivo
+    falta, un ``rewind --phase 4`` que cambia exclusiones deja un plan viejo
+    que contradice ``ignored_nodes.yaml``, y el gate 5 bloquea con "N nodo(s)
+    fuera del alcance" sin forma de salir. Comparar contra un build fresco
+    resuelve las dos: cambió → se reescribe y se vuelve a aprobar; no cambió →
+    el archivo (y su aprobación) quedan intactos.
+    """
+    fresh = build(state)
+    current = load_artifact(state / "translation_plan.json")
+    if isinstance(current, dict) and _same_plan(current, fresh):
+        return False
+    dump_json(state / "translation_plan.json", fresh)
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build translation_plan.json from state")
     parser.add_argument("--state-dir", default="state", help="State directory (default: state)")

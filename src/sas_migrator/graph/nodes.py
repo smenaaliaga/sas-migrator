@@ -134,20 +134,21 @@ def phase4_post_interview(state: MigrationGraphState) -> dict:
 def phase5_plan(state: MigrationGraphState) -> dict:
     _, st, _ = _paths(state)
     if state.get("stub_mode", True):
-        plan = core_planning.build(st)
-        _dump_json(st / "translation_plan.json", plan)
+        core_planning.sync(st)
         stubs.stub_approve_plan(st)
         return {"current_phase": 5, "notes": ["fase 5: plan construido y aprobado (stub)"]}
 
-    # Escritura previa al interrupt: solo si el plan aún no existe — el nodo se
-    # re-ejecuta al reanudar y no debe pisar el archivo en cada replay.
-    if not (st / "translation_plan.json").exists():
-        _dump_json(st / "translation_plan.json", core_planning.build(st))
+    # Escritura previa al interrupt: solo si el plan quedó distinto de lo que
+    # dicen las decisiones en state/. El nodo se re-ejecuta al reanudar y pisar
+    # el archivo en cada replay borraría la aprobación; no tocarlo nunca deja un
+    # plan viejo tras un `rewind --phase 4` y el gate 5 bloquea sin salida.
+    rehecho = core_planning.sync(st)
     from sas_migrator.graph.interviews import run_plan_approval
 
     approved = run_plan_approval(st)
     note = "aprobado por el usuario" if approved else "RECHAZADO por el usuario (gate 5 bloquea)"
-    return {"current_phase": 5, "notes": [f"fase 5: plan construido; {note}"]}
+    construido = "plan reconstruido (las decisiones cambiaron)" if rehecho else "plan construido"
+    return {"current_phase": 5, "notes": [f"fase 5: {construido}; {note}"]}
 
 
 # ── Fase 6: generación (traducción stub | LLM + ensamblador determinista) ───
