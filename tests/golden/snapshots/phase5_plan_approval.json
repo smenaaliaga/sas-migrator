@@ -28,6 +28,7 @@
     }
   ],
   "allow_free_text": true,
+  "free_text_answers": false,
   "validation_error": null,
   "invalid_question_id": "",
   "progress": null

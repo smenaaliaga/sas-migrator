@@ -31,8 +31,8 @@ class AnswerError(ValueError):
     ``question_id`` señala LA pregunta que falló, cuando falló una sola. Es lo
     que permite al cliente re-preguntar solo esa y conservar el resto de la
     tarjeta ya validado. Queda vacío a propósito en los errores de tarjeta
-    (id equivocado, requeridas faltantes, texto libre no admitido): ahí no hay
-    una respuesta puntual que corregir.
+    (id equivocado, texto libre no admitido, VARIAS requeridas sin contestar):
+    ahí no hay una respuesta puntual que corregir.
     """
 
     def __init__(self, message: str, *, question_id: str = "") -> None:
@@ -93,11 +93,22 @@ def validate_answers(card: InterviewCard, ans: CardAnswers) -> None:
             raise AnswerError(f"{a.question_id}: respuesta vacía", question_id=a.question_id)
         _check_choice(q, str(a.value))
 
-    # Las requeridas deben estar respondidas; el texto libre (contrapropuesta)
-    # es el único camino alternativo válido.
+    # Las requeridas deben estar respondidas. El texto libre solo las reemplaza
+    # donde el `apply` de la tarjeta lo lee como decisión (``free_text_answers``);
+    # en el resto es una nota, y aceptarlo como respuesta perdía la elección sin
+    # decir nada — el usuario creía haber contestado.
     missing = [q.id for q in card.questions if q.required and q.id not in seen]
-    if missing and not ans.free_text.strip():
+    if missing and not (card.free_text_answers and ans.free_text.strip()):
+        # Una sola requerida faltante SÍ tiene culpable: el cliente re-pregunta
+        # esa y conserva el resto de la tarjeta (ver ``retained_answers``).
+        culpable = missing[0] if len(missing) == 1 else ""
+        if ans.free_text.strip():
+            raise AnswerError(
+                f"falta elegir una opción en: {', '.join(missing)} — el texto "
+                f"libre («{ans.free_text.strip()[:60]}») se registra como nota, "
+                "pero no cuenta como respuesta en esta tarjeta",
+                question_id=culpable,
+            )
         raise AnswerError(
-            f"faltan respuestas requeridas: {', '.join(missing)} "
-            "(o escribe una contrapropuesta en texto libre)"
+            f"faltan respuestas requeridas: {', '.join(missing)}", question_id=culpable
         )

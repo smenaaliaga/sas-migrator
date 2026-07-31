@@ -28,9 +28,9 @@ import yaml
 
 from sas_migrator.cli.render import (
     BODY,
-    FREE_TEXT_HINT,
     PHASE_NAMES,
     answers_from_script,
+    free_text_hint,
     parse_answer_and_note,
     render_card_header,
     render_phases,
@@ -208,7 +208,7 @@ def _prompt_card(card: dict, previous: dict | None = None) -> dict:
     typer.echo("")
     typer.echo(render_card_header(card))
     if card.get("allow_free_text"):
-        typer.echo(FREE_TEXT_HINT)
+        typer.echo(free_text_hint(card))
 
     answers: list[dict] = list(retained_answers(card, previous))
     free_parts: list[str] = []

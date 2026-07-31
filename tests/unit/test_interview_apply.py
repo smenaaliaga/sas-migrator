@@ -134,6 +134,35 @@ def test_apply_post_analysis_passes_real_gate4(ws: Path) -> None:
     assert logdoc == {"cell_logging": {"enabled": True}}
 
 
+def test_b4b_por_texto_libre_no_llega_a_apply(ws: Path) -> None:
+    """Contestar B4b escribiendo en vez de elegir ya no pasa la validación.
+
+    Es el otro camino al mismo desastre que el test de abajo: si «es una bd» se
+    acepta como respuesta, ``_db_decisions`` no ve ninguna opción, el prefijo no
+    entra en ``confirmed`` y ``db_connections.yaml`` queda vacío — pero nadie se
+    entera hasta la fase 6. La tarjeta tiene que volver ahora.
+    """
+    state = ws / "state"
+    cards = post_analysis.build_placement_resolution_cards(state)
+    assert cards, "el fixture tiene un prefijo sin confirmar"
+    for card in cards:
+        assert card.free_text_answers is False
+        with pytest.raises(AnswerError, match="no cuenta como respuesta"):
+            validate_answers(card, CardAnswers(card_id=card.card_id, free_text="es una bd"))
+
+
+def test_las_mejoras_siguen_aceptando_texto_libre(ws: Path) -> None:
+    """La contraparte: en B5 el texto libre ES la respuesta (postergar,
+    contrapropuesta). Endurecer la validación no puede cerrar ese camino."""
+    state = ws / "state"
+    cards = post_analysis.build_improvement_cards(state)
+    assert cards, "el fixture tiene mejoras pendientes"
+    for card in cards:
+        validate_answers(
+            card, CardAnswers(card_id=card.card_id, free_text="mejor postergar esta mejora")
+        )
+
+
 def test_librefs_confirmadas_sin_conectar_igual_dejan_conexion(ws: Path, tmp_path: Path) -> None:
     """El estado contradictorio que costó 55 nodos en producción.
 
@@ -314,12 +343,35 @@ def test_invalid_option_is_rejected() -> None:
         validate_answers(card, _answer(card, {"Q-1": "zzz"}))
 
 
-def test_missing_required_is_rejected_unless_free_text() -> None:
+def test_missing_required_is_rejected() -> None:
     card = _mini_card()
     with pytest.raises(AnswerError, match="requeridas"):
         validate_answers(card, CardAnswers(card_id="T-1"))
-    # contrapropuesta por texto libre es el único camino alternativo
-    validate_answers(card, CardAnswers(card_id="T-1", free_text="propongo otra cosa"))
+
+
+def test_free_text_no_reemplaza_la_eleccion_por_default() -> None:
+    """El caso real: B4b contestado «es una bd» en vez de elegir la opción.
+
+    El texto libre se guardaba, nadie lo leía, y la migración siguió tres fases
+    con `db_connections.yaml` vacío hasta reventar en el ensamblado con 14
+    nodos usando un `engine` que ninguna celda define. Ahora la tarjeta vuelve
+    en el acto, que es cuando el usuario todavía sabe qué quiso decir.
+    """
+    card = _mini_card()
+    with pytest.raises(AnswerError, match="no cuenta como respuesta") as exc:
+        validate_answers(card, CardAnswers(card_id="T-1", free_text="es una bd"))
+    # Una sola requerida faltante tiene culpable: se re-pregunta solo esa.
+    assert exc.value.question_id == "Q-1"
+
+
+def test_free_text_si_responde_donde_la_tarjeta_lo_declara() -> None:
+    """Las mejoras (postergar) y B4c (el paquete del SDK) deciden por texto
+    libre: ahí no hay opción que elegir y exigirla sería un callejón."""
+    card = _mini_card(free_text_answers=True)
+    validate_answers(card, CardAnswers(card_id="T-1", free_text="mejor postergar"))
+    # Sin texto libre sigue faltando la requerida.
+    with pytest.raises(AnswerError, match="requeridas"):
+        validate_answers(card, CardAnswers(card_id="T-1"))
 
 
 def test_unknown_question_and_wrong_card_are_rejected() -> None:

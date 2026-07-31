@@ -20,6 +20,17 @@ CardDict = dict[str, Any]
 # dejando la pregunta sin responder. Decir dónde vale cada cosa es la diferencia
 # entre una contrapropuesta y una respuesta perdida.
 FREE_TEXT_HINT = "  (texto libre vale como contrapropuesta; en las listas, elegí por número)"
+# El mismo aviso en la tarjeta donde el texto libre NO decide nada. La versión
+# de arriba invitaba a escribir «es una bd» donde había que elegir una opción, y
+# la elección se perdía: ahora el aviso dice que la nota no reemplaza la lista.
+FREE_TEXT_NOTE_HINT = (
+    "  (elegí por número; el texto libre queda como nota y no reemplaza la elección)"
+)
+
+
+def free_text_hint(card: CardDict) -> str:
+    """Qué promete la tarjeta sobre el texto libre — nota o respuesta."""
+    return FREE_TEXT_HINT if card.get("free_text_answers") else FREE_TEXT_NOTE_HINT
 
 # Ancho de la regla y de los enunciados. Un enunciado de 200 caracteres en una
 # sola línea es ilegible en cualquier terminal: se pliega, no se trunca.
@@ -143,7 +154,7 @@ def render_card(card: CardDict) -> str:
         lines.append(render_question(q, i, len(questions)))
     if card.get("allow_free_text"):
         lines.append("")
-        lines.append(FREE_TEXT_HINT)
+        lines.append(free_text_hint(card))
     return "\n".join(lines)
 
 
@@ -223,9 +234,9 @@ def retained_answers(card: CardDict, previous: CardDict | None) -> list[CardDict
 
     Solo se conserva cuando la tarjeta señala UNA culpable
     (``invalid_question_id``): lo demás ya pasó ``validate_answers``. Sin
-    culpable el error puede ser de la combinación (requeridas faltantes, texto
-    libre no admitido) y conservar respuestas ocultaría justamente lo que hay
-    que revisar.
+    culpable el error puede ser de la combinación (varias requeridas sin
+    contestar, texto libre no admitido) y conservar respuestas ocultaría
+    justamente lo que hay que revisar.
     """
     culpable = str(card.get("invalid_question_id") or "")
     if not previous or not culpable:

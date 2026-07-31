@@ -974,6 +974,10 @@ def build_api_connection_cards(
                         evidence=evidence,
                     )
                 ],
+                # Al re-presentar la tarjeta pidiendo el paquete, responder solo
+                # «bcchapi» es la respuesta correcta: la elección SDK ya estaba
+                # hecha y el texto libre la completa (ver `_ask_api_block`).
+                free_text_answers=True,
                 progress=CardProgress(index=i, total=len(hosts)),
             )
         )
@@ -1067,6 +1071,9 @@ def build_improvement_cards(
                 "B5-improvements",
                 f"Mejora {imp_id}: {item.get('title', '')}",
                 questions=[_improvement_question(item, detail=False)],
+                # Acá el texto libre SÍ decide: postergar y contrapropuesta no
+                # son opciones de la lista, se escriben (`decide_improvement`).
+                free_text_answers=True,
                 progress=CardProgress(index=i, total=len(items)),
             )
         )
@@ -1084,6 +1091,7 @@ def build_improvement_detail_card(state_dir: Path, imp_id: str) -> InterviewCard
         "B5-improvements",
         f"Mejora {imp_id} (detalle): {item.get('title', '')}",
         questions=[_improvement_question(item, detail=True)],
+        free_text_answers=True,  # misma tarjeta, mismo camino de postergar
     )
 
 

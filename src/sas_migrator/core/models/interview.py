@@ -96,6 +96,15 @@ class InterviewCard(BaseModel):
     transition: str = ""  # micro-línea de transición; NUNCA un recap
     questions: list[Question] = Field(default_factory=list)
     allow_free_text: bool = True
+    # ¿El texto libre puede OCUPAR EL LUGAR de las requeridas, o solo
+    # acompañarlas? Casi siempre solo acompaña, y por eso el default es False:
+    # una contrapropuesta que ningún `apply` lee es una respuesta perdida en
+    # silencio. Contestar B4b «es una bd» en vez de elegir "Es una base de
+    # datos" dejó `db_connections.yaml` vacío y 14 nodos sin `engine`, tres
+    # fases más tarde y sin una sola advertencia. Las tarjetas cuyo `apply` SÍ
+    # consume el texto libre como decisión —las mejoras (postergar) y B4c (el
+    # paquete del SDK)— lo declaran en True.
+    free_text_answers: bool = False
     validation_error: str | None = None  # poblado al re-presentar tras respuesta inválida
     # Cuál de las preguntas causó ``validation_error``, si fue UNA sola. El
     # cliente re-pregunta solo esa y conserva lo demás: en una tarjeta de tres
