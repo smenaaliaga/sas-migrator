@@ -150,6 +150,33 @@ def test_un_solo_flujo_no_pregunta_por_lote(tmp_path: Path) -> None:
     assert [q.id for q in card.questions] == ["Q-B2-3"]
 
 
+def test_los_huerfanos_se_presentan_con_su_nombre(tmp_path: Path) -> None:
+    """Q-B2-2 pide aprobar EXCLUIR nodos de la migración: con el id pelado el
+    usuario no puede saber qué está descartando."""
+    state = _state(
+        tmp_path,
+        flow_summary={
+            "flows": [
+                {"pfd_id": "PFD-1", "pfd_label": "Uno", "node_count": 2,
+                 "node_ids": ["A", "B"], "migratable_candidate": True},
+            ]
+        },
+        flow_graph={"edges": [{"source": "A", "target": "B"}]},
+        nodes_index={"nodes": [
+            {"id": "A"}, {"id": "B"},
+            {"id": "CodeTask-9", "label": "Respaldo mensual viejo"},
+            {"id": "CodeTask-8"},  # sin label en EG: queda el id, no un vacío
+        ]},
+    )
+    card = post_analysis.build_scope_flows_card(state)
+    huerfanos = next(q for q in card.questions if q.id == "Q-B2-2")
+    assert (
+        "flow_graph.json: Respaldo mensual viejo (CodeTask-9) sin aristas"
+        in huerfanos.evidence
+    )
+    assert "flow_graph.json: CodeTask-8 sin aristas" in huerfanos.evidence
+
+
 def _state_con_plan(tmp_path: Path) -> Path:
     """Dos flujos, un plan que los cubre a los dos (el gate 5 lo exige así)."""
     state = _state(

@@ -250,6 +250,21 @@ def test_status_no_repite_los_needs_human_como_errores_de_gate(tmp_path: Path) -
     assert "needs_human.yaml" in result.output, "dice dónde se resuelve"
 
 
+def test_status_nombra_el_nodo_de_cada_needs_human(tmp_path: Path) -> None:
+    """`CodeTask-vRkhqURhrfdncIIr` no le dice a nadie qué hay que arreglar, y
+    esta es la lista que bloquea el gate."""
+    from sas_migrator.core.utils import needs_human
+
+    ws = make_workspace(tmp_path)
+    MigrationSession(ws).start(stub_mode=True)
+    needs_human.record(
+        ws / "state", phase=6, task="translation", reason="refusal",
+        node_id="CodeTask-1", node_label="Carga maestro clientes",
+    )
+    result = CliRunner().invoke(app, ["status", "-w", str(ws)])
+    assert "Carga maestro clientes (CodeTask-1)" in result.output
+
+
 def test_render_phases_marca_donde_esta(tmp_path: Path) -> None:
     text = render_phases(3, [0, 1, 2])
     assert "✅ 0  Intake" in text

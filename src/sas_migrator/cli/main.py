@@ -891,7 +891,10 @@ def status(
             fg=typer.colors.YELLOW,
         )
         for item in items[:10]:
-            node = f" · {item.node_id}" if item.node_id else ""
+            # El nombre de EG dice qué nodo es; el id queda porque es la clave
+            # de translations/<id>.json y los labels se repiten entre nodos.
+            nombre = f"{item.node_label} ({item.node_id})" if item.node_label else item.node_id
+            node = f" · {nombre}" if item.node_id else ""
             # El `detail` es lo que distingue un item de otro cuando veinte
             # comparten el mismo `reason` (`static_check_failed`, siempre).
             detail = (item.detail or "").strip().splitlines()

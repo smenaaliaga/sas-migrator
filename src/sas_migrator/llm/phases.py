@@ -975,6 +975,7 @@ def _translate_pending(
         except NeedsHuman as exc:
             record_needs_human(
                 state_dir, phase=phase, task="translation", node_id=nid,
+                node_label=str(target.get("node_label") or ""),
                 reason=exc.reason, detail=exc.detail, attempts=exc.attempts,
             )
             return None
@@ -999,8 +1000,16 @@ def _translate_pending(
     traducidos_ok: set[str] = set()
     pending = [nid for nid in pending_ids if nid in targets_by_id]
 
+    def _etiqueta(nid: str) -> str:
+        # El node_id (CodeTask-vRkhqURhrfdncIIr) es ilegible: el nombre que el
+        # usuario le puso al nodo en EG dice de qué se trata. Se conserva el id
+        # porque los labels de EG se repiten y es la clave de
+        # translations/<id>.json y de needs_human.
+        label = str(targets_by_id[nid].get("node_label") or "").strip()
+        return f"{label} ({nid})" if label else nid
+
     for nid, nt in _correr_con_progreso(
-        pending, _do_node, etiqueta=lambda nid: nid, max_workers=setup.max_workers
+        pending, _do_node, etiqueta=_etiqueta, max_workers=setup.max_workers
     ):
         if nt is not None:
             translations[nid] = nt
@@ -1022,6 +1031,9 @@ def _translate_pending(
         nota = "" if failure.emitted else " — no emitible: la celda levanta NotImplementedError"
         record_needs_human(
             state_dir, phase=phase, task="assembly", node_id=failure.node_id,
+            node_label=str(
+                targets_by_id.get(failure.node_id, {}).get("node_label") or ""
+            ),
             reason="static_check_failed",
             detail=f"{failure.reason}: {failure.detail}{nota}",
         )

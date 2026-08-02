@@ -131,6 +131,9 @@ def test_ledger_agrupa_pendientes_por_nombre_de_flujo(ws: Path, capsys) -> None:
     ledger.cmd_status(state)
     reportado = json.loads(capsys.readouterr().out)["pending_by_batch"]
     assert "Flujo Principal" in reportado  # el label de EG, no ProcessFlowContainer-…
+    # Y los pendientes de cada flujo también: el id queda entre paréntesis
+    # porque es lo que recibe `mark --nodes`.
+    assert "Carga datos (CodeTask-1)" in reportado["Flujo Principal"]
 
 
 def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
@@ -420,6 +423,9 @@ def test_progreso_por_nodo_se_imprime_en_stderr(ws: Path, capsys) -> None:
         assert f"✔ [{n}/{total}]" in err, f"el nodo {n} no anunció su cierre"
     assert err.count(": ok") == total
     assert f"{total}/{total} listos" in err, "el cierre lleva el acumulado"
+    # Y con el nombre del nodo: `CodeTask-vRkhqURhrfdncIIr` no dice qué se está
+    # traduciendo. El id queda porque los labels de EG se repiten.
+    assert "Carga datos (CodeTask-1)" in err
 
 
 def test_progreso_en_paralelo_aparea_arranque_y_cierre(ws: Path, capsys) -> None:
@@ -436,8 +442,10 @@ def test_progreso_en_paralelo_aparea_arranque_y_cierre(ws: Path, capsys) -> None
 
     err = capsys.readouterr().err
     total = counts["targets"]
-    arranques = dict(re.findall(r"→ \[(\d+)/\d+\] (\S+)", err))
-    cierres = dict(re.findall(r"✔ \[(\d+)/\d+\] (\S+):", err))
+    # El id va entre paréntesis (la etiqueta es "Nombre del nodo (Id)"): es lo
+    # que aparea las dos líneas, no la primera palabra del nombre.
+    arranques = dict(re.findall(r"→ \[(\d+)/\d+\] .*\((\S+)\) …", err))
+    cierres = dict(re.findall(r"✔ \[(\d+)/\d+\] .*\((\S+)\):", err))
     assert len(arranques) == total and arranques == cierres, (
         "cada nodo tiene arranque y cierre con el MISMO número"
     )

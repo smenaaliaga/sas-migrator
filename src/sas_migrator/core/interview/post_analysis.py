@@ -241,6 +241,16 @@ def _batch_question(
     )
 
 
+def _node_labels(state_dir: Path) -> dict[str, str]:
+    """node_id → nombre que el nodo tiene en EG (vacío si no tiene)."""
+    index = load_json(Path(state_dir) / "nodes_index.json") or {}
+    return {
+        str(n["id"]): str(n.get("label") or "")
+        for n in index.get("nodes", [])
+        if n.get("id")
+    }
+
+
 def _orphan_nodes(state_dir: Path) -> list[str]:
     """Nodos sin ninguna arista en el DAG (candidatos a obsoletos)."""
     fg = load_json(Path(state_dir) / "flow_graph.json") or {}
@@ -318,6 +328,7 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
         )
     orphans = _orphan_nodes(state_dir)
     if orphans:
+        etiquetas = _node_labels(state_dir)
         questions.append(
             Question(
                 id="Q-B2-2",
@@ -328,7 +339,14 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
                 question_type=QuestionType.APPROVAL,
                 options=list(ORPHAN_OPTIONS),
                 recommended_default="Excluirlos",
-                evidence=[f"flow_graph.json: {nid} sin aristas" for nid in orphans],
+                # Con el id pelado se le pedía al usuario aprobar la exclusión
+                # de nodos que no podía identificar. El nombre de EG es lo
+                # único que le permite decidir.
+                evidence=[
+                    f"flow_graph.json: {etiquetas.get(nid) or nid}"
+                    f"{f' ({nid})' if etiquetas.get(nid) else ''} sin aristas"
+                    for nid in orphans
+                ],
             )
         )
     questions.append(
