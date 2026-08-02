@@ -155,7 +155,7 @@ def phase5_plan(state: MigrationGraphState) -> dict:
 
 def phase6_generation(state: MigrationGraphState) -> dict:
     ws, st, out = _paths(state)
-    from sas_migrator.core.gen_run_all import write_run_all
+    from sas_migrator.core.gen_run_all import stray_notebooks, write_run_all
 
     if state.get("stub_mode", True):
         stubs.stub_generate_notebooks(st, out)
@@ -176,6 +176,28 @@ def phase6_generation(state: MigrationGraphState) -> dict:
         note = (
             "fase 6: notebooks generados (LLM/ensamblador) — "
             f"{alcance}, {counts['assembly_failures']} fallos estáticos"
+        )
+    # Antes de escribir run_all: los NB-NN que el plan ya no nombra siguen en
+    # disco y el orquestador los levanta por glob. No se borran solos —son la
+    # salida del usuario—, pero callarse deja un run_all que ejecuta código de
+    # un plan viejo.
+    from sas_migrator.core.utils.fsio import load_json
+
+    sobrantes = stray_notebooks(
+        out,
+        [
+            str(t.get("notebook_path") or "")
+            for t in (load_json(st / "translation_plan.json") or {}).get("targets", [])
+        ],
+    )
+    if sobrantes:
+        import sys
+
+        print(
+            f"  ⚠ {len(sobrantes)} notebook(s) en output/ que el plan ya no nombra "
+            f"(la numeración NB-NN se corrió): {', '.join(sobrantes)}\n"
+            "    run_all.py los va a ejecutar igual — borrarlos si son de un plan viejo.",
+            file=sys.stderr, flush=True,
         )
     write_run_all(out)
 
