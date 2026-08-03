@@ -148,6 +148,14 @@ class LlmConfig(_StrictSection):
     # intento escalado paga el prefijo frío.
     #   escalation_by_task: {translation: claude-sonnet-5}
     escalation_by_task: dict[str, str] = Field(default_factory=dict)
+    # Extracto de código POR NODO en el prompt de análisis (el recorte se
+    # anuncia dentro del prompt) y techo del prompt de un PFD ENTERO: si
+    # N nodos × extracto lo excede, el extracto se reparte en partes iguales.
+    analysis_excerpt_chars: int = 20_000
+    analysis_total_chars: int = 200_000
+    # Sobre este tope de salida, ambos caminos (nativo y tool use) pasan a
+    # streaming — el SDK veta requests no-streaming largos.
+    stream_threshold_tokens: int = 16_000
     # Cómo se obtiene el objeto estructurado:
     #   native → output_config.format (structured outputs del API)
     #   tool   → tool use no-strict + validación Pydantic local
@@ -248,6 +256,19 @@ class TranslationConfig(_StrictSection):
     # ejecutaba ese UPDATE en la base. Se puede volver a `pandas` por proyecto
     # (p. ej. flujos que en realidad trabajan sobre .sas7bdat en disco).
     default_target: Literal["sql", "pandas"] = "sql"
+    # Techo de caracteres de SAS por prompt de traducción: por encima, el nodo
+    # se parte entre bloques PROC/DATA (cada tramo con su aviso). El techo no
+    # lo fija la ventana de contexto sino la resistencia de SALIDA del modelo:
+    # un nodo de 144k entra entero y vuelve abreviado sin que ningún
+    # stop_reason lo diga. Si un bloque indivisible supera el techo, el nodo
+    # va a needs_human(node_code_too_large).
+    max_code_chars: int = 40_000
+    # Reintentos de traducción por fallo del chequeo estático (el modelo
+    # recibe el motivo exacto del rechazo — no es la misma tirada otra vez).
+    max_retries: int = 2
+    # Dependencias listadas en el contexto de un nodo; más allá del techo el
+    # prompt crece sin que el modelo pueda usarlas, y el recorte se anuncia.
+    max_deps_in_context: int = 12
 
     @field_validator("verify", mode="before")
     @classmethod

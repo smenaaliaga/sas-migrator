@@ -29,6 +29,18 @@ def test_config_missing_file_yields_defaults(tmp_path: Path) -> None:
     assert load_project_config(tmp_path).db.default_server == ""
 
 
+def test_los_techos_del_llm_se_configuran_por_proyecto() -> None:
+    """Eran constantes del fuente: el mensaje de needs_human decía «subí
+    MAX_CODE_CHARS» y no había ninguna clave que subir sin editar el código."""
+    cfg = ProjectConfig()
+    assert cfg.translation.max_code_chars == 40_000
+    assert cfg.translation.max_retries == 2
+    assert cfg.translation.max_deps_in_context == 12
+    assert cfg.llm.analysis_excerpt_chars == 20_000
+    assert cfg.llm.analysis_total_chars == 200_000
+    assert cfg.llm.stream_threshold_tokens == 16_000
+
+
 def test_config_loads_from_workspace(tmp_path: Path) -> None:
     (tmp_path / "project_config.yaml").write_text(
         "db:\n  default_server: srv.example.local\n  trust_server_certificate: true\n"

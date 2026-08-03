@@ -200,16 +200,14 @@ class AnthropicCaller:
         return blocks
 
     TOOL_NAME = "responder"
-    # Sobre este tope de salida, AMBOS caminos (nativo y tool use) pasan a
-    # streaming. 16000 es el máximo probado no-streaming en producción; por
-    # encima, el SDK veta el request ("Streaming is required for operations
-    # that may take longer than 10 minutes") antes de llamar a la API, y el
-    # timeout HTTP por conexión ociosa deja de ser teórico.
-    STREAM_THRESHOLD_TOKENS = 16000
 
-    @classmethod
-    def _needs_stream(cls, max_tokens: int) -> bool:
-        return max_tokens > cls.STREAM_THRESHOLD_TOKENS
+    def _needs_stream(self, max_tokens: int) -> bool:
+        # Sobre este tope de salida, AMBOS caminos (nativo y tool use) pasan a
+        # streaming. 16000 es el máximo probado no-streaming en producción;
+        # por encima, el SDK veta el request ("Streaming is required for
+        # operations that may take longer than 10 minutes") antes de llamar a
+        # la API. Configurable: llm.stream_threshold_tokens.
+        return max_tokens > int(self.config.stream_threshold_tokens)
 
     @staticmethod
     def _is_structured_unsupported(exc: Exception) -> bool:

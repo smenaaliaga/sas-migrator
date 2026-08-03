@@ -59,15 +59,9 @@ MAX_TRANSLATION_RETRIES = 2
 
 # En el prompt de ANÁLISIS entran todos los nodos de un PFD a la vez, y el
 # objetivo es revisar (clasificar, detectar mejoras), no reproducir el código.
-# Ahí sí se recorta, pero el recorte se anuncia dentro del prompt.
-ANALYSIS_EXCERPT_CHARS = 20_000
-
-# Techo del prompt de análisis de un PFD ENTERO. El extracto por nodo solo
-# acotaba cada nodo: un Process Flow de 30 nodos grandes armaba un user de
-# ~600 KB sin que nada lo mirara. Si el total excede este techo, el extracto
-# por nodo se reduce en partes iguales — con piso, porque debajo de él ya no
-# queda código que analizar; el reparto se anuncia en el prompt.
-ANALYSIS_TOTAL_CHARS = 200_000
+# El extracto por nodo y el techo del PFD entero se configuran por proyecto
+# (llm.analysis_excerpt_chars / llm.analysis_total_chars); el piso por nodo
+# no — debajo de él ya no queda código que analizar.
 ANALYSIS_EXCERPT_MIN = 2_000
 
 
@@ -274,7 +268,10 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
 
     from sas_migrator.core.config import load_project_config
 
-    max_workers = max(1, int(load_project_config(workspace).llm.max_workers))
+    cfg_llm = load_project_config(workspace).llm
+    max_workers = max(1, int(cfg_llm.max_workers))
+    excerpt_chars = int(cfg_llm.analysis_excerpt_chars)
+    total_chars = int(cfg_llm.analysis_total_chars)
     summary_lock = threading.Lock()  # flow_summary es UN dict compartido
 
     def _label(pfd_id: str) -> str:
@@ -290,10 +287,10 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
         expected_ids = [str(n["id"]) for n in pfd_nodes]
         head = prompt_builder.header_line({"pfd_id": pfd_id, "node_ids": expected_ids})
         # Cap del PFD entero: N nodos × extracto no puede pasar el techo total.
-        limite = ANALYSIS_EXCERPT_CHARS
+        limite = excerpt_chars
         aviso_reparto = ""
-        if limite * len(pfd_nodes) > ANALYSIS_TOTAL_CHARS:
-            limite = max(ANALYSIS_EXCERPT_MIN, ANALYSIS_TOTAL_CHARS // len(pfd_nodes))
+        if limite * len(pfd_nodes) > total_chars:
+            limite = max(ANALYSIS_EXCERPT_MIN, total_chars // len(pfd_nodes))
             aviso_reparto = (
                 f"\n⚠ PFD grande ({len(pfd_nodes)} nodos): el extracto por nodo "
                 f"se acotó a {limite} caracteres para que el flujo entero entre "
@@ -553,14 +550,17 @@ def _review_notes(state_dir: Path) -> dict[str, str]:
 
 # Dependencias listadas en el contexto de un nodo. Más allá de este techo el
 # prompt crece sin que el modelo pueda usarlas todas; el recorte se anuncia.
+# Configurable por proyecto: translation.max_deps_in_context.
 MAX_DEPS_IN_CONTEXT = 12
 
 
-def _deps_context(target: dict, targets_by_id: dict[str, dict]) -> dict | None:
+def _deps_context(
+    target: dict, targets_by_id: dict[str, dict], cap: int = MAX_DEPS_IN_CONTEXT
+) -> dict | None:
     """Qué DataFrames/tablas deja cada dependencia del nodo (cap declarado)."""
     deps = [str(d) for d in (target.get("dependencies") or [])]
     ctx: dict[str, object] = {}
-    for dep in deps[:MAX_DEPS_IN_CONTEXT]:
+    for dep in deps[:cap]:
         dep_target = targets_by_id.get(dep)
         if dep_target is None:
             continue
@@ -569,10 +569,8 @@ def _deps_context(target: dict, targets_by_id: dict[str, dict]) -> dict | None:
             "deja_datasets": dep_target.get("output_datasets", []),
             "deja_tablas_bd": dep_target.get("output_tables", []),
         }
-    if len(deps) > MAX_DEPS_IN_CONTEXT:
-        ctx["_omitidas"] = (
-            f"{len(deps) - MAX_DEPS_IN_CONTEXT} dependencias más no listadas"
-        )
+    if len(deps) > cap:
+        ctx["_omitidas"] = f"{len(deps) - cap} dependencias más no listadas"
     return ctx or None
 
 
@@ -607,6 +605,9 @@ class TranslationSetup:
     db_url: str = ""  # cadena de conexión por defecto del proyecto (§2c)
     max_calls_per_node: int = 10  # tope de llamadas LLM por nodo (0 = sin tope)
     escalation_model: str = ""  # modelo del intento extra tras agotar reintentos
+    max_code_chars: int = MAX_CODE_CHARS  # translation.max_code_chars
+    max_retries: int = MAX_TRANSLATION_RETRIES  # translation.max_retries
+    max_deps: int = MAX_DEPS_IN_CONTEXT  # translation.max_deps_in_context
 
 
 class _NodeBudget:
@@ -719,6 +720,9 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         db_url=_default_db_url(cfg, conns),
         max_calls_per_node=max(0, int(cfg.llm.max_calls_per_node)),
         escalation_model=str(cfg.llm.escalation_by_task.get("translation") or ""),
+        max_code_chars=int(tcfg.max_code_chars),
+        max_retries=max(0, int(tcfg.max_retries)),
+        max_deps=max(0, int(tcfg.max_deps_in_context)),
     )
 
 
@@ -728,6 +732,7 @@ def _translate_node(
     review_note: str | None = None,
     dependencies_context: dict | None = None,
     model: str | None = None,
+    max_code_chars: int = MAX_CODE_CHARS,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo, partiéndolo por bloques si no entra en un prompt.
 
@@ -739,7 +744,10 @@ def _translate_node(
     Lanza ``NeedsHuman`` si el código no admite un corte honesto: mejor bloquear
     el gate que entregar un notebook que cubre parte del nodo sin decirlo.
     """
-    trozos = [code] if len(code) <= MAX_CODE_CHARS else split_sas_blocks(code, MAX_CODE_CHARS)
+    trozos = (
+        [code] if len(code) <= max_code_chars
+        else split_sas_blocks(code, max_code_chars)
+    )
     if not trozos:
         raise NeedsHuman(
             task="translation",
@@ -747,9 +755,9 @@ def _translate_node(
             attempts=0,
             detail=(
                 f"{len(code)} caracteres de SAS y ningún corte posible en frontera "
-                f"PROC/DATA bajo {MAX_CODE_CHARS}: hay un bloque indivisible más "
+                f"PROC/DATA bajo {max_code_chars}: hay un bloque indivisible más "
                 "grande que el techo. Partir el nodo a mano en el .egp o subir "
-                "MAX_CODE_CHARS."
+                "translation.max_code_chars en project_config.yaml."
             ),
         )
 
@@ -840,6 +848,8 @@ def _translate_checked(
     dependencies_context: dict | None = None,
     allowed_imports: list[str] | None = None,
     escalation_model: str = "",
+    max_code_chars: int = MAX_CODE_CHARS,
+    max_retries: int = MAX_TRANSLATION_RETRIES,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
 
@@ -872,7 +882,7 @@ def _translate_checked(
     incompleto = False
     # Con escalada configurada, el último intento corre con el modelo fuerte:
     # formaliza el "Sonnet para los nodos tercos" que se hacía a mano.
-    base = MAX_TRANSLATION_RETRIES + 1
+    base = max_retries + 1
     total = base + (1 if escalation_model else 0)
     for intento in range(1, total + 1):
         modelo = escalation_model if intento > base else None
@@ -888,7 +898,7 @@ def _translate_checked(
             caller, system=system, target=target, code=code,
             db_aliases=db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
-            model=modelo,
+            model=modelo, max_code_chars=max_code_chars,
         )
         # El tic 'X = X' se cura acá, no en el retry: reintentar por esto quema
         # intentos (y plata) en un problema que una pasada de AST resuelve.
@@ -1072,6 +1082,8 @@ def _verify_and_revise(
             db_aliases=setup.db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
             allowed_imports=setup.allowed,
+            max_code_chars=setup.max_code_chars,
+            max_retries=setup.max_retries,
         )
     except NeedsHuman:
         # La revisión no mejoró: se conserva la traducción original con el
@@ -1147,7 +1159,7 @@ def _translate_pending(
         if target is None:
             return None
         code = _node_code(state_dir, nid)
-        deps_ctx = _deps_context(target, targets_by_id)
+        deps_ctx = _deps_context(target, targets_by_id, setup.max_deps)
         caller_nodo = _NodeBudget(caller, nid, setup.max_calls_per_node)
         try:
             nt, tramos = _translate_checked(
@@ -1158,6 +1170,8 @@ def _translate_pending(
                 dependencies_context=deps_ctx,
                 allowed_imports=setup.allowed,
                 escalation_model=setup.escalation_model,
+                max_code_chars=setup.max_code_chars,
+                max_retries=setup.max_retries,
             )
         except NeedsHuman as exc:
             record_needs_human(

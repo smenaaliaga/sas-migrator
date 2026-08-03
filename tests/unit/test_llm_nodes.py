@@ -156,11 +156,11 @@ def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     assert "nodos)" in err
 
 
-def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path, monkeypatch) -> None:
+def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path) -> None:
     """El extracto por nodo solo acotaba cada nodo: un PFD de 30 nodos grandes
     armaba un user de ~600 KB sin que nada mirara el total. Si N × extracto
-    excede el techo del PFD, el extracto se reparte en partes iguales (con
-    piso) y el reparto se anuncia dentro del prompt."""
+    excede el techo del PFD (llm.analysis_total_chars), el extracto se reparte
+    en partes iguales (con piso) y el reparto se anuncia dentro del prompt."""
     from sas_migrator.core.utils.node_io import dump_node, load_node
 
     state = ws / "state"
@@ -169,8 +169,9 @@ def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path, monkeypatc
         node = load_node(path, required=True)
         node["code"] = "PROC SQL;\n" + ("  SELECT 1;\n" * 3000) + "QUIT;\n"
         dump_node(path, node)
-    monkeypatch.setattr(phases, "ANALYSIS_TOTAL_CHARS", 8_000)
-    monkeypatch.setattr(phases, "ANALYSIS_EXCERPT_MIN", 1_000)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  analysis_total_chars: 8000\n", encoding="utf-8"
+    )
 
     caller = FakeCaller({
         "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
