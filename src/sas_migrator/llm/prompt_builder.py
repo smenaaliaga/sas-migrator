@@ -17,6 +17,13 @@ def _read(name: str) -> str:
     return (files("sas_migrator.llm") / "prompts" / name).read_text(encoding="utf-8")
 
 
+# Revisión de las PLANTILLAS de user prompt (build_*_user, header_line,
+# json_excerpt). El prompt_hash del trace cubre los bloques system y ESTA
+# revisión: sin ella, un cambio en la forma del user era invisible al diff de
+# trazas. Subirla en todo commit que cambie la forma de algún user prompt.
+USER_TEMPLATES_REV = "2026-08-02"
+
+
 # Llamadas `_log(...)` dentro de las cells de los fewshots (texto crudo: el
 # `\n` es el escape de dos caracteres del JSON, con indentación opcional).
 # Regla de autoría: los `_log` de los fewshots jamás anidan paréntesis.

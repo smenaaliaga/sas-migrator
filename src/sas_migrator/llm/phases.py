@@ -352,6 +352,9 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
     # de un proyecto real son 17 llamadas. El orden de completado varía con el
     # pool, pero cada flujo escribe su propio archivo y el summary se persiste
     # al final — el resultado en disco es el mismo con cualquier max_workers.
+    # El anuncio de con qué corre cada tarea va ANTES del bloque de progreso:
+    # dentro del primer item se leía como propiedad de ese item, no de la fase.
+    caller.anunciar_config("analysis_reviews", "improvements")
     resultados = _correr_con_progreso(
         sorted(by_pfd), _do_pfd, etiqueta=_etiqueta, max_workers=max_workers
     )
@@ -1224,6 +1227,8 @@ def _translate_pending(
         label = str(targets_by_id[nid].get("node_label") or "").strip()
         return f"{label} ({nid})" if label else nid
 
+    tareas = ["translation"] + (["verify"] if setup.verify_mode != "off" else [])
+    caller.anunciar_config(*tareas)
     for nid, nt in _correr_con_progreso(
         pending, _do_node, etiqueta=_etiqueta, max_workers=setup.max_workers
     ):
@@ -1468,6 +1473,7 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
         + "\n```\n"
     )
     caller = runtime.get_caller(workspace)
+    caller.anunciar_config("docs")
     docs_dir.mkdir(parents=True, exist_ok=True)
     total = len(_DOC_SPECS)
     for indice, (filename, key) in enumerate(_DOC_SPECS, start=1):

@@ -26,7 +26,14 @@ TRACE_FILE = "llm_trace.jsonl"
 
 
 def _prompt_hash(system_blocks: list[str]) -> str:
-    digest = hashlib.sha256("\n".join(system_blocks).encode("utf-8"))
+    # El hash cubre los bloques system Y la revisión de las plantillas de
+    # user: un cambio en build_*_user era invisible al diff de trazas, y la
+    # promesa de "saber por qué el traductor anda peor" quedaba a medias.
+    from sas_migrator.llm.prompt_builder import USER_TEMPLATES_REV
+
+    digest = hashlib.sha256(
+        ("\n".join(system_blocks) + "\n" + USER_TEMPLATES_REV).encode("utf-8")
+    )
     return digest.hexdigest()[:12]
 
 

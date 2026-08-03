@@ -579,6 +579,18 @@ def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: P
     assert by_id["CodeTask-2"]["revised"] is True
 
 
+def test_la_fase_declara_sus_tareas_antes_del_progreso(ws: Path) -> None:
+    """`anunciar_config` existía para que la fase adelantara el anuncio y era
+    código muerto: el anuncio salía indentado dentro del primer item de
+    progreso — justo lo que su docstring decía resolver."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    caller = FakeCaller({"translation": _translation_fake, "verify": _verify_fake})
+    runtime.set_caller(caller)
+    phases.run_translation(state, ws / "output", ws)
+    assert "translation" in caller.anunciadas and "verify" in caller.anunciadas
+
+
 def test_un_api_error_en_un_nodo_no_cancela_los_demas(ws: Path) -> None:
     """Un 429 persistente (tras los 8 reintentos del SDK) subía por
     future.result() y cancelaba TODOS los pendientes: una corrida de horas se
