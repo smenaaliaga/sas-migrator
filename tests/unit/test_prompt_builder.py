@@ -162,6 +162,30 @@ def test_sin_proc_import_la_clave_no_aparece_en_el_header() -> None:
     assert "file_imports" not in head
 
 
+def test_nodo_mixto_recibe_el_reparto_por_bloque() -> None:
+    """El veredicto por bloque del parser llega al traductor, no muere en el
+    índice: sin la sección, "hybrid" era una palabra y el modelo decidía solo
+    qué parte del nodo empujar a la BD."""
+    segs = [
+        {"index": 0, "offset": 0, "kind": "proc sql", "placement": "sql_pushdown",
+         "reasons": ["entradas y salidas en BD"]},
+        {"index": 1, "offset": 120, "kind": "proc sort", "placement": "pandas",
+         "reasons": ["PROC dependiente del orden de filas: sort"]},
+    ]
+    target = _target() | {"strategy": "hybrid", "placement_segments": segs}
+    user = prompt_builder.build_translation_user(target, "PROC SQL; QUIT;", [])
+    assert "## Reparto por bloque (parser v2)" in user
+    linea = next(l for l in user.splitlines() if l.startswith('{"placement_segments"'))
+    assert json.loads(linea)["placement_segments"] == segs
+
+
+def test_nodo_homogeneo_no_lleva_reparto_por_bloque() -> None:
+    user = prompt_builder.build_translation_user(_target(), "DATA x; RUN;", [])
+    assert "Reparto por bloque" not in user
+    head = json.loads(user.splitlines()[0])
+    assert "placement_segments" not in head
+
+
 # ── json_excerpt: recorte que sigue siendo JSON ─────────────────────────────
 
 def test_json_excerpt_bajo_el_limite_no_toca_nada() -> None:
@@ -203,6 +227,92 @@ def test_deps_context_cap_declarado() -> None:
     ctx = _deps_context(target, targets)
     assert len([k for k in ctx if not k.startswith("_")]) == MAX_DEPS_IN_CONTEXT
     assert "5 dependencias más" in ctx["_omitidas"], "el recorte se anuncia"
+
+
+def test_deps_context_prioriza_al_productor_real_sobre_el_orden_alfabetico() -> None:
+    """El cap no puede tirar a la ÚNICA dependencia que deja lo que el nodo usa.
+
+    Regresión de OPC 3b-Clasif Name Programa: sus 27 dependencias venían de un
+    `sorted()` sobre ids aleatorios de EG, el productor de WORK.COMPARA_PROGRAMA
+    caía en la posición 26 y el corte en 12 lo dejaba afuera. El modelo, sin
+    saber el nombre, inventó `comparar_programa` y voló el ensamblado.
+    """
+    from sas_migrator.llm.phases import MAX_DEPS_IN_CONTEXT, _deps_context
+
+    n = MAX_DEPS_IN_CONTEXT + 5
+    targets = {
+        # zz… ordena último, igual que el CodeTask-vtjU… de la corrida real.
+        "zz-productor": {"node_label": "OPC 3a", "output_datasets": ["WORK.COMPARA"],
+                         "output_tables": []},
+        **{
+            f"aa{i:02d}": {"node_label": f"n{i}", "output_datasets": [f"WORK.T{i}"],
+                           "output_tables": []}
+            for i in range(n)
+        },
+    }
+    target = {
+        "node_id": "X",
+        "input_datasets": ["WORK.COMPARA"],
+        "dependencies": sorted(targets),  # el orden del plan: alfabético
+    }
+    ctx = _deps_context(target, targets)
+
+    assert "zz-productor" in ctx, "el productor del input entra aunque ordene último"
+    assert list(ctx)[0] == "zz-productor", "y entra PRIMERO, no de relleno"
+    assert ctx["zz-productor"]["produce_lo_que_este_nodo_consume"] == ["WORK.COMPARA"]
+    assert len([k for k in ctx if not k.startswith("_")]) == MAX_DEPS_IN_CONTEXT
+
+
+def test_deps_context_da_el_nombre_real_de_la_variable() -> None:
+    """`en_memoria` es el nombre que quedó en el notebook, no el deducido."""
+    from sas_migrator.llm.phases import _deps_context
+
+    targets = {
+        "D": {"node_label": "prev", "output_datasets": ["WORK.COMPARA", "WORK.OTRA"],
+              "output_tables": []},
+    }
+    target = {"node_id": "X", "input_datasets": ["WORK.COMPARA"], "dependencies": ["D"]}
+    ctx = _deps_context(
+        target, targets, dep_variables=lambda _dep: {"compara", "aux_interna"}
+    )
+    # Solo los datasets que de verdad quedaron ligados; `aux_interna` no es un
+    # dataset del plan y WORK.OTRA no quedó en memoria (se fue a la base).
+    assert ctx["D"]["en_memoria"] == {"WORK.COMPARA": "compara"}
+
+
+def test_dep_bound_names_lee_la_traduccion_persistida(tmp_path) -> None:
+    from sas_migrator.core.models.translation import NodeTranslation
+    from sas_migrator.llm.phases import _dep_bound_names
+
+    trans = tmp_path / "translations"
+    trans.mkdir()
+    nt = NodeTranslation(
+        node_id="D", node_label="prev", strategy="pandas",
+        cells=["compara = pd.DataFrame()\n", "otra = compara.copy()\n"],
+    )
+    (trans / "D.json").write_text(nt.model_dump_json(), encoding="utf-8")
+
+    assert {"compara", "otra"} <= _dep_bound_names(trans, "D")
+    assert _dep_bound_names(trans, "NO-EXISTE") == set(), "sin traducción, sin nombres"
+    (trans / "roto.json").write_text("{no es json", encoding="utf-8")
+    assert _dep_bound_names(trans, "roto") == set(), "un .json roto no frena al consumidor"
+
+
+def test_known_tables_une_catalogo_y_salidas_del_plan() -> None:
+    """El catálogo solo sabe lo que ya existía; el plan, lo que el flujo crea."""
+    from sas_migrator.llm.phases import _known_tables
+
+    conns = [
+        {"alias": "GOBGENER", "tables": ["ENTIDADES", "ejecucion"]},
+        {"alias": "SIN_CATALOGO", "tables": []},
+    ]
+    plan = {"targets": [{"output_tables": ["GOBGENER.T_SCN_NUEVA"]}]}
+    catalogo = _known_tables(conns, plan)
+
+    assert catalogo["GOBGENER"] == {"ENTIDADES", "EJECUCION", "T_SCN_NUEVA"}
+    assert "SIN_CATALOGO" not in catalogo, (
+        "un alias sin tablas declaradas no sabe nada: el chequeo se calla"
+    )
 
 
 def test_review_notes_mapea_por_nodo_y_tolera_basura(tmp_path) -> None:

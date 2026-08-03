@@ -119,3 +119,40 @@ def test_synthetic_placements_route_unconfirmed_librefs_to_interview(tmp_path: P
         assert any("SRC" in r for r in node["placement_reasons"]), (
             "la evidencia debe nombrar el libref sin confirmar"
         )
+
+
+def test_enrich_consume_los_prefijos_resueltos_por_b4b(tmp_path: Path) -> None:
+    """Re-correr enrich DESPUÉS de la entrevista no degrada el índice: los
+    prefijos de placement_decisions.yaml valen tanto como un LIBNAME. Sin esto,
+    un prefijo que solo el usuario conoce como BD (GOBGENER sin LIBNAME en el
+    .egp) dejaba sql_pushdown inalcanzable con default_target: sql, y los
+    placement_segments decían "librefs sin confirmar" para siempre."""
+    ws = _run(tmp_path)
+    state = ws / "state"
+    (state / "placement_decisions.yaml").write_text(
+        "decisions: []\nconfirmed_prefixes: [SRC]\nnoise_prefixes: []\nexcel_prefixes: []\n",
+        encoding="utf-8",
+    )
+
+    enrich_state(state)
+
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    # SRC confirmado + default_target sql (el default): WORK es tabla temporal
+    # del server y ambos nodos son SQL puro → pushdown, también por bloque.
+    for nid in ("CodeTask-1", "Query-1"):
+        assert by_id[nid]["placement"] == "sql_pushdown", by_id[nid]["placement_reasons"]
+        assert all(
+            s["placement"] != "ambiguous"
+            for s in by_id[nid].get("placement_segments", [])
+        )
+
+    # Y si el usuario dijo "ruta de archivos", tampoco queda ambiguous: pandas.
+    (state / "placement_decisions.yaml").write_text(
+        "decisions: []\nconfirmed_prefixes: []\nnoise_prefixes: [SRC]\nexcel_prefixes: []\n",
+        encoding="utf-8",
+    )
+    enrich_state(state)
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    assert by_id["CodeTask-1"]["placement"] == "pandas"

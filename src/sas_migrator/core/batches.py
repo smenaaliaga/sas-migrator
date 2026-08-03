@@ -185,9 +185,13 @@ def scope_line(
     cerrar la fase (ADR-0002). Con ``flows=None`` se lee el lote abierto, que
     es el caso de las fases 5 y 6.
 
-    ``pendientes=False`` corta la cola "— N flujo(s) quedan pendientes" para
-    quien ya la dice con más detalle en su propio cuerpo (la tarjeta de
-    aprobación del plan la lista con sus nodos).
+    ``pendientes=False`` corta la cola "— N flujo(s) quedan para lotes
+    siguientes" para quien ya la dice con más detalle en su propio cuerpo (la
+    tarjeta de aprobación del plan la lista con sus nodos).
+
+    Sin punto final: no es una oración sino una etiqueta de contexto, y cada
+    superficie la enmarca a su modo (la fase 4 la encierra en corchetes, las
+    fases 6+ la imprimen bajo el anuncio de fase).
 
     Determinista por diseño (sin reloj ni red): el replay de un nodo
     interrumpido reconstruye la misma línea y la tarjeta sale byte a byte
@@ -233,8 +237,10 @@ def scope_line(
     nodos = sum(int(f.get("node_count", 0)) for f in flows)
     linea = f"Lote {numero} · {nombres} ({nodos} nodos)"
     if faltan and pendientes:
-        linea += f" — {len(faltan)} flujo(s) quedan pendientes"
-    return f"{linea}."
+        # "para lotes siguientes" y no "pendientes" a secas: diferido no es
+        # descartado, y la línea tiene que decirlo sin nota al pie.
+        linea += f" — {len(faltan)} flujo(s) quedan para lotes siguientes"
+    return linea
 
 
 # ── Escritura ───────────────────────────────────────────────────────────────

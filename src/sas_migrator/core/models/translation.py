@@ -49,6 +49,10 @@ class TranslationTarget(BaseModel):
     # el prompt y por eso viaja como dict: un modelo anidado obligaría a
     # versionar el schema del plan cada vez que se soporte una opción más.
     file_imports: list[dict[str, str]] = Field(default_factory=list)
+    # Veredicto por bloque del parser (index/offset/kind/placement/reasons),
+    # presente SOLO en nodos mixtos. Mismo criterio pass-through que
+    # file_imports: el prompt lo consume tal cual.
+    placement_segments: list[dict] = Field(default_factory=list)
     notes: str = ""
 
 

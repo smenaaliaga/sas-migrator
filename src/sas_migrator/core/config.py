@@ -361,3 +361,29 @@ def load_project_config(workspace: Path | str | None = None) -> ProjectConfig:
                 "válidas es el archivo comentado que escribe `sas-migrator init`."
             ) from exc
         raise
+
+
+def effective_default_target(workspace: Path | str | None) -> str:
+    """``translation.default_target`` EFECTIVO del proyecto.
+
+    La decisión de la entrevista B4d (``execution_target`` en
+    ``state/placement_decisions.yaml``) gana sobre ``project_config.yaml`` —
+    mismo patrón que ``run.macro_params`` vs la entrevista B4: el config da el
+    default y lo último que dijo el usuario manda. Todo lector de
+    ``default_target`` que afecte al placement debe pasar por acá; leer el
+    config directo ignora la respuesta del usuario.
+    """
+    if workspace is not None:
+        doc = (
+            yaml.safe_load(
+                (Path(workspace) / "state" / "placement_decisions.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            if (Path(workspace) / "state" / "placement_decisions.yaml").exists()
+            else None
+        ) or {}
+        objetivo = str(doc.get("execution_target") or "")
+        if objetivo in ("sql", "pandas"):
+            return objetivo
+    return load_project_config(workspace).translation.default_target

@@ -356,6 +356,92 @@ def test_drop_table_and_replace_write_fail() -> None:
     assert failure.reason == "forbidden_pattern" and "DDL" in failure.detail
 
 
+def test_replace_write_permitido_solo_en_tabla_temporal() -> None:
+    """Una `#tmp` no tiene DDL ni permisos que preservar y muere con la sesión.
+
+    Sin esta excepción el nodo que correlaciona una tabla de BD contra un
+    dataset WORK se quedaba sin salida legal: 4b-Clasif Analiticos Predef_mod
+    gastó sus 3 intentos contra la regla y cayó a needs_human.
+    """
+    temp = _nt("A", [
+        "work_ds.to_sql('#tmp_work_ds', engine, if_exists='replace', index=False)\n"
+    ])
+    assert check_node_translation(temp) is None
+
+    # El nombre de la tabla viaja en el detalle: el retry tiene que saber cuál.
+    permanente = check_node_translation(
+        _nt("A", ["df.to_sql('ENTIDADES', engine, if_exists='replace')\n"])
+    )
+    assert permanente.reason == "forbidden_pattern" and "ENTIDADES" in permanente.detail
+
+    # `if_exists` posicional (4º arg) no puede esquivar el chequeo.
+    posicional = check_node_translation(
+        _nt("A", ["df.to_sql('X', engine, 'dbo', 'replace')\n"])
+    )
+    assert posicional is not None and posicional.reason == "forbidden_pattern"
+
+    # Un nombre no literal no se puede juzgar temporal: sigue prohibido.
+    dinamico = check_node_translation(
+        _nt("A", ["df.to_sql(tabla, engine, if_exists='replace')\n"])
+    )
+    assert dinamico is not None and dinamico.reason == "forbidden_pattern"
+
+    # Es AST, no substring: la cadena en un mensaje no es una escritura.
+    inocente = _nt("A", ['ayuda = "no uses if_exists=\'replace\' acá"\n'])
+    assert check_node_translation(inocente) is None
+
+
+# ── Tablas que el traductor inventa ─────────────────────────────────────────
+
+_CATALOGO = {"GOBGENER": {"ENTIDADES", "EJECUCION"}}
+
+
+def test_tabla_inventada_bajo_un_alias_declarado_se_rechaza() -> None:
+    """`COMPARA_PROGRAMA` es un dataset WORK, no una tabla de GOBGENER.
+
+    Regresión de OPC 3b y de 4a: ambos emitieron SQL contra tablas que no
+    existen, pasaron todos los chequeos y habrían fallado recién contra la
+    base con "invalid object name".
+    """
+    inventada = _nt("A", [
+        'q = text("SELECT 1 FROM GOBGENER.dbo.COMPARA_PROGRAMA cp")\n'
+    ])
+    failure = check_node_translation(inventada, known_tables=_CATALOGO)
+    assert failure.reason == "unknown_table"
+    assert "GOBGENER.dbo.COMPARA_PROGRAMA" in failure.detail
+
+    sin_schema = check_node_translation(
+        _nt("A", ['q = "DELETE FROM GOBGENER.ANALIT_FIJO_CLAS"\n']), known_tables=_CATALOGO
+    )
+    assert sin_schema is not None and sin_schema.reason == "unknown_table"
+
+
+def test_tabla_del_catalogo_y_casos_que_el_chequeo_deja_pasar() -> None:
+    real = _nt("A", ['q = text("SELECT * FROM GOBGENER.dbo.ENTIDADES")\n'])
+    assert check_node_translation(real, known_tables=_CATALOGO) is None
+
+    # Sin catálogo el chequeo no corre (stub mode, proyectos sin BD declarada).
+    assert check_node_translation(
+        _nt("A", ['q = "SELECT 1 FROM GOBGENER.dbo.LO_QUE_SEA"\n'])
+    ) is None
+
+    # Alias no declarado: no se sabe nada de él, el chequeo se calla.
+    assert check_node_translation(
+        _nt("A", ['q = "SELECT 1 FROM OTRALIB.dbo.X"\n']), known_tables=_CATALOGO
+    ) is None
+
+    # Nombre armado con una macro var: no es validable de antemano.
+    assert check_node_translation(
+        _nt("A", ['q = f"SELECT * FROM GOBGENER.dbo.BD_R{ANIO}"\n']),
+        known_tables=_CATALOGO,
+    ) is None
+
+    # Código Python con puntos no es una referencia a tabla.
+    assert check_node_translation(
+        _nt("A", ["x = df.groupby('a').sum()\n"]), known_tables=_CATALOGO
+    ) is None
+
+
 # ── Celda de parámetros: macro vars del SAS que el .egp no define ───────────
 
 def test_macro_vars_suben_a_celda_parameters_con_valor_del_proyecto() -> None:

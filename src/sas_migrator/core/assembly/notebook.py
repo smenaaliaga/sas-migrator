@@ -16,7 +16,11 @@ Los chequeos:
 - imports resolubles vía ``importlib.util.find_spec`` (sin importar);
 - patrones prohibidos: ``to_parquet``, ``duckdb``, SQL con un VALOR interpolado
   por f-string (el NOMBRE de tabla sí se permite: el SAS lo arma con macro
-  vars y no es parametrizable), y ``{var}`` en un string SQL sin la ``f``;
+  vars y no es parametrizable), ``{var}`` en un string SQL sin la ``f``, y
+  ``DROP TABLE`` / ``to_sql(if_exists="replace")`` sobre una tabla que no sea
+  temporal (``#tmp``);
+- tablas inventadas: una referencia ``ALIAS.TABLA`` cuyo alias está declarado
+  en ``db_connections.yaml`` pero cuya tabla no está en su catálogo;
 - strategy del NodeTranslation debe coincidir con la del target del plan;
 - relleno que aparenta funcionar: placeholders, ``except:`` desnudo,
   autoasignación, DataFrame vacío bajo guardia, ``WHERE 1=1`` sin predicados;
@@ -74,7 +78,6 @@ DEFAULT_ALLOWED_IMPORTS = frozenset({
 # que "backdrop_tables" cuente.
 FORBIDDEN_SUBSTRINGS = ("to_parquet", "duckdb")
 _DROP_TABLE = re.compile(r"(?i)\bdrop\s+table\b")
-_REPLACE_WRITE = re.compile(r"if_exists\s*=\s*['\"]replace['\"]")
 # Forma de sentencia, no palabra suelta: un print(f"insert completado: {n}")
 # contiene "insert " y no es SQL. Se exige el par verbo+cláusula.
 _SQL_STATEMENT = re.compile(
@@ -94,7 +97,7 @@ _SECRET_PATTERNS = (
 @dataclass
 class NodeAssemblyFailure:
     node_id: str
-    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name
+    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name | unknown_table
     detail: str
     emitted: bool = True  # el nodo igual fue al notebook, marcado como degradado
 
@@ -519,6 +522,114 @@ def _row_by_row_write(tree: ast.AST) -> str | None:
     return None
 
 
+def _replace_write(tree: ast.AST) -> str | None:
+    """Tabla de un ``to_sql(..., if_exists="replace")`` que NO es temporal.
+
+    ``replace`` es DROP + CREATE: se lleva índices, permisos y tipos de una
+    tabla de negocio, y el reemplazo estilo SAS se replica con ``DELETE FROM``
+    sin WHERE + append. Sobre una tabla TEMPORAL del server (``#tmp`` local,
+    ``##tmp`` global en SQL Server) no hay DDL que preservar: muere con la
+    sesión y es la única forma de materializar un ``WORK.X`` para que el
+    DELETE/JOIN corra del lado de la base — justo lo que promete
+    ``translation.default_target: sql``, donde WORK es un schema temporal del
+    server y no memoria del proceso.
+
+    Sin esta excepción el nodo quedaba sin salida legal: ``4b-Clasif
+    Analiticos Predef_mod`` gastó sus 3 intentos contra esta regla traduciendo
+    un ``DELETE ... WHERE EXISTS`` correlacionado por 5 columnas contra un
+    dataset WORK, cuya única alternativa era un round-trip por fila.
+
+    El chequeo es por AST y no por substring: ``if_exists="replace"`` en un
+    string de ayuda o en un nombre de variable no es una escritura.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr == "to_sql"):
+            continue
+        # `if_exists` es el 4º posicional de DataFrame.to_sql(name, con, schema,
+        # if_exists), aunque en la práctica siempre viaja por nombre.
+        valores = [kw.value for kw in node.keywords if kw.arg == "if_exists"]
+        if len(node.args) > 3:
+            valores.append(node.args[3])
+        if not any(
+            isinstance(v, ast.Constant) and v.value == "replace" for v in valores
+        ):
+            continue
+        nombre = node.args[0] if node.args else None
+        if isinstance(nombre, ast.Constant) and isinstance(nombre.value, str):
+            if nombre.value.startswith("#"):
+                continue  # tabla temporal del server: no hay DDL que destruir
+            return nombre.value
+        return "<nombre no literal>"
+    return None
+
+
+# Referencia calificada a una tabla dentro de un literal SQL: `ALIAS.TABLA` o
+# `ALIAS.schema.TABLA`. Solo se mira dentro de strings (ahí vive el SQL) y solo
+# cuenta si el alias está declarado en db_connections.yaml — de lo contrario
+# `pd.read_sql` o `Path.name` darían match.
+_TABLE_REF = re.compile(r"\b(\w+)\.(?:(\w+)\.)?(\w+)\b")
+
+
+def _sql_text_literals(tree: ast.AST) -> list[str]:
+    """Los literales de texto del árbol, con las interpolaciones marcadas.
+
+    Las partes constantes de un f-string se aplanan con el mismo centinela que
+    usa ``_fstring_sql``, y NO se emiten además por separado: sin eso,
+    ``f"FROM TABLAS.BD_R{ANIO}"`` aportaría el fragmento ``"FROM TABLAS.BD_R"``
+    y ``BD_R`` pasaría por nombre de tabla completo.
+    """
+    partes_de_fstring = {
+        id(v) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr)
+        for v in node.values
+    }
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            out.append("".join(
+                v.value if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                else _PLACEHOLDER
+                for v in node.values
+            ))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and id(node) not in partes_de_fstring:
+            out.append(node.value)
+    return out
+
+
+def _unknown_table_refs(tree: ast.AST, catalog: dict[str, set[str]]) -> list[str]:
+    """Tablas nombradas con un alias declarado que el catálogo no conoce.
+
+    El traductor ve un nodo por vez y no tiene cómo saber si ``COMPARA_PROGRAMA``
+    es una tabla de la base o un dataset WORK que dejó otro nodo en memoria. Ante
+    la duda inventa la tabla: dos nodos de una corrida real emitieron
+    ``FROM GOBGENER.dbo.COMPARA_PROGRAMA`` y ``DELETE FROM
+    GOBGENER.dbo.ANALIT_FIJO_CLAS`` contra tablas que no existen, pasaron todos
+    los chequeos estáticos y habrían fallado recién contra la base con "invalid
+    object name".
+
+    Conservador por diseño: solo mira alias declarados CON catálogo de tablas,
+    solo dentro de literales de texto, y se calla si el nombre lo arma una macro
+    var (``FROM TABLAS.BD_R{ANIO}``), que no se puede validar de antemano.
+    """
+    if not catalog:
+        return []
+    malas: list[str] = []
+    for flat in _sql_text_literals(tree):
+        for m in _TABLE_REF.finditer(flat):
+            tablas = catalog.get(m.group(1).upper())
+            if not tablas:
+                continue
+            if flat[m.end():m.end() + 1] == _PLACEHOLDER:
+                continue  # nombre armado con una macro var: no es validable
+            if m.group(3).upper() in tablas:
+                continue
+            if m.group(0) not in malas:
+                malas.append(m.group(0))
+    return malas
+
+
 def _import_resolvable(name: str, allowed: frozenset[str] | set[str]) -> bool:
     """¿El import es legítimo en el código destino?
 
@@ -567,6 +678,7 @@ def check_node_translation_all(
     nt: NodeTranslation,
     allowed_imports: Iterable[str] | None = None,
     macro_params: Iterable[str] | None = None,
+    known_tables: dict[str, set[str]] | None = None,
 ) -> list[NodeAssemblyFailure]:
     """TODAS las fallas estáticas del nodo (deduplicadas), no solo la primera.
 
@@ -576,6 +688,10 @@ def check_node_translation_all(
 
     ``macro_params``: los del target en el plan. Sin ellos el chequeo de
     parámetros pisados no corre — no es que el nodo no tenga ninguno.
+
+    ``known_tables``: alias de BD → tablas que existen de verdad
+    (db_connections.yaml + las que el plan declara como ``output_tables``).
+    Sin catálogo el chequeo de tablas inventadas no corre.
     """
     allowed = frozenset(allowed_imports) if allowed_imports is not None \
         else DEFAULT_ALLOWED_IMPORTS
@@ -612,12 +728,6 @@ def check_node_translation_all(
                 "forbidden_pattern",
                 "DROP TABLE destruye DDL (permisos, índices) — el reemplazo "
                 "estilo SAS es DELETE FROM sin WHERE + append",
-            )
-        if _REPLACE_WRITE.search(code_only):
-            add(
-                "forbidden_pattern",
-                "to_sql(if_exists='replace') destruye DDL — el reemplazo estilo "
-                "SAS es DELETE FROM sin WHERE + append",
             )
         for pattern in _SECRET_PATTERNS:
             m = pattern.search(src)
@@ -740,6 +850,28 @@ def check_node_translation_all(
                 "fallo real se vuelve un dato faltante silencioso. Re-lanzar, "
                 "capturar la excepción esperada con manejo real, o dejar propagar",
             )
+        tabla = _replace_write(tree)
+        if tabla is not None:
+            add(
+                "forbidden_pattern",
+                f"to_sql('{tabla}', if_exists='replace') destruye DDL (índices, "
+                "permisos, tipos) — el reemplazo estilo SAS es DELETE FROM sin "
+                "WHERE + append. Si lo que necesitás es materializar un dataset "
+                "WORK en la base para que un DELETE/JOIN corra del lado del "
+                "server, va a una tabla TEMPORAL: nombre con '#' "
+                "(to_sql('#tmp_x', ...)), que sí admite replace y muere con la "
+                "sesión",
+            )
+        for ref in _unknown_table_refs(tree, known_tables or {}):
+            alias = ref.split(".")[0].upper()
+            add(
+                "unknown_table",
+                f"'{ref}': el alias {alias} está declarado en db_connections.yaml "
+                f"y esa tabla no figura en su catálogo ({len(known_tables[alias])} "
+                "tablas conocidas). Si el dato lo dejó otro nodo, está en memoria "
+                "(usá el DataFrame) o en una tabla temporal '#tmp' — no en la BD "
+                "de negocio. Si la tabla existe de verdad, falta declararla",
+            )
         call = _row_by_row_write(tree)
         if call is not None and not escape_row_loop:
             add(
@@ -774,13 +906,16 @@ def check_node_translation(
     nt: NodeTranslation,
     allowed_imports: Iterable[str] | None = None,
     macro_params: Iterable[str] | None = None,
+    known_tables: dict[str, set[str]] | None = None,
 ) -> NodeAssemblyFailure | None:
     """Primer fallo estático del nodo, o None si es ensamblable.
 
     Local al nodo a propósito: así lo puede correr la fase 6 apenas traduce,
     antes de persistir, y usar el ``detail`` como feedback del reintento.
     """
-    failures = check_node_translation_all(nt, allowed_imports, macro_params)
+    failures = check_node_translation_all(
+        nt, allowed_imports, macro_params, known_tables
+    )
     return failures[0] if failures else None
 
 
@@ -1154,6 +1289,7 @@ def assemble_notebooks(
     allowed_imports: Iterable[str] | None = None,
     cell_logging: bool = False,
     verdicts: dict[str, str] | None = None,
+    known_tables: dict[str, set[str]] | None = None,
 ) -> tuple[SasPythonMapping, list[NodeAssemblyFailure]]:
     """Construye los notebooks del plan y el mapping SAS→Python.
 
@@ -1179,6 +1315,9 @@ def assemble_notebooks(
 
     ``db_url_default``: cadena de conexión canónica del proyecto, para cuando
     nadie exporta ``SASMIG_DB_URL``. La construye el caller por la misma razón.
+
+    ``known_tables``: alias de BD → tablas que existen, para detectar las que el
+    traductor inventa. Lo arma el caller (este módulo no toca ``state/``).
 
     Además emite ``output/requirements.txt`` con las librerías de terceros que
     los notebooks realmente importan — el contrato del entorno DESTINO.
@@ -1216,7 +1355,7 @@ def assemble_notebooks(
                 )
             else:
                 failure = check_node_translation(
-                    nt, allowed_imports, target.get("macro_params")
+                    nt, allowed_imports, target.get("macro_params"), known_tables
                 )
             if failure is not None:
                 failure.emitted = failure.reason not in NON_EMITTABLE_KINDS

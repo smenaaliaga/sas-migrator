@@ -17,7 +17,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
-from sas_migrator.core.config import load_project_config
+from sas_migrator.core.config import effective_default_target
 from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
 from sas_migrator.core.parser.segments import classify_segments, node_placement_from_segments
 from sas_migrator.core.parser.statements import (
@@ -26,7 +26,7 @@ from sas_migrator.core.parser.statements import (
     resolve_db_engines,
 )
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
-from sas_migrator.core.utils.fsio import load_json
+from sas_migrator.core.utils.fsio import load_json, load_yaml
 from sas_migrator.core.utils.node_io import load_node
 
 _load_json = partial(load_json, required=True)
@@ -39,11 +39,10 @@ def enrich_state(state_dir: Path) -> dict:
     index_path = state_dir / "nodes_index.json"
     index = _load_json(index_path)
     # El workspace es el padre de state/: de ahí sale project_config.yaml
-    # (mismo patrón que core.audit).
+    # (mismo patrón que core.audit). El target efectivo considera la decisión
+    # B4d del usuario (execution_target en placement_decisions.yaml).
     db_engines = resolve_db_engines(state_dir.parent)
-    sql_first = (
-        load_project_config(state_dir.parent).translation.default_target == "sql"
-    )
+    sql_first = effective_default_target(state_dir.parent) == "sql"
 
     parses: dict[str, NodeParse] = {}
     codes: dict[str, str] = {}
@@ -63,6 +62,18 @@ def enrich_state(state_dir: Path) -> dict:
             if name and libref_entry.get("source") == "libname_statement":
                 db_libs.add(name)
 
+    # Prefijos que la entrevista B4b ya resolvió (placement_decisions.yaml):
+    # confirmados → BD; ruta/Excel → locales (cuentan como archivos). Sin esto,
+    # re-correr enrich después de la entrevista degradaba el índice a
+    # `ambiguous` — y con `sql_first` un prefijo que solo el usuario conoce
+    # como BD (GOBGENER sin LIBNAME en el .egp) dejaba `work_is_db` en False
+    # para el proyecto entero: sql_pushdown era inalcanzable.
+    local_librefs: set[str] = set()
+    decisions = load_yaml(state_dir / "placement_decisions.yaml") or {}
+    db_libs |= {str(p).upper() for p in decisions.get("confirmed_prefixes", [])}
+    local_librefs |= {str(p).upper() for p in decisions.get("noise_prefixes", [])}
+    local_librefs |= {str(p).upper() for p in decisions.get("excel_prefixes", [])}
+
     placements: dict[str, int] = {}
     enriched = 0
     bloques_total = 0
@@ -75,7 +86,8 @@ def enrich_state(state_dir: Path) -> dict:
         # archivo en su primer PROC SQL no tiene por qué traducir a pandas los
         # UPDATE que le siguen.
         segments = classify_segments(
-            codes[entry["id"]], db_libs, db_engines, sql_first=sql_first
+            codes[entry["id"]], db_libs, db_engines,
+            sql_first=sql_first, local_librefs=local_librefs,
         )
         if segments:
             entry["placement"] = node_placement_from_segments(segments)
@@ -94,7 +106,10 @@ def enrich_state(state_dir: Path) -> dict:
             ]
             bloques_total += len(segments)
         else:
-            decision = classify_placement(parse, db_libs, db_engines, sql_first=sql_first)
+            decision = classify_placement(
+                parse, db_libs, db_engines,
+                sql_first=sql_first, local_librefs=local_librefs,
+            )
             entry["placement"] = decision.placement
             entry["placement_reasons"] = decision.reasons
         entry["macro_refs"] = parse.macro_refs

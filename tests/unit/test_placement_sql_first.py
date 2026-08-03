@@ -89,6 +89,42 @@ def test_proc_que_dependen_del_orden_se_quedan_en_pandas() -> None:
     assert d.evidence["order_dependent_procs"] == ["sort"]
 
 
+def test_libref_local_no_es_ambiguous_ni_habilita_pushdown() -> None:
+    """Un prefijo que el usuario resolvió como ruta/Excel en B4b cuenta como
+    archivo: mezclado con BD el nodo es hybrid (pandas hasta llevarlo a una
+    tabla), y sin BD es pandas — nunca vuelve a ambiguous ni empuja a SQL."""
+    codigo = (
+        "proc sql; create table gob.destino as "
+        "select * from src.clientes; quit;"
+    )
+    parse = parse_sas_code(codigo)
+    sin_resolver = classify_placement(parse, {"GOB"}, sql_first=True)
+    assert sin_resolver.placement == "ambiguous"
+
+    d = classify_placement(parse, {"GOB"}, sql_first=True, local_librefs={"SRC"})
+    assert d.placement == "hybrid"
+    assert any("SRC" in r for r in d.reasons)
+    assert d.evidence["local_librefs"] == ["SRC"]
+
+    solo_local = parse_sas_code(
+        "proc sql; create table work.stage as select * from src.clientes; quit;"
+    )
+    assert (
+        classify_placement(solo_local, set(), sql_first=True, local_librefs={"SRC"}).placement
+        == "pandas"
+    )
+
+
+def test_libref_confirmado_como_bd_gana_sobre_local() -> None:
+    """Si un prefijo figura en ambos sets (estado viejo + corrección), BD gana:
+    es la respuesta que habilita conexión y la que el traductor debe honrar."""
+    parse = parse_sas_code(
+        "proc sql; create table gob.b as select * from gob.a; quit;"
+    )
+    d = classify_placement(parse, {"GOB"}, sql_first=True, local_librefs={"GOB"})
+    assert d.placement == "sql_pushdown"
+
+
 # ── Statements que el parser no veía ────────────────────────────────────────
 
 def test_dataset_sas_referenciado_por_ruta_citada() -> None:

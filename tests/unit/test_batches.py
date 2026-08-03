@@ -169,12 +169,14 @@ def test_sin_lotes_no_hay_linea(state: Path) -> None:
 
 def test_la_linea_nombra_lote_flujos_nodos_y_lo_que_queda(state: Path) -> None:
     batches.open_next(state, [VENTAS], ["Ventas"])
-    assert batches.scope_line(state) == "Lote 1 · Ventas (2 nodos) — 1 flujo(s) quedan pendientes."
+    assert batches.scope_line(state) == (
+        "Lote 1 · Ventas (2 nodos) — 1 flujo(s) quedan para lotes siguientes"
+    )
 
 
 def test_sin_pendientes_la_linea_no_promete_un_lote_siguiente(state: Path) -> None:
     batches.open_next(state, [VENTAS, COSTOS], ["Ventas", "Costos"])
-    assert batches.scope_line(state) == "Lote 1 · Ventas, Costos (3 nodos)."
+    assert batches.scope_line(state) == "Lote 1 · Ventas, Costos (3 nodos)"
 
 
 def test_la_linea_se_arma_antes_de_que_el_lote_este_en_disco(state: Path) -> None:

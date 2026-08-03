@@ -140,11 +140,16 @@ Mecánica de una traducción:
    `translation.max_code_chars` se parte entre bloques PROC/DATA, cada tramo
    avisado. Un bloque indivisible mayor al techo → `needs_human`.
 2. El user lleva un header JSON (estrategia, datasets, macro params, deps) +
-   la nota del analista + la descripción del usuario si existe.
+   la nota del analista + la descripción del usuario si existe. El detalle de
+   las dependencias prioriza a las que producen algo de `input_datasets` antes
+   de aplicar el tope `translation.max_deps_in_context`, y trae el nombre real
+   de la variable que cada una dejó en el notebook: recortar por el orden del
+   plan dejaba afuera al único productor y el modelo adivinaba el nombre.
 3. La salida pasa el **chequeo estático** (sintaxis, imports contra la
    allowlist, patrones prohibidos, secretos, parámetros pisados, cobertura de
-   salidas, paramstyle SQL…); los motivos de rechazo vuelven **todos juntos**
-   como instrucción del reintento.
+   salidas, paramstyle SQL, tablas inventadas…); los motivos de rechazo vuelven
+   **todos juntos** como instrucción del reintento, y cada intento rechazado
+   queda con su código en `state/translations/rejected/`.
 4. El **verificador independiente** compara SAS contra traducción (por
    tramos si el nodo se partió); `revise` dispara una re-traducción con los
    issues como nota. Nunca bloquea: si él falla, la traducción queda
@@ -171,6 +176,23 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
 - Con `translation.default_target: sql` (default), `WORK` es un schema
   temporal del servidor y solo la lógica procedural de un DATA step
   (`retain`, `lag`, `first.`/`last.`, `do`, arrays) baja los datos a pandas.
+- La entrevista B4b cierra el circuito: un prefijo que el usuario confirma
+  como BD vale igual que un LIBNAME (queda en `placement_decisions.yaml`, que
+  enrich consume), y al aplicar la entrevista el índice y sus
+  `placement_segments` se recalculan con esa información — con los mismos
+  flags (`sql_first`) que la Fase 2. Si el usuario se corrige en un lote
+  posterior, la respuesta nueva gana y todo se recomputa.
+- La preferencia SQL-vs-pandas es del usuario, no del YAML: la tarjeta B4d
+  (solo si hay nodos que trabajan íntegramente sobre tablas) pregunta dónde
+  corre ese procesamiento, dice cuántos nodos cambian con la respuesta y
+  cuántos NO (archivos/Excel, PROCs de orden, passthrough), y su decisión
+  (`execution_target` en `placement_decisions.yaml`) gana sobre
+  `translation.default_target`. Todo lector pasa por
+  `config.effective_default_target`.
+- Un nodo MIXTO (bloques SQL y bloques pandas) viaja al traductor con su
+  veredicto por bloque (`## Reparto por bloque (parser v2)` en el user): el
+  corte SQL/pandas no se adivina — un bloque `sql_pushdown` corre en la BD
+  aunque el resto del nodo sea pandas.
 - Un libref que la entrevista no resolvió (`ambiguous`) cae a la estrategia
   de `translation.ambiguous_strategy` (default pandas — siempre ejecuta) y el
   plan declara el costo nodo por nodo en `assumptions`.
@@ -185,7 +207,15 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
 - La semántica de escritura replica al SAS: reemplazo = `DELETE FROM` sin
   WHERE + append (nunca `DROP TABLE` ni `if_exists="replace"`); acumulación =
   append con su warning. Hacerlo idempotente es una mejora M-xxx que aprueba
-  el usuario, jamás decisión del traductor.
+  el usuario, jamás decisión del traductor. La única excepción a `replace` es
+  una tabla **temporal** del servidor (nombre con `#`): no tiene DDL ni
+  permisos que preservar, y es como se baja un dataset WORK a la base para que
+  un `DELETE`/`JOIN` correlacionado corra del lado del servidor.
+- Las tablas de la base son las del catálogo de `db_connections.yaml` más las
+  que el plan declara como salida. Nombrar `ALIAS.OTRA_COSA` es `unknown_table`
+  y vuelve al modelo: un dataset WORK que dejó otro nodo está en memoria o en
+  una `#tmp`, y el SQL que lo trata como tabla permanente falla recién contra
+  la base.
 
 ## 7. Ejecución y validación numérica
 

@@ -126,6 +126,12 @@ class PlacementDecisions(BaseModel):
     decisions: list[PlacementResolution] = Field(default_factory=list)
     confirmed_prefixes: list[str] = Field(default_factory=list)  # librefs que SÍ son BD
     noise_prefixes: list[str] = Field(default_factory=list)  # falsos positivos (no BD)
+    # Respuesta de la tarjeta B4d: dónde corre el procesamiento de los nodos
+    # que trabajan íntegramente sobre tablas de la base ("sql" | "pandas").
+    # Vacío = sin decisión → vale translation.default_target del config.
+    # La lee config.effective_default_target; ningún clasificador debe leer
+    # el config directo.
+    execution_target: str = ""
     # Librefs que el usuario identificó como libros Excel. Para el placement son
     # como los anteriores (no son BD); se separan porque el traductor tiene que
     # saber que esas tablas se leen con pd.read_excel y no con una conexión.

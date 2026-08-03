@@ -74,6 +74,34 @@ def test_targets_get_strategy_from_placement(tmp_path: Path) -> None:
     assert any("ambiguous sin resolver en D" in a for a in plan["assumptions"])
 
 
+def test_solo_el_nodo_mixto_lleva_placement_segments(tmp_path: Path) -> None:
+    """El veredicto por bloque viaja en el target SOLO cuando hay bloques de
+    tipos distintos: en un nodo homogéneo la strategy ya lo dice, y un plan
+    con segmentos en cada nodo duplicaría el índice."""
+    segs_mixtos = [
+        {"index": 0, "offset": 0, "kind": "proc sql", "placement": "sql_pushdown",
+         "reasons": ["entradas y salidas en BD"]},
+        {"index": 1, "offset": 90, "kind": "proc sort", "placement": "pandas",
+         "reasons": ["PROC dependiente del orden de filas: sort"]},
+    ]
+    segs_homogeneos = [
+        {"index": 0, "offset": 0, "kind": "proc sql", "placement": "pandas",
+         "reasons": ["solo WORK"]},
+        {"index": 1, "offset": 70, "kind": "data", "placement": "pandas",
+         "reasons": ["solo WORK"]},
+    ]
+    state = _state(tmp_path, placements={"MIX": "hybrid", "PLANO": "pandas"})
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    for n in index["nodes"]:
+        n["placement_segments"] = segs_mixtos if n["id"] == "MIX" else segs_homogeneos
+    (state / "nodes_index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    plan = planning.build(state)
+    by_id = {t["node_id"]: t for t in plan["targets"]}
+    assert by_id["MIX"]["placement_segments"] == segs_mixtos
+    assert not by_id["PLANO"].get("placement_segments")
+
+
 def test_ambiguous_strategy_es_configurable_y_el_supuesto_lo_dice(tmp_path: Path) -> None:
     """El default pandas siempre ejecuta pero falla hacia el lado caro con
     default_target: sql (baja tablas de servidor a memoria). La política es

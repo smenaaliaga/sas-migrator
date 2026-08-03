@@ -330,7 +330,7 @@ def build(state: Path) -> dict:
         for v in node_macro_params:
             if v.lower() not in declared_lower:
                 pending_macro.setdefault(v.lower(), v)
-        return {
+        target = {
             "node_id": nid,
             "node_label": meta.get("label", ""),
             "node_type": meta.get("node_type", ""),
@@ -355,6 +355,13 @@ def build(state: Path) -> dict:
             "file_imports": meta.get("file_imports", []),
             "notes": "",
         }
+        # Veredicto POR BLOQUE del parser (Fase 2, recalculado tras B4b).
+        # Viaja solo cuando el nodo es mixto: en uno homogéneo la strategy ya
+        # dice todo, y un plan con segmentos en cada nodo duplicaría el índice.
+        segs = meta.get("placement_segments") or []
+        if len({s.get("placement") for s in segs if s.get("placement") != "utility"}) > 1:
+            target["placement_segments"] = segs
+        return target
 
     # Consultas de inspección que sobrevivieron a la entrevista: van a un
     # notebook propio en vez de repartirse por los notebooks de sus flujos.
@@ -409,12 +416,17 @@ def build(state: Path) -> dict:
         "strategy derivada del placement efectivo (clasificador + overrides de la entrevista B4b); utility → Python plano.",
         "output_tables = salidas calificadas no-WORK del nodo (vista v2); input/output_datasets = vista v2 del parser por nodo.",
     ]
+    from sas_migrator.core.config import effective_default_target
+
     estrategia_amb = cfg.translation.ambiguous_strategy
+    # El target EFECTIVO (la respuesta B4d gana sobre el config): con
+    # execution_target=pandas el supuesto de costo no aplica.
+    target_efectivo = effective_default_target(state.parent)
     for nid in ambiguous_nodes:
         costo = (
             " — OJO: si el libref resulta ser una base, esto baja la(s) "
             "tabla(s) del servidor enteras a memoria"
-            if estrategia_amb == "pandas" and cfg.translation.default_target == "sql"
+            if estrategia_amb == "pandas" and target_efectivo == "sql"
             else ""
         )
         assumptions.append(

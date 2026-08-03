@@ -21,7 +21,7 @@ def _read(name: str) -> str:
 # json_excerpt). El prompt_hash del trace cubre los bloques system y ESTA
 # revisión: sin ella, un cambio en la forma del user era invisible al diff de
 # trazas. Subirla en todo commit que cambie la forma de algún user prompt.
-USER_TEMPLATES_REV = "2026-08-03"
+USER_TEMPLATES_REV = "2026-08-03c"
 
 
 # Llamadas `_log(...)` dentro de las cells de los fewshots (texto crudo: el
@@ -344,6 +344,9 @@ def build_translation_user(
     if dependencies_context:
         user += (
             "\n\n## Qué deja cada dependencia (ya traducida antes en el notebook)\n"
+            "`produce_lo_que_este_nodo_consume` marca las que dejan un dataset de "
+            "tu `input_datasets`; `en_memoria` da el NOMBRE REAL de la variable "
+            "que quedó en el notebook — usalo tal cual, no lo re-deduzcas.\n"
             + header_line(dependencies_context)
         )
     if review_note:
@@ -355,6 +358,23 @@ def build_translation_user(
         user += (
             "\n\n## Descripción del USUARIO sobre este nodo (entrevista)\n"
             f"{user_note}"
+        )
+    if target.get("placement_segments"):
+        # Solo nodos MIXTOS lo traen (el plan lo omite en los homogéneos).
+        # Sin esto, "hybrid" era una palabra: el modelo decidía solo qué parte
+        # del nodo empujar a la BD, y el veredicto por bloque del parser
+        # (enrich + entrevista B4b) moría en nodes_index.json sin lector.
+        user += (
+            "\n\n## Reparto por bloque (parser v2)\n"
+            "El nodo es mixto: cada bloque PROC/DATA del SAS de abajo ya tiene "
+            "decidido DÓNDE corre — `offset` es la posición del carácter donde "
+            "empieza. Respeta el reparto: `sql_pushdown`/`sql_passthrough` → el "
+            "bloque se ejecuta EN la BD (T-SQL vía `conn.execute`/`pd.read_sql`); "
+            "`pandas` → DataFrames; `utility` → Python plano sin datos. Un bloque "
+            "`ambiguous` quedó sin resolver: traducilo según la strategy del nodo "
+            "y declara el supuesto en `warnings`. `reasons` explica cada veredicto "
+            "(p. ej. un PROC SORT no baja a SQL porque una tabla no tiene orden).\n"
+            + header_line({"placement_segments": target["placement_segments"]})
         )
     user += (
         "\n\nCódigo SAS del nodo:\n```sas\n"

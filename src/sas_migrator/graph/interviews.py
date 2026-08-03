@@ -185,6 +185,47 @@ def _libname_db_evidence(state_dir: Path) -> bool:
     )
 
 
+def _db_mapping_aviso(rans: CardAnswers, librefs: list[str]) -> str:
+    """Por qué esta respuesta al mapeo no cambia ninguna base — "" si cambia.
+
+    Los nombres nuevos salen del TEXTO LIBRE (`parse_renames`), no de la lista,
+    así que toda respuesta que no traiga un rename parseable termina igual: la
+    tarjeta se cierra, `db_connections.yaml` queda con los nombres de siempre y
+    nadie avisa. Cada forma de llegar ahí vuelve nombrando el formato y las
+    librerías reales — antes el aviso pedía «uno por línea» en un prompt de una
+    sola línea, y quien elegía renombrar no tenía cómo obedecerlo.
+    """
+    eleccion = _value_of(rans, "Q-B4b-5")
+    renames = apply.parse_renames(rans.free_text, librefs)
+    formato = (
+        f"Escribí {post_analysis.DB_MAPPING_RENAME_FORMAT}. "
+        f"Librerías: {', '.join(librefs)}."
+    )
+    if eleccion == post_analysis.DB_MAPPING_OPTIONS[1] and not renames:
+        return (
+            "Elegiste «Renombrar alguna base» pero no encontré ningún rename en "
+            f"el texto libre. {formato} También podés elegir «Mantener todos "
+            "los nombres»."
+        )
+    if not eleccion and not renames:
+        # Sin elección, el texto libre ES la respuesta (`free_text_answers`):
+        # si no trae un rename, no dice nada que se pueda aplicar.
+        return f"No encontré una opción elegida ni un rename en lo que escribiste. {formato}"
+    if eleccion == post_analysis.DB_MAPPING_OPTIONS[0] and renames:
+        return (
+            "Elegiste «Mantener todos los nombres» pero también escribiste un "
+            f"rename ({', '.join(sorted(renames))}): no puedo hacer las dos "
+            "cosas. Elegí «Renombrar alguna base» o borrá el rename."
+        )
+    desconocidas = sorted(set(renames) - {lib.upper() for lib in librefs})
+    if desconocidas:
+        return (
+            f"No conozco la librería {', '.join(desconocidas)}: renombrar algo "
+            f"que no existe deja todas las bases como están. {formato}"
+        )
+    return ""
+
+
 def _ask_db_block(
     state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
@@ -199,7 +240,8 @@ def _ask_db_block(
     # qué es cada cosa creaba el estado contra-intuitivo "no conectar" con
     # prefijos confirmados como BD, que el apply compensa desde entonces.
     confirmed: list[str] = []
-    no_bd = 0
+    noise: list[str] = []
+    excel: list[str] = []
     resolves = list(post_analysis.build_placement_resolution_cards(state_dir, scope))
     politica = post_analysis.build_prefix_policy_card(resolves)
     en_bloque: str | None = None
@@ -223,15 +265,28 @@ def _ask_db_block(
             rans = ask(card)
         collected.append((card, rans))
         eleccion = _value_of(rans, card.questions[0].id)
+        prefijo = card.card_id.split("B4b:resolve:", 1)[1]
         if eleccion == post_analysis.PREFIX_OPTIONS[0]:
-            confirmed.append(card.card_id.split("B4b:resolve:", 1)[1])
-        elif eleccion in (post_analysis.PREFIX_OPTIONS[1], post_analysis.PREFIX_OPTIONS[2]):
-            no_bd += 1
+            confirmed.append(prefijo)
+        elif eleccion == post_analysis.PREFIX_OPTIONS[1]:
+            excel.append(prefijo)
+        elif eleccion == post_analysis.PREFIX_OPTIONS[2]:
+            noise.append(prefijo)
 
+    no_bd = len(noise) + len(excel)
     if resolves and no_bd == len(resolves) and not _libname_db_evidence(state_dir):
         # TODO lo dudoso resultó archivo y no hay LIBNAME de BD explícito:
         # no queda nada a lo que conectarse — preguntar sería ruido.
         return
+
+    # B4d: con el universo ya definido (qué es BD y qué no), ¿dónde corre lo
+    # que trabaja enteramente sobre tablas? Va ANTES de la conexión: es una
+    # decisión de traducción, no de infraestructura — «no conectar» sigue
+    # generando SQL, solo que sin verificarlo contra la base.
+    b4d = post_analysis.build_execution_target_card(state_dir, confirmed, noise, excel)
+    if b4d is not None:
+        bans = ask(b4d)
+        collected.append((b4d, bans))
     ans1 = ask(step1)
     collected.append((step1, ans1))
     if _value_of(ans1, "Q-B4b-1") != "Sí, conectar a la base de datos":
@@ -268,26 +323,37 @@ def _ask_db_block(
         break
     step3 = post_analysis.build_db_mapping_card(state_dir, confirmed)
     if step3 is not None:
+        librefs = post_analysis.db_mapping_librefs(state_dir, confirmed)
         current = step3
         while True:
             rans = ask(current)
-            quiere_renombrar = (
-                _value_of(rans, "Q-B4b-5") == post_analysis.DB_MAPPING_OPTIONS[1]
-            )
-            if quiere_renombrar and not apply.parse_renames(rans.free_text):
-                # Elegir «Renombrar alguna base» sin escribir ningún rename no
-                # hacía NADA y no avisaba: el apply solo lee `LIB → NUEVA` del
-                # texto libre. Se re-pregunta diciendo el formato.
+            aviso = _db_mapping_aviso(rans, librefs)
+            if aviso:
                 current = step3.model_copy(update={
-                    "validation_error": (
-                        "Elegiste «Renombrar alguna base» pero no encontré "
-                        "ningún rename en el texto libre. Escribí `LIB → NUEVA` "
-                        "(uno por línea), o elegí «Mantener todos los nombres»."
-                    ),
+                    "validation_error": aviso,
                     "invalid_question_id": "Q-B4b-5",
                 })
                 continue
+            renames = apply.parse_renames(rans.free_text, librefs)
+            confirmacion = None
+            if renames:
+                # El nombre de base se propaga al plan y a cada query: lo que
+                # se entendió se muestra ANTES de escribirlo. Enter confirma.
+                card = post_analysis.build_db_rename_confirm_card(renames)
+                cans = ask(card)
+                if (
+                    _value_of(cans, "Q-B4b-6")
+                    == post_analysis.DB_RENAME_CONFIRM_OPTIONS[1]
+                ):
+                    current = step3.model_copy(update={
+                        "transition": "Descartado: "
+                        + "; ".join(post_analysis.rename_summary(renames)),
+                    })
+                    continue
+                confirmacion = (card, cans)
             collected.append((step3, rans))
+            if confirmacion is not None:
+                collected.append(confirmacion)
             break
 
 
@@ -391,6 +457,10 @@ def _con_lote(card: InterviewCard, linea: str) -> InterviewCard:
     inspección" o un ``[3/7]`` —números ya filtrados— se leían como totales del
     proyecto.
 
+    Entre corchetes y en su propia línea: pegada a la prosa de la tarjeta se
+    leía como parte de la pregunta, cuando es contexto — "estas decisiones son
+    del lote, no del proyecto".
+
     Solo la llevan las tarjetas acotadas. Que la conexión a la base de datos o
     el cell logging NO la lleven es la señal de que esas sí preguntan por todo
     el proyecto; ponerla en todas la volvería decorado.
@@ -401,7 +471,10 @@ def _con_lote(card: InterviewCard, linea: str) -> InterviewCard:
     if not linea:
         return card
     previo = card.transition.strip()
-    return card.model_copy(update={"transition": f"{linea} {previo}".strip()})
+    etiqueta = f"[{linea}]"
+    return card.model_copy(
+        update={"transition": f"{etiqueta}\n{previo}" if previo else etiqueta}
+    )
 
 
 def run_post_analysis_interview(state_dir: Path) -> dict:

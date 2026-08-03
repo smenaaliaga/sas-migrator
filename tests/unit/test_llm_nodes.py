@@ -379,6 +379,19 @@ def test_run_translation_static_failure_is_recorded(ws: Path) -> None:
         "el reintento le dice al modelo por quÃ© se lo rechazÃ³"
     )
 
+    # Los intentos rechazados quedan en disco: sin esto, el cÃ³digo que el
+    # modelo escribiÃ³ muere en memoria y el post-mortem de un needs_human es
+    # adivinar contra quÃ© regla peleaba (el trace guarda el hash, no el texto).
+    rechazados = sorted((state / "translations" / "rejected").glob("CodeTask-2-*.json"))
+    assert len(rechazados) == phases.MAX_TRANSLATION_RETRIES + 1
+    ultimo = json.loads(rechazados[-1].read_text(encoding="utf-8"))
+    assert ultimo["node_id"] == "CodeTask-2"
+    assert ultimo["intento"] == phases.MAX_TRANSLATION_RETRIES + 1
+    assert any("to_parquet" in m for m in ultimo["motivos"])
+    assert ultimo["translation"]["cells"] == ["df.to_parquet('x')\n"], (
+        "el cÃ³digo rechazado se guarda entero, no solo el motivo"
+    )
+
 
 def test_run_translation_retries_until_the_node_is_clean(ws: Path) -> None:
     """El reintento no es ceremonia: si el segundo intento sale bien, el nodo

@@ -3,6 +3,7 @@ REALES (1 y 4), y las respuestas inválidas nunca se aplican en silencio."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -122,13 +123,24 @@ def test_apply_post_analysis_passes_real_gate4(ws: Path) -> None:
     )
     assert decisions["confirmed_prefixes"] == ["SRC"]
     resolved = {d["node_id"]: d["placement"] for d in decisions["decisions"]}
-    # SRC confirmado como BD: ambos nodos ambiguos re-clasifican (BD + WORK = hybrid)
-    assert resolved.get("CodeTask-1") == "hybrid"
-    assert resolved.get("Query-1") == "hybrid"
+    # SRC confirmado como BD y default_target=sql: WORK es tabla temporal del
+    # server y la lógica es expresable en SQL → pushdown (antes caían a hybrid
+    # porque el apply no propagaba sql_first y sql_pushdown era inalcanzable).
+    assert resolved.get("CodeTask-1") == "sql_pushdown"
+    assert resolved.get("Query-1") == "sql_pushdown"
+
+    # El índice se recalculó con los prefijos confirmados: los nodos dejan de
+    # ser ambiguous también ahí, y sus placement_segments ya no dicen
+    # "librefs sin confirmar".
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    assert by_id["CodeTask-1"]["placement"] == "sql_pushdown"
+    assert all(
+        s["placement"] != "ambiguous"
+        for s in by_id["CodeTask-1"].get("placement_segments", [])
+    )
 
     # La tarea nativa a traducir conserva su descripción como translation_notes.
-    import json
-
     node = json.loads((state / "nodes" / "ImportTask-1.json").read_text(encoding="utf-8"))
     assert "Excel" in node["translation_notes"]
 
@@ -308,6 +320,60 @@ def test_excel_prefix_resolves_like_a_path_but_says_so(ws: Path) -> None:
 
 # ── Fase 5 ──────────────────────────────────────────────────────────────────
 
+def test_b4d_pandas_gana_sobre_el_config_y_recomputa_todo(ws: Path) -> None:
+    """La respuesta B4d es la preferencia del usuario hecha decisión: con
+    default_target sql en el config, elegir pandas debe ganar en el yaml, en
+    el índice (via re-enrich) y en el placement de los nodos resueltos."""
+    state = ws / "state"
+    collected = []
+    for card in post_analysis.build_placement_resolution_cards(state):
+        collected.append(
+            (card, _answer(card, {card.questions[0].id: "Es una base de datos"}))
+        )
+    b4d = post_analysis.build_execution_target_card(state, ["SRC"])
+    assert b4d is not None, "con SRC confirmado hay nodos elegibles"
+    collected.append(
+        (b4d, _answer(b4d, {"Q-B4d-1": post_analysis.EXECUTION_TARGET_OPTIONS[1]}))
+    )
+    for card in post_analysis.build_improvement_cards(state):
+        collected.append((card, _answer(card, {card.questions[0].id: "Rechazar"})))
+
+    apply.apply_post_analysis(state, collected)
+
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["execution_target"] == "pandas"
+    resolved = {d["node_id"]: d["placement"] for d in decisions["decisions"]}
+    # Comportamiento histórico (WORK = memoria): BD + WORK = hybrid.
+    assert resolved.get("CodeTask-1") == "hybrid"
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    assert by_id["CodeTask-1"]["placement"] == "hybrid"
+
+    from sas_migrator.core.config import effective_default_target
+
+    assert effective_default_target(ws) == "pandas"
+
+    # El usuario se corrige en un lote posterior: SQL vuelve a ganar.
+    b4d2 = post_analysis.build_execution_target_card(state, ["SRC"])
+    collected2 = [
+        (b4d2, _answer(b4d2, {"Q-B4d-1": post_analysis.EXECUTION_TARGET_OPTIONS[0]}))
+    ]
+    for card in post_analysis.build_improvement_cards(state):
+        collected2.append((card, _answer(card, {card.questions[0].id: "Rechazar"})))
+    apply.apply_post_analysis(state, collected2)
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["execution_target"] == "sql"
+    # Los prefijos del lote anterior se arrastraron (merge) y el índice volvió.
+    assert decisions["confirmed_prefixes"] == ["SRC"]
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    assert by_id["CodeTask-1"]["placement"] == "sql_pushdown"
+
+
 def test_plan_rejection_blocks_gate5(ws: Path) -> None:
     state = ws / "state"
     card = plan_approval.build_plan_card(state)
@@ -430,8 +496,6 @@ def test_gate4_blocks_when_improvement_left_proposed(ws: Path, tmp_path: Path) -
 
 def _state_consultas(tmp_path: Path, n: int = 3) -> Path:
     """State mínimo con N consultas de inspección y un nodo normal."""
-    import json
-
     state = tmp_path / "state"
     (state / "nodes").mkdir(parents=True)
     (state / "flow_summary.json").write_text(

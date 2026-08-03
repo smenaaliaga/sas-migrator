@@ -162,6 +162,14 @@
           "title": "File Imports",
           "type": "array"
         },
+        "placement_segments": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Placement Segments",
+          "type": "array"
+        },
         "notes": {
           "default": "",
           "title": "Notes",

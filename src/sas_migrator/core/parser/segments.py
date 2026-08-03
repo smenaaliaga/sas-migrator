@@ -98,6 +98,7 @@ def classify_segments(
     db_engines: frozenset[str] | set[str] | None = None,
     *,
     sql_first: bool = False,
+    local_librefs: set[str] | None = None,
 ) -> list[CodeSegment]:
     """Placement bloque por bloque.
 
@@ -121,7 +122,7 @@ def classify_segments(
     segments: list[CodeSegment] = []
     for i, (offset, texto, parse) in enumerate(parses):
         decision: PlacementDecision = classify_placement(
-            parse, db_libs, engines, sql_first=sql_first
+            parse, db_libs, engines, sql_first=sql_first, local_librefs=local_librefs
         )
         segments.append(
             CodeSegment(

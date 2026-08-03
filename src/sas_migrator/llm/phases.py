@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
 from sas_migrator.core import batches
 from sas_migrator.core.models.translation import Confidence, NodeTranslation
@@ -573,23 +575,98 @@ MAX_DEPS_IN_CONTEXT = 12
 
 
 def _deps_context(
-    target: dict, targets_by_id: dict[str, dict], cap: int = MAX_DEPS_IN_CONTEXT
+    target: dict,
+    targets_by_id: dict[str, dict],
+    cap: int = MAX_DEPS_IN_CONTEXT,
+    dep_variables: Callable[[str], set[str]] | None = None,
 ) -> dict | None:
-    """Qué DataFrames/tablas deja cada dependencia del nodo (cap declarado)."""
-    deps = [str(d) for d in (target.get("dependencies") or [])]
+    """Qué DataFrames/tablas deja cada dependencia del nodo (cap declarado).
+
+    El cap existe porque el prompt no puede crecer sin techo, pero cortar por
+    el orden del plan —``sorted()`` sobre ids aleatorios de EG— elegía las 12
+    dependencias por accidente alfabético. En un lote real de 28 nodos, 6
+    perdieron así al ÚNICO productor de un dataset que consumían, y el modelo
+    terminó adivinando el nombre del DataFrame (``comparar_programa`` por
+    ``compara_programa``, que voló el ensamblado por ``undefined_name``) o
+    inventando una tabla en la BD para leerlo.
+
+    Ahora entran PRIMERO las dependencias que producen algo de
+    ``input_datasets``; el resto rellena hasta el cap. Dentro de cada grupo se
+    conserva el orden del plan, así que el prompt sigue siendo determinista.
+
+    ``dep_variables``: los nombres que las celdas ya traducidas de una
+    dependencia dejan ligados. Confirma el nombre REAL de la variable en vez de
+    que el modelo derive el snake_case de memoria.
+    """
+    deps = [str(d) for d in (target.get("dependencies") or []) if d in targets_by_id]
+    consumidos = {str(d).upper() for d in (target.get("input_datasets") or [])}
+
+    def deja_algo_que_consumo(dep_target: dict) -> set[str]:
+        deja = {str(o).upper() for o in (dep_target.get("output_datasets") or [])}
+        deja |= {str(o).upper() for o in (dep_target.get("output_tables") or [])}
+        return deja & consumidos
+
+    directas = [d for d in deps if deja_algo_que_consumo(targets_by_id[d])]
+    resto = [d for d in deps if d not in set(directas)]
+    elegidas = (directas + resto)[:cap]
+
     ctx: dict[str, object] = {}
-    for dep in deps[:cap]:
-        dep_target = targets_by_id.get(dep)
-        if dep_target is None:
-            continue
-        ctx[dep] = {
+    for dep in elegidas:
+        dep_target = targets_by_id[dep]
+        entrada: dict[str, object] = {
             "label": dep_target.get("node_label", ""),
             "deja_datasets": dep_target.get("output_datasets", []),
             "deja_tablas_bd": dep_target.get("output_tables", []),
         }
-    if len(deps) > cap:
-        ctx["_omitidas"] = f"{len(deps) - cap} dependencias más no listadas"
+        aporta = sorted(deja_algo_que_consumo(dep_target))
+        if aporta:
+            entrada["produce_lo_que_este_nodo_consume"] = aporta
+        if dep_variables is not None:
+            ligados = dep_variables(dep)
+            en_memoria = {
+                str(ds): _dataset_variable(ds)
+                for ds in (dep_target.get("output_datasets") or [])
+                if _dataset_variable(ds) in ligados
+            }
+            if en_memoria:
+                # El nombre REAL con el que quedó en el notebook, no el que el
+                # modelo deduciría del dataset SAS.
+                entrada["en_memoria"] = en_memoria
+        ctx[dep] = entrada
+    omitidas = len(deps) - len(elegidas)
+    if omitidas > 0:
+        detalle = (
+            "todas producen datasets que este nodo consume: subí "
+            "translation.max_deps_in_context"
+            if len(directas) > cap
+            else "ninguna produce un dataset que este nodo consuma"
+        )
+        ctx["_omitidas"] = f"{omitidas} dependencias más no listadas ({detalle})"
     return ctx or None
+
+
+def _dataset_variable(dataset: str) -> str:
+    """Nombre Python del dataset según el contrato: ``WORK.VENTAS`` → ``ventas``."""
+    return str(dataset).split(".")[-1].lower()
+
+
+def _dep_bound_names(trans_dir: Path, dep_id: str) -> set[str]:
+    """Nombres que la traducción YA persistida de ``dep_id`` deja definidos.
+
+    Se relee del disco en cada nodo a propósito: con ``llm.max_workers`` > 1 una
+    dependencia puede terminar mientras este nodo espera turno, y el dict en
+    memoria del caller recién se completa al final de la fase.
+    """
+    from sas_migrator.core.validation.symbols import undefined_in_cells
+
+    path = trans_dir / f"{dep_id}.json"
+    if not path.exists():
+        return set()
+    try:
+        nt = NodeTranslation.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValidationError):
+        return set()  # una traducción ilegible no puede frenar al consumidor
+    return undefined_in_cells(list(nt.cells), set())[1]
 
 
 def _approved_improvements(state_dir: Path) -> list[dict]:
@@ -626,6 +703,8 @@ class TranslationSetup:
     max_code_chars: int = MAX_CODE_CHARS  # translation.max_code_chars
     max_retries: int = MAX_TRANSLATION_RETRIES  # translation.max_retries
     max_deps: int = MAX_DEPS_IN_CONTEXT  # translation.max_deps_in_context
+    # alias de BD → tablas que existen, para el chequeo de tablas inventadas
+    known_tables: dict[str, set[str]] = field(default_factory=dict)
 
 
 class _NodeBudget:
@@ -744,7 +823,33 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         max_code_chars=int(tcfg.max_code_chars),
         max_retries=max(0, int(tcfg.max_retries)),
         max_deps=max(0, int(tcfg.max_deps_in_context)),
+        known_tables=_known_tables(conns, plan),
     )
+
+
+def _known_tables(conns: list[dict], plan: dict) -> dict[str, set[str]]:
+    """Alias de BD → tablas que existen de verdad, para el chequeo estático.
+
+    Dos fuentes, ambas confiables: el catálogo que la entrevista dejó en
+    ``db_connections.yaml`` y las tablas que el plan aprobado declara como
+    ``output_tables`` (un flujo que CREA una tabla nueva no la tiene en el
+    catálogo, y marcarla como inventada sería un falso positivo caro).
+
+    Un alias sin tablas declaradas queda FUERA: no se sabe nada de él, y ante
+    la duda el chequeo se calla.
+    """
+    catalogo: dict[str, set[str]] = {}
+    for conn in conns:
+        alias = str(conn.get("alias") or "").upper()
+        tablas = {str(t).upper() for t in (conn.get("tables") or [])}
+        if alias and tablas:
+            catalogo.setdefault(alias, set()).update(tablas)
+    for target in plan.get("targets", []):
+        for ref in target.get("output_tables") or []:
+            partes = str(ref).upper().split(".")
+            if len(partes) >= 2 and partes[0] in catalogo:
+                catalogo[partes[0]].add(partes[-1])
+    return catalogo
 
 
 def _translate_node(
@@ -823,6 +928,7 @@ def _load_valid_translations(
     trans_dir: Path,
     allowed_imports: list[str] | None = None,
     macro_params_by_id: dict[str, list[str]] | None = None,
+    known_tables: dict[str, set[str]] | None = None,
 ) -> dict[str, NodeTranslation]:
     """Traducciones persistidas que HOY pasan el chequeo estático.
 
@@ -859,7 +965,7 @@ def _load_valid_translations(
             )
             continue
         macro = (macro_params_by_id or {}).get(nt.node_id)
-        if check_node_translation(nt, allowed_imports, macro) is None:
+        if check_node_translation(nt, allowed_imports, macro, known_tables) is None:
             translations[nt.node_id] = nt
     return translations
 
@@ -874,6 +980,8 @@ def _translate_checked(
     max_code_chars: int = MAX_CODE_CHARS,
     max_retries: int = MAX_TRANSLATION_RETRIES,
     user_note: str | None = None,
+    known_tables: dict[str, set[str]] | None = None,
+    on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
 
@@ -890,6 +998,11 @@ def _translate_checked(
     Los motivos del rechazo (TODOS, no solo el primero: un nodo con 4
     problemas se corrige en una ronda, no en cuatro) vuelven al modelo como
     instrucción del reintento. Agotados los intentos, ``NeedsHuman``.
+
+    ``on_reject``: recibe cada intento rechazado con sus motivos. Sin esto, el
+    código que el modelo escribió muere en memoria y el post-mortem de un
+    ``needs_human`` queda en adivinar contra qué regla peleaba (el trace guarda
+    el hash del prompt, no el texto).
     """
     from sas_migrator.core.assembly.notebook import (
         check_node_translation_all,
@@ -943,7 +1056,7 @@ def _translate_checked(
         motivos.extend(
             f"{f.reason}: {f.detail}"
             for f in check_node_translation_all(
-                nt, allowed_imports, target.get("macro_params")
+                nt, allowed_imports, target.get("macro_params"), known_tables
             )
         )
         if not motivos:
@@ -954,6 +1067,11 @@ def _translate_checked(
                 nt = nt.model_copy(update={"warnings": [*nt.warnings, aviso]})
             return nt, tramos
         motivo = "\n".join(f"    {i}. {m}" for i, m in enumerate(motivos, start=1))
+        if on_reject is not None:
+            try:
+                on_reject(intento, nt, motivos)
+            except OSError:
+                pass  # el post-mortem es un extra: no puede tumbar la traducción
 
         if intento >= total:
             raise NeedsHuman(
@@ -1048,6 +1166,7 @@ def _verify_and_revise(
     nt: NodeTranslation, review_note: str | None,
     dependencies_context: dict | None,
     tramos: list[tuple[str, NodeTranslation]] | None = None,
+    on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
 ) -> tuple[NodeTranslation, dict]:
     """Verifica la traducción; con veredicto ``revise``, UNA re-traducción con
     los issues como nota y re-verificación. Devuelve (nt_final, registro).
@@ -1108,6 +1227,8 @@ def _verify_and_revise(
             allowed_imports=setup.allowed,
             max_code_chars=setup.max_code_chars,
             max_retries=setup.max_retries,
+            known_tables=setup.known_tables,
+            on_reject=on_reject,
         )
     except NeedsHuman:
         # La revisión no mejoró: se conserva la traducción original con el
@@ -1178,12 +1299,33 @@ def _translate_pending(
     trans_dir.mkdir(exist_ok=True)
     sidecar_lock = threading.Lock()
 
+    rejected_dir = trans_dir / "rejected"
+
+    def _guardar_rechazo(nid: str, etapa: str):
+        """Callback que deja en disco cada intento que el chequeo rechazó."""
+        def _guardar(intento: int, nt: NodeTranslation, motivos: list[str]) -> None:
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            _dump_json(
+                rejected_dir / f"{nid}-{etapa}{intento}.json",
+                {
+                    "node_id": nid,
+                    "etapa": etapa,  # t = traducción, r = ciclo revise del verificador
+                    "intento": intento,
+                    "motivos": motivos,
+                    "translation": json.loads(nt.model_dump_json()),
+                },
+            )
+        return _guardar
+
     def _do_node(nid: str) -> NodeTranslation | None:
         target = targets_by_id.get(nid)
         if target is None:
             return None
         code = _node_code(state_dir, nid)
-        deps_ctx = _deps_context(target, targets_by_id, setup.max_deps)
+        deps_ctx = _deps_context(
+            target, targets_by_id, setup.max_deps,
+            dep_variables=lambda dep: _dep_bound_names(trans_dir, dep),
+        )
         caller_nodo = _NodeBudget(caller, nid, setup.max_calls_per_node)
         try:
             nt, tramos = _translate_checked(
@@ -1197,6 +1339,8 @@ def _translate_pending(
                 max_code_chars=setup.max_code_chars,
                 max_retries=setup.max_retries,
                 user_note=_user_note(state_dir, nid),
+                known_tables=setup.known_tables,
+                on_reject=_guardar_rechazo(nid, "t"),
             )
         except NeedsHuman as exc:
             record_needs_human(
@@ -1223,7 +1367,7 @@ def _translate_pending(
             nt, rec = _verify_and_revise(
                 caller_nodo, setup=setup, target=target, code=code, nt=nt,
                 review_note=review_notes.get(nid), dependencies_context=deps_ctx,
-                tramos=tramos,
+                tramos=tramos, on_reject=_guardar_rechazo(nid, "r"),
             )
             with sidecar_lock:  # el sidecar es UN archivo: read-modify-write serializado
                 reviews[nid] = rec
@@ -1267,6 +1411,7 @@ def _translate_pending(
         verdicts={
             nid: str(rec.get("verdict", "")) for nid, rec in reviews.items()
         },
+        known_tables=setup.known_tables,
     )
     for failure in failures:
         # El nodo YA está en el notebook, marcado como degradado: needs_human
@@ -1318,7 +1463,8 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
         if scope is None or str(t.get("pfd_id") or "") in scope
     ]
     translations = _load_valid_translations(
-        state_dir / "translations", setup.allowed, _macro_params_by_id(plan)
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
+        setup.known_tables,
     )
     pending = [
         str(t.get("node_id")) for t in del_lote if str(t.get("node_id")) not in translations
@@ -1361,7 +1507,8 @@ def retranslate_nodes(
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
     translations = _load_valid_translations(
-        state_dir / "translations", setup.allowed, _macro_params_by_id(plan)
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
+        setup.known_tables,
     )
 
     translations, retranslated, assembly_failures = _translate_pending(

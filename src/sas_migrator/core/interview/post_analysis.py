@@ -58,8 +58,21 @@ DB_CONNECT_OPTIONS = ["Sí, conectar a la base de datos", "No, usar otra fuente 
 PREFIX_OPTIONS = ["Es una base de datos", "Es un archivo Excel",
                   "Es una ruta de archivos (no BD)", "No sé"]
 DB_CONNECTION_OPTIONS = ["Usar la conexión por defecto del proyecto", "Especificar otra conexión"]
+EXECUTION_TARGET_OPTIONS = [
+    "En la base de datos (SQL)",
+    "En pandas (extraer con el filtro en el WHERE y procesar en Python)",
+]
 DB_ROLE_OPTIONS = ["Solo lectura (fuente)", "Solo escritura (destino)", "Lectura y escritura"]
 DB_MAPPING_OPTIONS = ["Mantener todos los nombres", "Renombrar alguna base"]
+# El rename NO es una opción de la lista: se escribe. El formato se muestra en
+# la tarjeta y se repite en el aviso al rechazar (graph/interviews.py) desde
+# esta única fuente — decir «uno por línea» donde el prompt es de una sola
+# línea mandaba a escribir algo que la terminal no acepta.
+DB_MAPPING_RENAME_FORMAT = (
+    "`LIB -> NUEVA` (varios separados por coma) o `todas -> NUEVA` para "
+    "mandarlas todas a la misma base"
+)
+DB_RENAME_CONFIRM_OPTIONS = ["Sí, renombrar así", "No, corregir"]
 API_MODE_OPTIONS = [
     "Replicar la llamada HTTP con requests",
     "Usar una librería/SDK oficial (indico el paquete en texto libre)",
@@ -921,6 +934,123 @@ def build_placement_resolution_cards(
     return cards
 
 
+def build_execution_target_card(
+    state_dir: Path,
+    confirmed: list[str],
+    noise: list[str] | None = None,
+    excel: list[str] | None = None,
+) -> InterviewCard | None:
+    """B4d: ¿dónde corre el procesamiento de lo que es enteramente tablas?
+
+    Es la preferencia real detrás de ``translation.default_target`` — una
+    clave de YAML que nadie veía — convertida en decisión del usuario: unos
+    quieren full SQL si todo pasa por tablas; otros prefieren bajar a pandas.
+    Se pregunta DESPUÉS de resolver los prefijos (definen el universo) y solo
+    si hay nodos elegibles: la tarjeta dice cuántos cambian con la respuesta y
+    cuántos NO (archivos/Excel, PROCs de orden, passthrough) — prometer que
+    "todo" corre en SQL cuando SQL Server no puede leer un xlsx sería mentir.
+
+    ``None`` si ningún nodo puede correr entero en la base: preguntar sería
+    decorativo.
+    """
+    from sas_migrator.core.parser.placement import project_db_librefs
+    from sas_migrator.core.parser.segments import (
+        classify_segments,
+        node_placement_from_segments,
+    )
+    from sas_migrator.core.parser.statements import parse_sas_code, resolve_db_engines
+    from sas_migrator.core.utils.node_io import load_node
+
+    state_dir = Path(state_dir)
+    engines = resolve_db_engines(state_dir.parent)
+    parses = {}
+    codes: dict[str, str] = {}
+    for node_file in sorted((state_dir / "nodes").glob("*.json")):
+        node = load_node(node_file) or {}
+        if not node.get("id"):
+            continue
+        codes[node["id"]] = node.get("code") or ""
+        parses[node["id"]] = parse_sas_code(codes[node["id"]])
+
+    db_libs = project_db_librefs(parses, engines)
+    for lr in _db_evidence(state_dir).get("librefs", []):
+        if lr.get("source") == "libname_statement":
+            db_libs.add(str(lr.get("libref", "")).upper())
+    db_libs |= {str(p).upper() for p in confirmed}
+    if not db_libs:
+        return None
+    local = {str(p).upper() for p in [*(noise or []), *(excel or [])]}
+
+    # Simula la respuesta "SQL": cuántos nodos correrían enteros en la base.
+    enteros = mixtos = quedan_pandas = passthrough = sin_resolver = 0
+    for nid, code in codes.items():
+        segments = classify_segments(
+            code, db_libs, engines, sql_first=True, local_librefs=local
+        )
+        placement = (
+            node_placement_from_segments(segments) if segments else "utility"
+        )
+        if placement == "sql_passthrough":
+            passthrough += 1
+        elif placement == "sql_pushdown":
+            enteros += 1
+        elif placement == "hybrid":
+            mixtos += 1
+        elif placement == "pandas":
+            quedan_pandas += 1
+        elif placement == "ambiguous":
+            sin_resolver += 1
+    if not enteros:
+        return None
+
+    from sas_migrator.core.config import load_project_config
+
+    default_cfg = load_project_config(state_dir.parent).translation.default_target
+    recomendada = (
+        EXECUTION_TARGET_OPTIONS[0] if default_cfg == "sql" else EXECUTION_TARGET_OPTIONS[1]
+    )
+    no_cambian = []
+    if mixtos:
+        no_cambian.append(
+            f"{mixtos} nodo(s) mixto(s) (archivos/Excel, PROCs de orden o lógica "
+            "procedural): sus bloques SQL sí siguen la respuesta"
+        )
+    if quedan_pandas:
+        no_cambian.append(f"{quedan_pandas} nodo(s) sin tablas de BD: pandas")
+    if passthrough:
+        no_cambian.append(f"{passthrough} nodo(s) CONNECT TO: ya corrían en la base")
+    if sin_resolver:
+        no_cambian.append(
+            f"{sin_resolver} nodo(s) con prefijos sin resolver siguen ambiguous"
+        )
+    evidence = [
+        f"elegibles: {enteros} nodo(s) trabajan íntegramente sobre tablas de "
+        f"{', '.join(sorted(db_libs))} y pueden correr en cualquiera de los dos lados",
+        "no cambia con esta respuesta: " + "; ".join(no_cambian)
+        if no_cambian
+        else "todos los nodos con datos son elegibles",
+        f"project_config.yaml: translation.default_target = {default_cfg}",
+    ]
+    return _card(
+        "B4d:execution-target",
+        "B4d-execution-target",
+        "Motor de ejecución por defecto",
+        questions=[
+            Question(
+                id="Q-B4d-1",
+                text=(
+                    f"{enteros} nodo(s) leen y escriben SOLO tablas de la base y su "
+                    "lógica es expresable en SQL. ¿Dónde corre su procesamiento?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(EXECUTION_TARGET_OPTIONS),
+                recommended_default=recomendada,
+                evidence=evidence,
+            )
+        ],
+    )
+
+
 def build_db_connection_card(state_dir: Path) -> InterviewCard:
     """Paso 2 de B4b (solo si step1 = sí): qué conexión usar y con qué rol."""
     from sas_migrator.core.config import load_project_config
@@ -978,14 +1108,10 @@ def build_db_connection_card(state_dir: Path) -> InterviewCard:
     )
 
 
-def build_db_mapping_card(
+def _db_mapping_entries(
     state_dir: Path, confirmed_prefixes: list[str] | None = None
-) -> InterviewCard | None:
-    """Paso 3 de B4b: mapeo libref → base. Los nombres de tabla nunca cambian.
-
-    ``confirmed_prefixes``: prefijos que la resolución de placement confirmó
-    como BD en esta misma entrevista — también entran al mapeo.
-    """
+) -> list[tuple[str, int]]:
+    """Las librerías del mapeo con su cantidad de tablas, ordenadas."""
     ev = _db_evidence(state_dir)
     confirmed = set(confirmed_prefixes or [])
     entries: list[tuple[str, int]] = [
@@ -998,7 +1124,30 @@ def build_db_mapping_card(
         for c in unconfirmed_prefixes(state_dir)
         if str(c["prefix"]) in confirmed
     )
-    entries = sorted(set(entries))
+    return sorted(set(entries))
+
+
+def db_mapping_librefs(
+    state_dir: Path, confirmed_prefixes: list[str] | None = None
+) -> list[str]:
+    """Las librerías que la tarjeta de mapeo pone en pantalla.
+
+    La entrevista las necesita para expandir ``todas -> NUEVA`` y para rechazar
+    un rename que nombra una librería que no existe (un typo renombraba nada,
+    en silencio).
+    """
+    return [libref for libref, _ in _db_mapping_entries(state_dir, confirmed_prefixes)]
+
+
+def build_db_mapping_card(
+    state_dir: Path, confirmed_prefixes: list[str] | None = None
+) -> InterviewCard | None:
+    """Paso 3 de B4b: mapeo libref → base. Los nombres de tabla nunca cambian.
+
+    ``confirmed_prefixes``: prefijos que la resolución de placement confirmó
+    como BD en esta misma entrevista — también entran al mapeo.
+    """
+    entries = _db_mapping_entries(state_dir, confirmed_prefixes)
     if not entries:
         return None
     return _card(
@@ -1010,7 +1159,8 @@ def build_db_mapping_card(
                 id="Q-B4b-5",
                 text=(
                     "Propongo mantener el nombre de cada librería SAS como nombre de base "
-                    "(esquema dbo, tablas sin cambio). ¿Mantenemos todos los nombres?"
+                    "(esquema dbo, tablas sin cambio). ¿Mantenemos todos los nombres? "
+                    f"Para renombrar, escribí {DB_MAPPING_RENAME_FORMAT}."
                 ),
                 question_type=QuestionType.SINGLE_CHOICE,
                 options=list(DB_MAPPING_OPTIONS),
@@ -1019,6 +1169,56 @@ def build_db_mapping_card(
                     f"{libref}.TABLA → {libref}.dbo.TABLA ({count} tabla(s))"
                     for libref, count in entries
                 ],
+            )
+        ],
+        # Acá el texto libre SÍ decide: el rename no es una opción de la lista,
+        # se escribe, y `_write_db_connections` lo lee con `parse_renames`. Sin
+        # esto la tarjeta prometía «el texto libre queda como nota» —mentira— y
+        # el CLI no abría el prompt donde ese rename se escribe.
+        free_text_answers=True,
+    )
+
+
+def rename_summary(renames: dict[str, str]) -> list[str]:
+    """Los renames agrupados por base destino, para leerlos de un vistazo.
+
+    43 líneas «X → PYDCNIGOB» no se revisan: se saltean. Agrupadas, la línea
+    dice lo único que importa —cuántas librerías van a qué base— y nombra las
+    primeras para reconocerlas.
+    """
+    por_destino: dict[str, list[str]] = {}
+    for libref, destino in sorted(renames.items()):
+        por_destino.setdefault(destino, []).append(libref)
+    lineas = []
+    for destino, libs in sorted(por_destino.items()):
+        nombres = ", ".join(libs[:6])
+        if len(libs) > 6:
+            nombres += f" y {len(libs) - 6} más"
+        cuenta = f"{len(libs)} librerías: " if len(libs) > 6 else ""
+        lineas.append(f"{cuenta}{nombres} → {destino}")
+    return lineas
+
+
+def build_db_rename_confirm_card(renames: dict[str, str]) -> InterviewCard:
+    """Lo que se entendió del rename, ANTES de escribirlo.
+
+    El nombre de base viaja al plan, a los notebooks y a cada query: un rename
+    mal leído —una frase interpretada de más, o un `todas -> la base X` donde
+    la flecha agarró «la»— aparecía recién en la fase 6. Mostrarlo cuesta un
+    Enter y es el último momento en que corregirlo es gratis.
+    """
+    return _card(
+        "B4b:step3:confirm",
+        "B4b-db-connections",
+        "Confirmación del renombre de bases",
+        questions=[
+            Question(
+                id="Q-B4b-6",
+                text="Entendí esto. ¿Renombro así?",
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(DB_RENAME_CONFIRM_OPTIONS),
+                recommended_default=DB_RENAME_CONFIRM_OPTIONS[0],
+                evidence=rename_summary(renames),
             )
         ],
     )
@@ -1138,7 +1338,14 @@ def pending_improvements(state_dir: Path, scope: set[str] | None = None) -> list
 
 def _improvement_question(item: dict, *, detail: bool) -> Question:
     imp_id = str(item.get("id"))
+    # El enunciado es solo la propuesta: el título de la ficha YA es la acción
+    # que se aprueba o rechaza, y con eso a la vista "Aprobar (Recomendado)"
+    # se lee solo. La descripción baja a la evidencia (`problema:`) — antes iba
+    # en el enunciado Y en ``context``, y ese bloque │ es para código: no
+    # pliega, así que un párrafo ahí salía duplicado y en una sola línea
+    # kilométrica que tapaba justo lo que había que decidir.
     evidence = [
+        f"problema: {item.get('description', '')}",
         f"impacto {item.get('impact', '?')} · esfuerzo {item.get('effort', '?')} · "
         f"riesgo {item.get('risk', '?')}",
         f"afecta {len(item.get('affected_nodes', []))} nodo(s)",
@@ -1151,12 +1358,11 @@ def _improvement_question(item: dict, *, detail: bool) -> Question:
     recommended = "Aprobar" if rec.startswith(("approve", "aprobar")) else "Rechazar"
     return Question(
         id=f"Q-{imp_id}",
-        text=f"{item.get('title', imp_id)} — {item.get('description', '')} ¿Qué decides?",
+        text=f"Propuesta: {item.get('title', imp_id)}. ¿Qué decides?",
         question_type=QuestionType.APPROVAL,
         options=list(IMPROVEMENT_DETAIL_OPTIONS if detail else IMPROVEMENT_OPTIONS),
         recommended_default=recommended,
         evidence=evidence,
-        context=str(item.get("description", "")),
     )
 
 

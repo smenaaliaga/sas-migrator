@@ -9,6 +9,8 @@ reales son el contrato de salida (los tests lo verifican con ``check_gate``).
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
 
 from sas_migrator.core import batches, macro_params
@@ -40,7 +42,38 @@ from sas_migrator.core.utils.node_io import dump_node, load_node
 Collected = list[tuple[InterviewCard, CardAnswers]]
 
 _POSTPONE = re.compile(r"\bposterg|\bpostpone", re.IGNORECASE)
-_RENAME = re.compile(r"([A-Za-z_][\w]*)\s*(?:→|->)\s*([A-Za-z_][\w]*)")
+# El lado izquierdo admite el comodín además de un libref: ver `parse_renames`.
+_RENAME = re.compile(r"(\*|[A-Za-z_][\w]*)\s*(?:→|->)\s*([A-Za-z_][\w]*)")
+_RENAME_TODAS = {"*", "TODA", "TODAS", "TODO", "TODOS"}
+_TOKEN = re.compile(r"[^\W\d]\w*")
+# Artículos, preposiciones y conjunciones: NUNCA son un nombre de base. Es la
+# única lista que se aplica al lado derecho de una flecha escrita, donde el
+# usuario ya dijo explícitamente qué quería y descartarle un nombre plausible
+# sería ignorarlo.
+_CONECTORES = frozenset(
+    """
+    a al con como de del e en la las le les lo los para por que se su sus un una
+    unas unos y o u
+    """.split()
+)
+# Y el vocabulario completo con el que se dice un rename en castellano. NO es un
+# intérprete de lenguaje natural: sirve solo para descartar palabras y ver si
+# queda UN nombre suelto (ver `_rename_inferido`). Que falte una acá no rompe
+# nada — el usuario recibe el formato y lo reescribe con flecha.
+_PALABRAS_DE_FRASE = _CONECTORES | frozenset(
+    """
+    renombrar renombra renombre renombro renombralas renombrarlas cambiar cambia
+    cambio cambiarlas cambialas poner pon ponlas ponerlas pasar pasa pasarlas
+    mandar manda mandalas mandarlas migrar migra llamar llamarse llamen llame
+    dejar deja usar usa usemos unificar unifica juntar junta agrupar agrupa
+    revisar revisa quiero quisiera queremos necesito favor porfa please ok
+    base bases bd db database databases datos dato esquema tabla tablas
+    nombre nombres mismo misma mismos mismas sola solo solamente unica unico
+    libreria librerias lib libref librefs migracion proyecto ambiente servidor
+    produccion desarrollo destino origen actual nueva nuevo nuevas nuevos
+    esta estan queda quedan igual igualmente entonces tambien ademas
+    """.split()
+)
 
 _ROLE_BY_ANSWER = {
     "Solo lectura (fuente)": ConnectionRole.SOURCE,
@@ -112,9 +145,83 @@ def decide_improvement(option: str, free_text: str) -> tuple[str, str]:
     )
 
 
-def parse_renames(free_text: str) -> dict[str, str]:
-    """Renombres 'LIBREF → NUEVA_BASE' del paso 3 de B4b."""
-    return {m.group(1).upper(): m.group(2).upper() for m in _RENAME.finditer(free_text)}
+def _sin_tildes(palabra: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", palabra) if not unicodedata.combining(c)
+    )
+
+
+def _rename_inferido(free_text: str, librefs: Iterable[str]) -> dict[str, str]:
+    """La lectura de una frase sin flecha, SOLO si tiene una sola lectura.
+
+    «Renombrar todas por PYDCNIGOB» no es ambiguo: la tarjeta sabe cuáles son
+    sus librerías, «todas» ya es una palabra que el parser conoce, y queda un
+    único nombre que no es ni librería ni palabra de la frase. Exigir la flecha
+    ahí es pedir puntuación, no información.
+
+    Lo que NO se infiere: dos nombres sueltos, ninguno, o un origen que no se
+    puede determinar. Ahí la dirección del rename sería una adivinanza, y una
+    adivinanza se escribe en `db_connections.yaml` y aparece recién en la fase
+    6. Lo que sí se infiere se confirma antes de aplicarse (`_ask_db_block`).
+    """
+    conocidas = {str(lib).upper() for lib in librefs}
+    if not conocidas:
+        return {}
+    comodin = False
+    nombradas: list[str] = []
+    candidatos: list[str] = []
+    for m in _TOKEN.finditer(free_text):
+        token = m.group(0).upper()
+        if token in _RENAME_TODAS:
+            comodin = True
+        elif token in conocidas:
+            nombradas.append(token)
+        elif _sin_tildes(token.lower()) in _PALABRAS_DE_FRASE or len(token) < 3:
+            continue
+        else:
+            candidatos.append(token)
+    if len(candidatos) != 1:
+        return {}
+    destino = candidatos[0]
+    if comodin:
+        return dict.fromkeys(sorted(conocidas), destino)
+    if len(nombradas) == 1:
+        return {nombradas[0]: destino}
+    return {}
+
+
+def parse_renames(free_text: str, librefs: Iterable[str] = ()) -> dict[str, str]:
+    """Renombres 'LIBREF → NUEVA_BASE' del paso 3 de B4b.
+
+    ``todas -> NUEVA`` (o ``* -> NUEVA``) manda todas las librerías a la misma
+    base. Es lo que escribe quien migra a una sola BD, y sin comodín decirlo
+    costaba enumerar un par por librería —43 en una corrida real— o quedarse
+    sin poder expresarlo. Un par explícito le gana al comodín: quien nombra una
+    librería está declarando la excepción a la regla que acaba de escribir.
+
+    Sin ningún par escrito se intenta leer la frase (`_rename_inferido`); con
+    alguno, no: quien puso una flecha ya dijo exactamente lo que quería.
+    """
+    # Un destino que es un conector no es un nombre de base: en «todas -> la
+    # base PYDCNIGOB» la flecha agarra «la» y renombraba las 44 bases a LA.
+    # Descartado el par, la frase entera se lee como corresponde. Solo se filtra
+    # con `_CONECTORES`: un destino raro pero plausible es cosa del usuario, y
+    # la tarjeta de confirmación se lo muestra antes de escribirlo.
+    pares = [
+        (m.group(1).upper(), m.group(2).upper())
+        for m in _RENAME.finditer(free_text)
+        if _sin_tildes(m.group(2).lower()) not in _CONECTORES
+    ]
+    if not pares:
+        return _rename_inferido(free_text, librefs)
+    renames: dict[str, str] = {}
+    for origen, destino in pares:
+        if origen in _RENAME_TODAS:
+            renames.update({str(lib).upper(): destino for lib in librefs})
+    for origen, destino in pares:
+        if origen not in _RENAME_TODAS:
+            renames[origen] = destino
+    return renames
 
 
 # Un valor termina en la coma, el punto y coma o el fin de línea siguiente: son
@@ -327,6 +434,19 @@ def _db_decisions(
     return connect, sorted(confirmed), sorted(noise), sorted(excel)
 
 
+def _execution_target_decision(collected: Collected) -> str:
+    """Respuesta de B4d ("sql" | "pandas"); '' si la tarjeta no se presentó."""
+    for card, ans in collected:
+        if card.card_id != "B4d:execution-target":
+            continue
+        eleccion = _value_of(ans, "Q-B4d-1")
+        if eleccion == post_analysis.EXECUTION_TARGET_OPTIONS[0]:
+            return "sql"
+        if eleccion == post_analysis.EXECUTION_TARGET_OPTIONS[1]:
+            return "pandas"
+    return ""
+
+
 def _apply_mapping_confirmations(state_dir: Path, collected: Collected) -> None:
     """B1M → file_mapping.json actualizado. Confirmar no escribía nada: la
     fase 5 (entradas por nodo, referencia de validación) seguía leyendo el
@@ -403,6 +523,18 @@ def _write_db_connections(
     state_dir: Path, collected: Collected, confirmed: list[str], *, assumed: bool = False
 ) -> None:
     ev = load_json(state_dir / "db_evidence.json") or {}
+    # Las librerías se arman ANTES de leer las respuestas: `todas -> NUEVA`
+    # necesita saber cuáles son para expandirse.
+    tables_by_libref: dict[str, list[str]] = {}
+    for lr in ev.get("librefs", []):
+        if lr.get("source") == "libname_statement":
+            tables_by_libref[str(lr.get("libref"))] = sorted(
+                str(t.get("table")) for t in lr.get("tables", [])
+            )
+    for cause in post_analysis.unconfirmed_prefixes(state_dir):
+        if cause["prefix"] in confirmed:
+            tables_by_libref[str(cause["prefix"])] = sorted(map(str, cause["tables"]))
+
     role = ConnectionRole.SOURCE
     renames: dict[str, str] = {}
     server = ""
@@ -425,17 +557,12 @@ def _write_db_connections(
                 except ValueError:
                     port = 0
         elif card.card_id == "B4b:step3":
-            renames = parse_renames(ans.free_text)
-
-    tables_by_libref: dict[str, list[str]] = {}
-    for lr in ev.get("librefs", []):
-        if lr.get("source") == "libname_statement":
-            tables_by_libref[str(lr.get("libref"))] = sorted(
-                str(t.get("table")) for t in lr.get("tables", [])
-            )
-    for cause in post_analysis.unconfirmed_prefixes(state_dir):
-        if cause["prefix"] in confirmed:
-            tables_by_libref[str(cause["prefix"])] = sorted(map(str, cause["tables"]))
+            # «Mantener todos los nombres» es una elección explícita, y una
+            # flecha suelta en la nota no puede pisarla en silencio. La
+            # entrevista re-pregunta esa contradicción; por answers-file, sin
+            # nadie a quien preguntarle, gana lo que el usuario eligió.
+            if _value_of(ans, "Q-B4b-5") != post_analysis.DB_MAPPING_OPTIONS[0]:
+                renames = parse_renames(ans.free_text, tables_by_libref)
 
     extra = {}
     if server:
@@ -445,7 +572,7 @@ def _write_db_connections(
     connections = [
         DatabaseConnection(
             alias=libref,
-            database=renames.get(libref, libref),
+            database=renames.get(libref.upper(), libref),
             role=role,
             tables=tables,
             assumed=assumed,
@@ -470,65 +597,128 @@ def _local_reason(unknown: set[str], noise: list[str], excel: list[str]) -> str:
 
 
 def _write_placement_decisions(
-    state_dir: Path, confirmed: list[str], noise: list[str], excel: list[str] | None = None
+    state_dir: Path,
+    confirmed: list[str],
+    noise: list[str],
+    excel: list[str] | None = None,
+    execution_target: str = "",
 ) -> int:
     """Re-clasifica los nodos ambiguos con los prefijos resueltos por B4b."""
     excel = excel or []
+    from sas_migrator.core.config import load_project_config
+    from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
+    from sas_migrator.core.parser.segments import (
+        classify_segments,
+        node_placement_from_segments,
+    )
+    from sas_migrator.core.parser.statements import parse_sas_code, resolve_db_engines
+
+    # B4b corre por lote: las respuestas de lotes anteriores viven en el yaml
+    # y se preservan. Un prefijo respondido AHORA gana sobre su categoría
+    # previa (el usuario puede corregirse); los no re-preguntados se arrastran.
+    previo = load_yaml(state_dir / "placement_decisions.yaml") or {}
+    respondidos = set(confirmed) | set(noise) | set(excel)
+    confirmed = sorted(set(confirmed) | (set(previo.get("confirmed_prefixes") or []) - respondidos))
+    noise = sorted(set(noise) | (set(previo.get("noise_prefixes") or []) - respondidos))
+    excel = sorted(set(excel) | (set(previo.get("excel_prefixes") or []) - respondidos))
+    # B4d: la respuesta de este lote gana; sin tarjeta, vale la anterior.
+    execution_target = execution_target or str(previo.get("execution_target") or "")
     # Excel y "ruta de archivos" son el mismo caso para el placement: no son
     # BD. La distinción sobrevive en la razón y en el YAML.
     local = sorted(set(noise) | set(excel))
-    from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
-    from sas_migrator.core.parser.statements import parse_sas_code, resolve_db_engines
 
     index = load_json(state_dir / "nodes_index.json") or {}
-    ambiguous = [n for n in index.get("nodes", []) if n.get("placement") == "ambiguous"]
+    # Candidatos: los ambiguos de HOY más los ya decididos en corridas
+    # anteriores — se recomputan siempre, porque el usuario puede corregirse
+    # (SRC era BD, ahora es ruta) y una decisión arrastrada quedaría diciendo
+    # lo contrario que los prefijos del mismo yaml.
+    previos = {
+        str(d["node_id"])
+        for d in (previo.get("decisions") or [])
+        if isinstance(d, dict) and d.get("node_id")
+    }
+    ambiguous = [
+        n
+        for n in index.get("nodes", [])
+        if n.get("placement") == "ambiguous" or str(n.get("id")) in previos
+    ]
     resolutions: list[PlacementResolution] = []
 
     if ambiguous and (confirmed or local):
-        engines = resolve_db_engines(Path(state_dir).parent)
+        workspace = Path(state_dir).parent
+        engines = resolve_db_engines(workspace)
+        # El mismo flag que usa enrich en la Fase 2: sin propagarlo acá, los
+        # nodos rescatados por la entrevista se clasificaban con WORK=memoria
+        # y TODOS caían a hybrid — sql_pushdown era inalcanzable justo para
+        # los prefijos que solo el usuario podía confirmar como BD. La
+        # respuesta B4d (si existe) manda sobre el config.
+        sql_first = (
+            execution_target or load_project_config(workspace).translation.default_target
+        ) == "sql"
         parses = {}
+        codes: dict[str, str] = {}
         for n in ambiguous:
             node = load_node(state_dir / "nodes" / f"{n['id']}.json") or {}
-            parses[n["id"]] = parse_sas_code(node.get("code") or "")
+            codes[n["id"]] = node.get("code") or ""
+            parses[n["id"]] = parse_sas_code(codes[n["id"]])
         db_libs = project_db_librefs(parses, engines) | set(confirmed)
+        local_set = {str(p).upper() for p in local}
 
         for nid in sorted(parses):
             parse = parses[nid]
-            decision = classify_placement(parse, db_libs, engines)
-            if decision.placement != "ambiguous":
-                resolutions.append(
-                    PlacementResolution(
-                        node_id=nid,
-                        placement=decision.placement,
-                        reason=f"prefijos confirmados como BD: {', '.join(confirmed)}",
-                    )
+            # Mismo veredicto que usa enrich para el índice: resumen POR
+            # BLOQUE. Clasificar el nodo entero acá producía overrides que
+            # contradecían los placement_segments que lee el traductor.
+            segments = classify_segments(
+                codes[nid], db_libs, engines,
+                sql_first=sql_first, local_librefs=local_set,
+            )
+            if segments:
+                placement = node_placement_from_segments(segments)
+                fallback = sorted({r for s in segments for r in s.reasons})
+            else:
+                decision = classify_placement(
+                    parse, db_libs, engines, sql_first=sql_first, local_librefs=local_set
                 )
+                placement, fallback = decision.placement, decision.reasons
+            if placement == "ambiguous":
+                # Sigue "No sé" — visible para la Etapa 4.
                 continue
-            unknown = {
-                r.libref
-                for r in [*parse.inputs, *parse.outputs]
-                if r.libref != "WORK" and r.libref not in db_libs
-            }
-            if unknown and unknown <= set(local):
-                touches_db = any(
-                    r.libref in db_libs for r in [*parse.inputs, *parse.outputs]
+            refs = {r.libref for r in [*parse.inputs, *parse.outputs]}
+            partes = []
+            if bd := sorted(refs & set(confirmed)):
+                partes.append("prefijos confirmados como BD: " + ", ".join(bd))
+            if loc := _local_reason(refs, noise, excel):
+                partes.append(loc)
+            resolutions.append(
+                PlacementResolution(
+                    node_id=nid,
+                    placement=placement,
+                    reason="; ".join(partes) or "; ".join(fallback),
                 )
-                resolutions.append(
-                    PlacementResolution(
-                        node_id=nid,
-                        placement="hybrid" if touches_db else "pandas",
-                        reason=_local_reason(unknown, noise, excel),
-                    )
-                )
-            # sino: sigue ambiguous ("No sé") — visible para la Etapa 4.
+            )
 
     doc = PlacementDecisions(
         decisions=resolutions,
         confirmed_prefixes=confirmed,
         noise_prefixes=noise,
         excel_prefixes=excel,
+        execution_target=execution_target,
     )
     atomic_write_yaml(state_dir / "placement_decisions.yaml", _model_dump(doc))
+
+    # Recalcula el índice CON los prefijos recién resueltos: enrich lee el
+    # yaml de arriba, así que placement y placement_segments quedan
+    # consistentes con la entrevista (antes los segmentos seguían diciendo
+    # `ambiguous — librefs sin confirmar` para siempre). Un cambio de
+    # execution_target (B4d) también recomputa aunque no haya prefijos: el
+    # flag sql_first cambia el veredicto de nodos que nunca fueron ambiguos.
+    if (confirmed or local or execution_target) and (
+        state_dir / "nodes_index.json"
+    ).exists():
+        from sas_migrator.core.parser.enrich import enrich_state
+
+        enrich_state(state_dir)
     return len(resolutions)
 
 
@@ -718,7 +908,10 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     # confirmados se escribe igual, marcado como supuesto.
     if connect or confirmed:
         _write_db_connections(state_dir, collected, confirmed, assumed=not connect)
-    resolved = _write_placement_decisions(state_dir, confirmed, noise, excel)
+    resolved = _write_placement_decisions(
+        state_dir, confirmed, noise, excel,
+        execution_target=_execution_target_decision(collected),
+    )
 
     # 4b. B4 → macro_params.yaml (los valores que el usuario dictó).
     _write_macro_params(state_dir, collected)

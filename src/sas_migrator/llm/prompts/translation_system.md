@@ -63,6 +63,23 @@ están abajo; el user te dice cuál aplica.
   - SAS reemplazaba la tabla (`CREATE TABLE lib.t AS` / `DATA lib.t` sobre
     tabla existente) → `DELETE FROM t` SIN WHERE + INSERT/append (mismo
     resultado conservando DDL y permisos; jamás DROP ni if_exists="replace").
+  - Excepción única: una tabla TEMPORAL del server, cuyo nombre empieza con
+    `#`, sí admite `if_exists="replace"` — no tiene DDL ni permisos que
+    preservar y muere con la sesión. Es la salida para bajar un dataset WORK
+    a la base cuando el SAS correlaciona una tabla de BD contra un dataset
+    WORK (`DELETE FROM lib.t WHERE EXISTS (SELECT 1 FROM WORK_DS ...)`):
+    `work_ds.to_sql("#tmp_work_ds", engine, if_exists="replace", index=False)`
+    y después el DELETE/JOIN contra `#tmp_work_ds`, todo en la MISMA conexión
+    (`with engine.begin() as conn:` — una `#tmp` no sobrevive el cambio de
+    conexión). Alternativa válida si son pocas filas: DELETE parametrizado por
+    clave. Lo que NO vale es inventar que el dataset WORK existe como tabla
+    permanente de la base.
+  - Las tablas de la BD son SOLO las del catálogo de conexiones que viene en
+    el contexto del proyecto. Un dataset WORK que dejó otro nodo está en
+    memoria (o en una `#tmp`), nunca en `ALIAS.dbo.<nombre>`: escribir
+    `FROM GOBGENER.dbo.COMPARA_PROGRAMA` cuando `COMPARA_PROGRAMA` es un WORK
+    revienta contra la base con "invalid object name", y el chequeo estático
+    lo rechaza.
   - SAS acumulaba (`PROC APPEND` / `INSERT INTO`) → append tal cual, con
     warning "re-ejecutar duplica, igual que el SAS original".
   - `UPDATE`/`DELETE` de SAS → los mismos statements.
@@ -102,4 +119,7 @@ vacío que el resto del código consume como si fuera el dato.
 - strategy `sql_passthrough` o `sql_pushdown`: tabla SAS SQL→T-SQL — el SQL
   se ejecuta en la BD vía `pd.read_sql`/`text()`; pandas solo orquesta.
 - strategy `hybrid`: ambas — extraer lo mínimo con el filtro en el WHERE del
-  SQL, procesar en pandas, escribir idempotente.
+  SQL, procesar en pandas, escribir idempotente. Si el user trae la sección
+  `## Reparto por bloque (parser v2)`, el corte SQL/pandas NO se adivina: cada
+  bloque del SAS ya tiene su veredicto y la traducción lo respeta — un bloque
+  `sql_pushdown` corre entero en la BD aunque el resto del nodo sea pandas.

@@ -37,8 +37,10 @@ CONSUMERS: dict[str, tuple[str, str]] = {
     "Q-B4b-2": ("core/interview/apply.py", "Q-B4b-2"),
     "Q-B4b-4": ("core/interview/apply.py", "Q-B4b-4"),
     "Q-B4b-5": ("core/interview/apply.py", "B4b:step3"),  # parse_renames(free_text)
+    "Q-B4b-6": ("graph/interviews.py", "Q-B4b-6"),  # confirmación del renombre
     "Q-B4b-R-": ("core/interview/apply.py", "B4b:resolve:"),  # questions[0].id
     "Q-B4c-": ("core/interview/apply.py", "B4c:api:"),
+    "Q-B4d-1": ("core/interview/apply.py", "B4d:execution-target"),  # execution_target
     "Q-B5b-1": ("core/interview/apply.py", "Q-B5b-1"),
     "Q-B6-1": ("graph/interviews.py", "Q-B6-1"),  # «detener aquí» → stop marker
     "Q-B2-4P": ("graph/interviews.py", "Q-B2-4P"),  # política nodos sin código

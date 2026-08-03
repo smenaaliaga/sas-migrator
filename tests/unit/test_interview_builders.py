@@ -95,6 +95,45 @@ def test_unverified_prefix_generates_one_card_per_cause(tmp_path: Path) -> None:
     )
 
 
+def _node(state: Path, nid: str, code: str) -> None:
+    (state / "nodes").mkdir(exist_ok=True)
+    (state / "nodes" / f"{nid}.json").write_text(
+        json.dumps({"id": nid, "label": nid, "code": code}), encoding="utf-8"
+    )
+
+
+def test_b4d_pregunta_solo_si_hay_nodos_enteramente_en_bd(tmp_path: Path) -> None:
+    """La tarjeta B4d convierte translation.default_target en decisión del
+    usuario — pero solo cuando la respuesta cambia algo: sin nodos elegibles
+    (o sin BD) preguntar sería decorativo."""
+    state = _state(tmp_path, db_evidence={"librefs": []})
+    _node(state, "CodeTask-SQL",
+          "proc sql; create table gg.out as select * from gg.ventas; quit;")
+    _node(state, "CodeTask-XLS",
+          "proc import datafile='c:/x.xlsx' out=work.t dbms=xlsx; run;")
+    _node(state, "CodeTask-SORT",
+          "proc sort data=gg.ventas out=gg.ordenado; by total; run;")
+
+    # Sin ningún prefijo BD: no hay dónde correr SQL → sin tarjeta.
+    assert post_analysis.build_execution_target_card(state, []) is None
+
+    card = post_analysis.build_execution_target_card(state, ["GG"])
+    assert card is not None
+    q = card.questions[0]
+    assert q.id == "Q-B4d-1"
+    assert q.options == post_analysis.EXECUTION_TARGET_OPTIONS
+    # default_target sql (default del config) → la recomendada es SQL.
+    assert q.recommended_default == post_analysis.EXECUTION_TARGET_OPTIONS[0]
+    # Honestidad: dice cuántos son elegibles y cuántos NO cambian.
+    assert "1 nodo(s)" in q.text
+    assert any("no cambia" in line for line in q.evidence), q.evidence
+
+    # Si el único nodo con BD es el PROC SORT (orden de filas), no hay
+    # elegibles enteros → tampoco se pregunta.
+    (state / "nodes" / "CodeTask-SQL.json").unlink()
+    assert post_analysis.build_execution_target_card(state, ["GG"]) is None
+
+
 def test_no_db_evidence_no_b4b_block(tmp_path: Path) -> None:
     state = _state(
         tmp_path,
@@ -292,7 +331,7 @@ def test_aprobacion_con_lote_habla_del_lote(tmp_path: Path) -> None:
     card = plan_approval.build_plan_card(state)
     # Sin la cola de pendientes: la evidencia ya los lista con sus nodos, y la
     # tarjeta no puede decir dos veces lo mismo en cinco líneas.
-    assert card.transition == "Lote 1 · Uno (2 nodos)."
+    assert card.transition == "Lote 1 · Uno (2 nodos)"
     ev = card.questions[0].evidence
     assert ev[0] == "este lote traduce: 2 nodo(s) en 1 notebook(s)"
     assert "notebook: output/NB-01_uno.ipynb" in ev
