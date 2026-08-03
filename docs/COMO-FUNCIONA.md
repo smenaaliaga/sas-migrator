@@ -1,420 +1,307 @@
-# Cómo funciona sas-migrator v2
+# Cómo funciona sas-migrator
 
-Guía completa del sistema: qué toma, qué produce, quién decide qué, y dónde
-vive cada regla. Complementa al `README.md` (operación) y a los ADRs
-(decisiones de arquitectura).
+El documento completo del agente: qué hace, cómo decide, qué produce y dónde
+mirar cuando algo se detiene. El diseño (invariantes, capas, ADRs) vive en
+[ARQUITECTURA.md](ARQUITECTURA.md); esto es el funcionamiento.
 
----
-
-## 1. Qué es
-
-Un migrador de proyectos **SAS Enterprise Guide** (`.egp`) a **Python**
-(notebooks pandas + SQL sobre tu base de datos), que produce salidas
-**validadas numéricamente** contra los resultados del SAS original.
-
-Tres reglas fundacionales gobiernan todo el diseño:
-
-1. **Los gates son topología, no disciplina.** El pipeline es un grafo
-   (LangGraph) donde la fase N+1 solo es alcanzable si el gate N pasó. No es
-   una instrucción que alguien puede saltarse: es imposible por construcción.
-2. **El LLM nunca escribe artefactos.** Propone contenido estructurado y
-   validado (objetos Pydantic); todos los archivos los escribe código
-   determinista. Un notebook jamás sale de un modelo directo a disco.
-3. **Nunca silencio.** Todo lo que el sistema no puede resolver con certeza
-   —un LLM que falla, una tabla que no existe, un libref ambiguo— se declara
-   (cola `needs_human`, residuo de extracción, warnings) y bloquea hasta que
-   un humano lo resuelva. No hay adivinanzas silenciosas.
+Regla de este documento: **sin números volátiles**. No se citan conteos que
+cambian solos (tests, líneas de código); los invariantes que sí se citan
+(fases, tareas LLM, prompts, claves de config) los vigila
+`tests/unit/test_docs_drift.py` — si el código cambia y este documento no, el
+build falla.
 
 ---
 
-## 2. Qué toma como entrada
+## 1. Qué es y qué entrega
 
-El workspace de una migración, que `sas-migrator init` crea vacío:
+`sas-migrator` migra proyectos de **SAS Enterprise Guide** (`.egp`) a
+**notebooks de Python**, con un agente LLM que analiza, traduce y documenta —
+y un humano que decide. De un `.egp` produce:
 
-```
-mi_migracion/
-├── project_config.yaml    # tu entorno: BD, engines extra, marcadores de auditoría
-├── input/
-│   ├── egp/proyecto.egp   # OBLIGATORIO: el proyecto SAS EG a migrar
-│   ├── data/*.csv         # referencias SAS (ground truth de la validación)
-│   └── docs/              # documentación de negocio opcional
-├── state/                 # artefactos por fase (los escribe el runtime)
-└── output/                # notebooks + run_all.py generados
-```
+- `output/NB-NN_<flujo>.ipynb` — un notebook por Process Flow, en orden
+  topológico, más un notebook aparte para las consultas de inspección.
+- `output/run_all.py` — orquestador de ejecución completa.
+- `output/requirements.txt` — lo que los notebooks importan de verdad.
+- `output/docs/` — README, LINEAGE, DECISIONS, IMPROVEMENTS y RUNBOOK
+  escritos por el doc-writer con las decisiones reales de la corrida.
+- `state/` — todos los artefactos intermedios, auditables y en texto plano.
 
-### 2.1 El `.egp` por dentro — qué partes se toman
+El principio rector: **nunca silencio**. Lo que el agente no puede resolver no
+se degrada ni se inventa: cae a la cola `needs_human`, bloquea el gate de su
+fase y se muestra en `status` con su motivo.
 
-Un `.egp` es un **ZIP** con estructura conocida. El extractor
-(`core/extractors/egp.py`) toma:
+## 2. El recorrido: fases 0–9 y sus gates
 
-| Parte del .egp | Qué contiene | Qué se extrae |
+El pipeline es un grafo de LangGraph con un **gate** entre cada fase: un
+predicado puro sobre `state/` que valida schema y sustancia. No existe camino
+a la fase N+1 que no pase por el gate N.
+
+| Fase | Qué hace | Artefactos clave |
 |---|---|---|
-| `project.xml` (UTF-16) | Metadata del proyecto: elementos, contenedores, dependencias | El **DAG completo**: qué nodos existen, en qué Process Flow viven, qué alimenta a qué |
-| `CodeTask-*/code.sas` | El código SAS que escribieron los analistas | El código de cada nodo — la materia prima de todo |
-| `Query-*/` | SQL generado por el query builder de EG | El SQL de las queries visuales (si está materializado) |
-| Tareas nativas (ImportTask, asistentes) | Configuración de tareas point-and-click | Se materializan como nodos "sin código" que la entrevista de alcance resuelve |
+| 0 Intake | Inventario de `input/` | `intake.json` |
+| 1 Entrevista inicial | Tres preguntas de contexto de negocio | `initial_interview.yaml` |
+| 2 Extracción + análisis | Abre el `.egp` (ZIP con `project.xml` UTF-16), extrae nodos/código/aristas, clasifica, y el code-analyst LLM revisa flujo por flujo | `nodes/*.json`, `flow_graph.json`, `flow_summary.json`, `extraction_residue.json`, `nodes_index.json`, `db_evidence.json`, `http_evidence.json`, `analysis_reviews/`, `improvements_proposed.yaml` |
+| 3 Profiling + matching | Perfila `input/data/` y el LLM matchea archivo↔nodo | `profile_report.json`, `file_mapping.json` |
+| 4 Entrevista post-análisis | Todas las decisiones humanas (ver §4) | los YAML de decisión |
+| 5 Plan | Join determinista de análisis + decisiones; el usuario lo aprueba | `translation_plan.json` |
+| 6 Generación | Traducción nodo a nodo + verificador + ensamblado + auditoría | `translations/`, `translation_review.json`, notebooks, `node_translation_audit.json` |
+| 7 Verificación y ejecución | Verifica tablas destino, **pausa sagrada** (autorización explícita), ejecuta con nbclient, valida contra referencias | `table_verification.json`, `execution_report.json`, `validation_report.json` |
+| 8 Documentación | El doc-writer escribe los cinco documentos, uno por llamada | `output/docs/` |
+| 9 Cierre e iteraciones | Cierra el lote; `iterate` re-traduce nodos puntuales y re-valida | `iteration_log` |
 
-**Contabilidad del residuo**: cada elemento del `.egp` termina en el DAG **o**
-en `state/extraction_residue.json` con su motivo (contenedor, tarea sin
-código, query sin payload). Si algo queda sin explicar
-(`unexplained_count > 0`), el gate 2 bloquea. El `.egp` nunca se procesa "a
-medias" en silencio.
+La **extracción nunca pisa el criterio ganado**: re-extraer un `.egp`
+re-injerta las descripciones del analista y las notas de traducción que ya
+existían. Y el **residuo de extracción** cuadra el `.egp` contra los nodos
+extraídos: lo que no se pudo explicar bloquea el gate 2 en vez de perderse.
 
-### 2.2 Lo que el parser saca de cada nodo
+## 3. Los artefactos
 
-`core/parser/` (tokenizador con semántica SAS real + parsers dirigidos por
-statement) extrae de cada nodo:
+Todo vive en `<workspace>/state/` como JSON/YAML de texto plano, escrito con
+el escritor atómico de `core/utils/fsio.py` (temp + `os.replace`, siempre LF):
+un corte a mitad de escritura nunca deja un artefacto a medias.
 
-- **Inputs/outputs calificados** (`LIB.TABLA`, con `WORK` explícito):
-  `SET/MERGE/UPDATE`, `FROM/JOIN`, `CREATE TABLE`, `INSERT/DELETE/UPDATE`,
-  `DATA`, `OUT=`, `PROC APPEND`.
-- **Librerías declaradas** (`LIBNAME x engine ...`) con su engine — contra la
-  lista general de ~30 engines SAS/ACCESS (extensible por config).
-- **Referencias macro-dependientes** (`set &tabla`, `TABLAS.BD_&ANIO`): no se
-  adivinan — quedan en `macro_refs` y las resuelve la entrevista B4b.
-- **Passthrough** (`CONNECT TO ... ; EXECUTE (...) BY ...`): SQL que ya
-  corría en la BD.
-- **Lecturas/escrituras de archivos** (INFILE, PROC IMPORT/EXPORT, rutas).
+Dos familias:
 
-Maneja correctamente comentarios `/* */` (incluso sin cerrar), comentarios
-`* ;`, strings con comillas, BOM UTF-8, y código malformado (fuzzeado: nunca
-crashea, degrada). Validado contra dos `.egp` productivos reales (84 y 175
-nodos) con **cero datasets perdidos**.
+- **Derivados** — se recalculan solos (índices, plan, notebooks). Un `rewind`
+  no los borra; la fase los reconstruye o los retoma.
+- **De decisión humana** — solo se recuperan volviendo a contestar:
+  `initial_interview.yaml`, `post_analysis_interview.yaml`,
+  `ignored_nodes.yaml`, `placement_decisions.yaml`, `db_connections.yaml`,
+  `api_connections.yaml`, `approved_improvements.yaml`, `cell_logging.yaml`,
+  `macro_params.yaml`, `translation_batches.yaml`,
+  `preprocess_playbook.yaml`. Son exactamente los que el aviso de `reset`
+  pone adelante antes de confirmar.
 
-### 2.3 El clasificador de placement
+Además: `translations/<id>.json` y `analysis_reviews/<pfd>.json` son los
+artefactos **ganados** (costaron llamadas LLM) — `rewind` avisa cuántos va a
+retomar y `--fresh` los descarta; `llm_trace.jsonl` registra cada llamada; y
+`checkpoint.sqlite` guarda solo el control de flujo del grafo (el contenido
+siempre está en los archivos, auditable).
 
-Con el parse de cada nodo, `core/parser/placement.py` decide **dónde debe
-vivir el cómputo**, replicando la localidad que SAS tenía:
+## 4. Las entrevistas
 
-| Placement | Significa | Se traduce a |
-|---|---|---|
-| `sql_passthrough` | Ya corría en la BD (CONNECT TO) | El mismo SQL, casi literal |
-| `sql_pushdown` | Lee y escribe BD; el cómputo va en la BD | T-SQL vía `text()` |
-| `pandas` | Datos en WORK/archivos | pandas puro |
-| `hybrid` | Mezcla BD + local | extract mínimo → pandas → escritura espejo |
-| `utility` | Sin datos (macros, fechas, helpers) | Python puro |
-| `ambiguous` | No hay certeza (libref sin confirmar, macros) | **Se pregunta** (B4b), jamás se adivina |
+Las preguntas **no las genera un LLM**: cada tarjeta es una función
+determinista de `state/` que solo aparece cuando hay evidencia que la
+amerite. La mecánica es `interrupt()` de LangGraph: la corrida se detiene en
+la tarjeta, la respuesta queda en el checkpoint, y un Ctrl-C es una pausa
+(`resume` retoma en la misma pregunta), nunca una pérdida.
 
-Cada decisión lleva evidencia y razones (`nodes_index.json`).
+Reglas del sistema:
 
-### 2.4 `project_config.yaml` — tu entorno
+- **Toda pregunta tiene un consumidor.** Cada respuesta escribe un artefacto
+  que otra fase lee; un test de contrato
+  (`tests/unit/test_interview_contract.py`) exige declararlo. Una pregunta
+  sin efecto se elimina.
+- **Enter siempre avanza** por el camino recomendado, y una respuesta
+  inválida re-pregunta solo la culpable, conservando el resto.
+- **Política antes que ítems**: los bloques con muchas tarjetas idénticas
+  (consultas de inspección, nodos sin código, prefijos dudosos, mejoras de
+  riesgo bajo) ofrecen primero una decisión en bloque; «revisar de a uno»
+  sigue siendo el default.
+- **El lote acota las preguntas**: con traducción por lotes, cada tarjeta
+  acotada dice de qué lote habla; lo no elegido queda diferido, nunca
+  descartado.
+- «No, detener aquí» del cierre **detiene de verdad**: las decisiones quedan
+  persistidas, el gate 4 corta con el motivo y `resume` lo honra una vez.
 
-`sas-migrator init` lo escribe comentado, con todas las claves y sus defaults;
-queda completarlo.
+Los bloques de la fase 4, en orden: alcance/lote → mapping de datos →
+consultas de inspección → nodos sin código → preprocesamiento → macro params
+(pide el **valor**) → base de datos (primero qué es cada prefijo, después si
+conectamos) → APIs HTTP → mejoras M-xxx → logging por celda → cierre.
 
-- `db`: servidor SQL Server (o `connection_url` para otros
-  dialectos/pruebas), driver, puerto. **Único** lugar de configuración de BD.
-- `parser.extra_db_engines` / `ignore_db_engines`: engines custom del cliente.
-- `audit`: marcadores específicos del dominio (APIs de PROC HTTP, manejo de
-  secretos, DataFrames a verificar en runtime).
+Sin interacción: `run --answers-file guion.yaml` (el esqueleto lo genera
+`sas-migrator answers-template`); un valor inválido en el guion corta en el
+acto nombrando la pregunta. Lo ya decidido se consulta con
+`sas-migrator decisions`.
 
-### 2.5 `input/data/` — el ground truth
+## 5. La capa LLM
 
-Los CSV/salidas del SAS original. La fase 3 los perfila y los cruza con los
-datasets del DAG; la fase 7 los usa como **referencia numérica**: cada tabla
-generada se compara contra su referencia (conteos, sumas, tolerancias). Sin
-referencias, la validación queda declarada `not_applicable` — nunca un PASS
-fingido.
+Siete tareas, cada una con su contrato Pydantic de salida:
 
----
-
-## 3. Las 10 fases y sus gates
-
-```mermaid
-flowchart TD
-    F0[Fase 0: Intake<br/>escanea el workspace] --> G0{gate 0}
-    G0 --> F1[Fase 1: Entrevista inicial<br/>contexto de negocio]
-    F1 --> G1{gate 1}
-    G1 --> F2[Fase 2: Análisis SAS<br/>extracción + parser + revisión LLM]
-    F2 --> G2{gate 2}
-    G2 --> F3[Fase 3: Profiling + matching<br/>datos reales vs datasets]
-    F3 --> G3{gate 3}
-    G3 --> F4[Fase 4: Entrevista post-análisis<br/>B1-B6: alcance, BD, mejoras]
-    F4 --> G4{gate 4}
-    G4 --> F5[Fase 5: Plan de traducción<br/>requiere TU aprobación]
-    F5 --> G5{gate 5}
-    G5 --> F6[Fase 6: Generación<br/>LLM traduce + ensamblador escribe]
-    F6 --> G6{gate 6}
-    G6 --> F7[Fase 7: Validación<br/>verify BD → PAUSA → ejecutar → cascada]
-    F7 --> G7{gate 7}
-    G7 --> F8[Fase 8: Documentación]
-    F8 --> G8{gate 8}
-    G8 --> F9[Fase 9: Post-migración<br/>iteraciones con su propio gate]
-```
-
-| Fase | Quién trabaja | Artefactos clave | El gate bloquea si |
+| Tarea | Fase | Unidad | Prompt |
 |---|---|---|---|
-| 0 Intake | código | `intake.json` | workspace inválido |
-| 1 Entrevista inicial | tú + código | `initial_interview.yaml` | requeridas sin responder |
-| 2 Análisis | código + LLM | `flow_graph`, `nodes_index`, `lineage`, `code_smells`, `improvements_proposed`, residuo | residuo sin explicar, nodos sin revisar, `needs_human` |
-| 3 Profiling | código + LLM | `profile_report`, `file_mapping`, `column_mapping` | archivos sin mapear, `needs_human` |
-| 4 Post-análisis | tú + código | `db_connections.yaml`, `api_connections.yaml`, `placement_decisions`, `approved_improvements`, `translation_batches` | decisiones faltantes, `needs_human` |
-| 5 Plan | código + tú | `translation_plan.json` | `user_approved != true` |
-| 6 Generación | LLM + ensamblador | notebooks, `run_all.py`, `sas_python_mapping.json` | chequeos estáticos, auditoría high, `needs_human` |
-| 7 Validación | código (+LLM si falla) | `table_verification`, `execution_report`, `validation_report` | tabla destino faltante, notebook FAIL, mismatch, `needs_human` |
-| 8 Documentación | LLM + código | README de la migración | artefactos faltantes |
-| 9 Post-migración | todos | `iteration_log.json` | iteración sin re-validar |
+| `analysis_reviews` | 2 | un Process Flow | `analysis_pfd.md` |
+| `improvements` | 2 | global | `analysis_improvements.md` |
+| `matching` | 3 | batch de perfiles | `matching.md` |
+| `translation` | 6/9 | un nodo (o tramo) | `translation_system.md` + `patterns_sas_pandas.md` + `patterns_sas_tsql.md` + few-shots |
+| `verify` | 6 | un nodo (o tramo) | `verify_system.md` |
+| `mismatch_diagnosis` | 7 | los tests fallidos | `mismatch_diagnosis.md` |
+| `docs` | 8 | UN documento por llamada | `doc_writer.md` |
 
-Cada gate valida **existencia + schema JSON + sustancia** (no basta que el
-archivo exista: el gate 2 exige cobertura nodo a nodo; el 5, tu aprobación
-explícita; el 7, cero FAIL).
+Los few-shots (`fewshot/01-pandas-merge.md`, `02-pushdown-idempotente.md`,
+`03-utility-macro.md`, `04-proc-http-api.md`) enseñan el formato exacto y
+engordan el prefijo cacheable. El system de traducción son tres bloques con
+breakpoint de cache cada uno (contrato+patrones / few-shots / contexto del
+proyecto): cambiar el contexto no invalida el prefijo compartido.
 
-### 3.1 Migrar por lotes
+Mecánica de una traducción:
 
-Un proyecto de 147 nodos en 16 flujos no entra en una corrida. En la fase 4 se
-elige el **lote**: qué Process Flows se traducen *ahora*. Es la única pregunta
-de flujos, y no descarta nada — el resto queda **diferido**:
+1. El nodo llega con su código SAS **completo** (nunca recortado); sobre
+   `translation.max_code_chars` se parte entre bloques PROC/DATA, cada tramo
+   avisado. Un bloque indivisible mayor al techo → `needs_human`.
+2. El user lleva un header JSON (estrategia, datasets, macro params, deps) +
+   la nota del analista + la descripción del usuario si existe.
+3. La salida pasa el **chequeo estático** (sintaxis, imports contra la
+   allowlist, patrones prohibidos, secretos, parámetros pisados, cobertura de
+   salidas, paramstyle SQL…); los motivos de rechazo vuelven **todos juntos**
+   como instrucción del reintento.
+4. El **verificador independiente** compara SAS contra traducción (por
+   tramos si el nodo se partió); `revise` dispara una re-traducción con los
+   issues como nota. Nunca bloquea: si él falla, la traducción queda
+   `unverified` a la vista de la auditoría.
 
-- Solo los flujos del lote se traducen (fase 6), se validan (fase 7) y se
-  documentan (fase 8). Cada lote es una entrega completa.
-- El **plan sigue siendo el proyecto entero** (el gate 5 lo exige así), de modo
-  que la numeración `NB-NN` no se mueve entre lotes y los notebooks del lote
-  anterior se reescriben byte a byte idénticos. La tarjeta de aprobación, en
-  cambio, habla del lote: cuántos nodos y qué notebooks salen de esta corrida.
-- El lote se nombra donde tiene consecuencia: en las tarjetas que acota, en la
-  aprobación del plan y al arrancar las fases 6, 7 y 8 (`batches.scope_line`).
-  Las preguntas que deciden por el proyecto entero —conexión a la base de
-  datos, preprocesamiento, cell logging— no lo llevan, y esa diferencia es la
-  señal de cuál es cuál.
-- Los nodos diferidos se declaran en `node_translation_audit.json`
-  (`deferred_nodes`), en sección propia y sin contar como cobertura faltante.
-- El lote acota las preguntas: librefs, hosts HTTP, consultas de inspección,
-  nodos sin código y fichas M-xxx se preguntan solo por sus flujos. Lo ya
-  decidido no se vuelve a preguntar; una M-xxx de un flujo diferido queda
-  `postponed` con motivo y vuelve cuando su flujo entra.
-- Al cerrar el lote, `status` lista lo hecho y lo pendiente, y
-  `sas-migrator resume` abre el siguiente.
+Presupuestos y robustez: tope global de la corrida
+(`llm.max_run_cost_usd`, reanudable), tope por nodo
+(`llm.max_calls_per_node` → `needs_human` sin frenar a los demás), escalada
+opcional de modelo (`llm.escalation_by_task`), errores de API aislados por
+nodo, prompt cache con TTL de 1 hora (`llm.cache_ttl`) tarifado por TTL real,
+y respuestas mal formadas que se reparan en ambos modos declarándolo en
+`warnings` y en el trace. Cada llamada queda en `state/llm_trace.jsonl` con
+modelo real, hash de prompt (system + revisión de plantillas de user), usage
+y costo.
 
-Sin elegir lote (`Enter` = todos) no se escribe `state/translation_batches.yaml`
-y el pipeline es el de siempre.
+## 6. La decisión pandas vs SQL
 
----
+**No la toma el LLM.** El clasificador determinista
+(`core/parser/placement.py`) asigna a cada nodo uno de seis placements —
+`sql_passthrough`, `sql_pushdown`, `pandas`, `hybrid`, `ambiguous`,
+`utility` — y el plan lo convierte en estrategia. El traductor **copia** la
+estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
 
-## 4. Los tres actores — quién decide qué
+- Con `translation.default_target: sql` (default), `WORK` es un schema
+  temporal del servidor y solo la lógica procedural de un DATA step
+  (`retain`, `lag`, `first.`/`last.`, `do`, arrays) baja los datos a pandas.
+- Un libref que la entrevista no resolvió (`ambiguous`) cae a la estrategia
+  de `translation.ambiguous_strategy` (default pandas — siempre ejecuta) y el
+  plan declara el costo nodo por nodo en `assumptions`.
+- El SQL generado usa **un solo estilo de parámetros**: `sqlalchemy.text()`
+  con binds `:nombre`. El `?` posicional y `exec_driver_sql` están prohibidos
+  y el chequeo `sql_paramstyle` los rechaza — mezclar estilos compila y
+  revienta recién contra la base.
+- El código generado **nunca gestiona conexiones**: recibe un `engine` que
+  el ensamblador inyecta desde `SASMIG_DB_URL` (autenticación AD integrada,
+  sin credenciales en el código). `pyodbc` solo existe dentro del migrador y
+  no está en la allowlist de imports de las traducciones.
+- La semántica de escritura replica al SAS: reemplazo = `DELETE FROM` sin
+  WHERE + append (nunca `DROP TABLE` ni `if_exists="replace"`); acumulación =
+  append con su warning. Hacerlo idempotente es una mejora M-xxx que aprueba
+  el usuario, jamás decisión del traductor.
 
-**Código determinista** (`core/` — sin imports de LLM, frontera vigilada por
-test): extracción, parser, placement, gates, ensamblador, ejecución,
-validación numérica. Todo lo que debe dar el mismo resultado dos veces.
+## 7. Ejecución y validación numérica
 
-**El LLM** (`claude-opus-5` vía API Anthropic, con outputs estructurados
-Pydantic y prompt caching) participa en exactamente 5 tareas:
+La fase 7 son tres sub-nodos: **verify** (¿existen las tablas destino?),
+**authorize** (la pausa sagrada — el default recomendado es NO ejecutar) y
+**execute+validate**. La ejecución usa `nbclient`, reescribe los notebooks
+con sus outputs como evidencia y es idempotente por hash del código: un
+notebook ya PASS con el mismo código se saltea (protección contra
+re-escrituras a la base tras un corte). La cascada compara las tablas
+generadas contra las referencias de `input/data/`; los FAIL van al
+diagnóstico LLM (`mismatch_diagnosis`), que clasifica por causa probable
+(encoding, rounding, null_semantics, collation, row_order, type_coercion,
+missing_transform, unknown) y propone el fix concreto.
 
-| Tarea | Fase | Unidad | Devuelve |
-|---|---|---|---|
-| Revisión de nodos | 2 | por lote de flujo | propósito + riesgo por nodo |
-| Propuestas de mejora | 2 | 1 llamada | fichas M-xxx (tú apruebas/rechazas) |
-| Matching | 3 | por lote | archivo ↔ dataset con confianza |
-| **Traducción** | 6 | **por nodo** | `NodeTranslation` (celdas, imports, trazabilidad, confianza, warnings) |
-| Diagnóstico | 7 | por mismatch (solo si algo falla) | causa raíz entre 8 categorías |
-| Documentación | 8 | 1-2 llamadas | README de negocio |
+## 8. Recuperación y lotes
 
-Si el LLM falla validación 3 veces o se rehúsa → el ítem cae a
-`state/needs_human.yaml` y el gate bloquea. Cada llamada queda trazada en
-`state/llm_trace.jsonl` (task, hash del prompt, outcome, intentos, tokens).
+Tres niveles, del más suave al más drástico:
 
-**Tú** decides en los puntos irreversibles o de negocio: contexto inicial,
-qué librefs son BD (B4b), cómo migrar cada conexión externa por HTTP (B4c:
-replicar con `requests` o usar un SDK oficial que tú nombras), qué mejoras se
-aplican (M-xxx), aprobación del plan,
-**autorización de ejecución** (default recomendado: NO ejecutar), y las
-iteraciones. Toda pregunta llega como tarjeta con default recomendado y
-evidencia; "no sé" es respuesta válida.
+- **`resume`** — continúa el checkpoint: retoma la entrevista en la misma
+  pregunta, re-evalúa un gate bloqueado (tras resolver los `needs_human` o
+  corregir el artefacto) o abre el lote siguiente si el anterior cerró.
+- **`rewind --phase N`** — mueve el punto de ejecución sin borrar `state/`;
+  avisa qué artefactos ganados va a retomar la fase; `--fresh` los descarta y
+  `-n <id>` acota a nodos puntuales. Respalda el checkpoint en `.bak`.
+- **`reset`** — borra todo lo derivado, con confirmación que nombra las
+  decisiones que habrá que volver a contestar.
 
-Una ficha M-xxx que el LLM no puede derivar de la evidencia (una decisión de
-arquitectura, p. ej. reemplazar una llamada HTTP cruda por el SDK oficial del
-proveedor) se siembra a mano en `state/improvements_seed.yaml`: se valida
-contra `Improvement`, se fusiona con las propuestas de la fase 2 y se pregunta
-en B5. Sembrar **no** aprueba — la ficha entra siempre como `proposed`.
+**Lotes**: la entrevista pregunta qué Process Flows se traducen AHORA; el
+resto queda **diferido** y `resume` abre el lote siguiente. El plan sigue
+cubriendo el proyecto entero (la numeración `NB-NN` no se mueve), la
+auditoría distingue diferido de excluido, y las mejoras de flujos diferidos
+vuelven a ofrecerse cuando su flujo entra.
 
----
+La cola **`needs_human`** (`state/needs_human.yaml`) es el sustituto del
+silencio: cada item lleva fase, tarea, nodo, motivo y detalle; bloquea el
+gate de su fase hasta marcarse `resolved: true`. Motivos frecuentes:
+`static_check_failed`, `incomplete_translation`, `node_code_too_large`,
+`node_budget_exhausted`, `api_error`, `output_truncated`, `refusal`,
+`batches_unreadable`.
 
-## 5. Los estándares (y dónde vive cada uno)
+## 9. El CLI de referencia
 
-### 5.1 Notebooks (ensamblador — `core/assembly/notebook.py`)
-
-Estructura idéntica por construcción, un notebook por Process Flow:
-
-```
-NB-01_ventas_regionales.ipynb     ← NB-NN codifica el ORDEN TOPOLÓGICO
-├── # Título (markdown)
-├── Celda 1: Configuración         ← imports consolidados + engine desde env
-├── ## Nodo A (markdown, label SAS original)
-├── # ========= Nodo A ========= + sus celdas
-├── ## Nodo B ...
-```
-
-IDs de celda fijos por posición (mismo input ⇒ bytes idénticos). Cada nodo
-queda en `sas_python_mapping.json` con notebook, `cell_index` real,
-construcción SAS, regla de negocio y confianza.
-
-### 5.2 Conexión a BD
-
-- Config en `project_config.yaml` → conexiones confirmadas por ti en B4b →
-  `state/db_connections.yaml` (libref = alias → base/esquema/tablas).
-- Un solo constructor de engine (`core/db/engine.py`, SQLAlchemy +
-  `mssql+pyodbc` en producción).
-- En los notebooks: `engine = sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"])`
-  — la URL la inyecta el orquestador al ejecutar. **Jamás credenciales en el
-  código** (scanner de secretos lo hace fallo de ensamblado).
-
-### 5.2b Conexiones externas (APIs HTTP)
-
-- Fase 2 lee los hosts del `URL=` literal del propio SAS (`PROC HTTP` /
-  `FILENAME ... URL`) → `state/http_evidence.json`. URL armada con macros
-  queda declarada (`nodes_with_dynamic_url`), jamás se adivina el host.
-- Fase 4, bloque **B4c**: una tarjeta por host — ¿replicar la llamada con
-  `requests` (default: mismo host y método que el SAS) o usar una librería
-  oficial? (ej.: `bcchapi` para la API BDE del Banco Central). Elegir SDK
-  exige nombrar el paquete (nombre de import). Decisión →
-  `state/api_connections.yaml`.
-- La decisión viaja al prompt de traducción y, si es SDK, el paquete entra a
-  la allowlist de imports (y a `requirements.txt` si se usa).
-- Auditoría: un host con `mode=sdk` no exige aparecer en el Python (el SDK
-  encapsula la URL), pero el paquete ausente en la traducción es un hallazgo
-  medium; con `mode=http` la regla de endpoint cambiado sigue siendo high.
-
-### 5.3 Semántica de escritura = espejo del SAS (no se inventa)
-
-| SAS hacía | La traducción hace |
+| Comando | Qué hace |
 |---|---|
-| Reemplazaba (`CREATE TABLE`, `DATA lib.t`) | `DELETE FROM t` sin WHERE + append (conserva DDL/permisos; DROP y `if_exists="replace"` prohibidos) |
-| Acumulaba (`PROC APPEND`, `INSERT INTO`) | append tal cual + warning "re-ejecutar duplica, igual que el original" |
-| `UPDATE`/`DELETE` | los mismos statements |
+| `init` | Scaffolding del workspace + config recomendada según credencial disponible |
+| `doctor` | Preflight sin red: workspace, config, credencial, extras, referencias prometidas, entorno destino |
+| `run` | La corrida completa; `--stub` (sin LLM), `--answers-file`, `--yes`; confirma si ya hay una migración en curso |
+| `resume` / `rewind` / `reset` | Recuperación (§8) |
+| `status` | El tablero: fases, gate bloqueado, needs_human, lotes, costo (con % de cache), confianza, tarjeta pendiente y **siempre** un «Próximo paso». Declara los artefactos ilegibles. `--json` para scripts |
+| `decisions` | Todo lo ya decidido, en una pantalla |
+| `answers-template` | El esqueleto del guion de respuestas de este workspace |
+| `iterate` | Fase 9: re-traducir nodos puntuales y re-validar |
+| `serve` | El servidor MCP por stdio |
 
-Idempotencia por periodo = mejora M-xxx que **tú** apruebas, nunca decisión
-del traductor. Vigilado en dos capas: ensamblador (DROP/replace = fallo) y
-auditoría (SAS acumula + DELETE inventado = high, bloquea).
+Salida estable para scripts: `0` ok · `1` bloqueado · `2` uso/entorno ·
+`130` interrumpido.
 
-### 5.4 Reglas duras del código generado (chequeos estáticos)
+## 10. El servidor MCP
 
-Un nodo que viola cualquiera **no se ensambla** y cae a `needs_human`:
+`sas-migrator serve` expone la migración como tools MCP (stdio):
+`start_migration`, `status`, `get_pending_question`, `answer`,
+`approve_plan`, `authorize_execution`, `iterate`. Son un espejo 1:1 de
+`MigrationSession` — la MISMA capa que usa el CLI (ADR-0005): un solo camino
+de código, dos superficies. El proyecto **no consume** servidores MCP.
 
-- Sintaxis válida; imports resolubles.
-- Prohibido `to_parquet`, `duckdb`, `DROP TABLE`, `if_exists="replace"`.
-- Prohibido SQL dinámico por f-string (inyección) — `text()` con `:params`.
-- Prohibido secretos literales (passwords, API keys, tokens).
-- Prohibido rutas absolutas (`C:\...`, `\\servidor\...`, `/ruta/unix`) — el
-  estándar es ruta relativa al workspace con `pathlib` + warning del cambio.
-- La estrategia del plan se respeta (`strategy_mismatch`).
+## 11. Configuración (`project_config.yaml`)
 
-### 5.5 Estilo de traducción (prompts versionados — `llm/prompts/`)
+Todas las claves del schema (los defaults del schema son la configuración
+recomendada que escribe `init`). Un typo en cualquier clave es un error al
+cargar, nunca un default silencioso.
 
-- `translation_system.md`: contrato del output + reglas duras.
-- `patterns_sas_pandas.md`: el idiom canónico por construcción (MERGE con
-  `indicator`, FIRST./LAST. con `duplicated`, fechas SAS origen 1960-01-01,
-  SUBSTR desde 1, missing `.` como menor-que-todo...).
-- `patterns_sas_tsql.md`: SQL que corre en la BD (mapeo LIBREF→BASE.dbo,
-  `&macro`→`:param`, CALCULATED→CTE...).
+**`llm:`** — `provider` (anthropic | foundry), `model`, `models_by_task`,
+`thinking`, `thinking_by_task`, `effort`, `effort_by_task`, `max_workers`,
+`max_tokens`, `max_tokens_by_task`, `max_validation_retries`, `cache_ttl`
+(1h | 5m), `max_transport_retries`, `max_calls_per_node`,
+`escalation_by_task`, `analysis_excerpt_chars`, `analysis_total_chars`,
+`stream_threshold_tokens`, `structured_mode` (auto | native | tool),
+`foundry_resource`, `max_run_cost_usd`, `prices`.
 
-Regla anti-drift: si el LLM se desvía, la respuesta es un **chequeo o patrón
-nuevo en git** — nunca "más prompt".
+**`translation:`** — `allowed_imports` (lista blanca del chequeo estático),
+`verify` (off | low | all), `cell_logging`, `default_target` (sql | pandas),
+`max_code_chars`, `max_retries`, `max_deps_in_context`, `ambiguous_strategy`
+(pandas | hybrid | sql_pushdown).
 
-### 5.6 `run_all.py`
+**`db:`** — `default_server`, `default_port`, `default_driver`,
+`trust_server_certificate`, `connection_url`.
 
-Orquestador de entrega, regenerado desde los notebooks existentes (nunca a
-mano): los ejecuta en orden topológico vía nbconvert, acepta
-`--notebooks NB-03...` para re-validación parcial, advierte que escribe en la
-BD, exit 1 si algo falla. Hace el output autónomo: operable sin el migrador.
+**`run:`** — `macro_params` (valores de las macro vars; la entrevista B4
+gana).
 
----
+**`parser:`** — `extra_db_engines`, `ignore_db_engines`.
 
-## 6. Validación (fase 7) — el corazón de la confianza
+**`audit:`** — `env_secret_markers`, `runtime_df_checks`.
 
-1. **verify_tables**: el sistema **nunca crea tablas**. Inspecciona la BD:
-   tabla DESTINO faltante ⇒ bloquea (la crea tu DBA); fuente faltante ⇒ se
-   reporta; sin acceso ⇒ pendiente declarado.
-2. **Referencias staged**: los CSV de `input/data` se preparan para comparar.
-3. **La pausa sagrada**: tarjeta `execution_approval` con default **NO
-   ejecutar**. Nada corre contra tu BD sin tu sí explícito.
-4. **Ejecución** (nbclient): cada notebook corre de verdad; FAIL bloquea.
-5. **Cascada de validación**: cada tabla generada vs su referencia SAS —
-   conteos, valores, tolerancias configurables. PASS/WARN/FAIL por tabla.
-6. **Diagnóstico LLM** (solo si hay mismatch): causa raíz entre 8 categorías
-   (encoding, redondeo, semántica de nulos, collation, orden, coerción de
-   tipos, transformación faltante, desconocida) con evidencia.
+Las credenciales **nunca** van en este archivo: `ANTHROPIC_API_KEY` /
+`ANTHROPIC_FOUNDRY_API_KEY` por entorno o `.env`.
 
-## 7. Post-migración (fase 9)
+## 12. Límites conocidos
 
-`sas-migrator iterate "petición" -n <node_id>`: cada iteración es un
-sub-grafo con su propio gate — clasifica la petición, pregunta contexto si
-falta, re-traduce **solo** los nodos afectados, re-ensambla, re-valida, y
-registra todo en `iteration_log.json`. El gate 9 impide cerrar una iteración
-sin re-validación.
-
----
-
-## 8. Cómo se usa
-
-```bash
-# La puerta de entrada de todo .egp nuevo (segundos, sin costo, sin riesgo):
-SASMIG_REAL_EGP=C:/ruta/proyecto.egp pytest tests/integration -q
-#   → nodos, flujos, residuo, nodos macro-dependientes → backlog JSON
-
-# Crear el workspace (carpetas + config comentada + .env.example + .gitignore):
-sas-migrator init -w D:\Migraciones\mi_proyecto --egp C:/ruta/proyecto.egp
-
-# Preflight: estructura, config, credencial y extras (sin red, sin costo):
-sas-migrator doctor -w D:\Migraciones\mi_proyecto
-
-# Migración real (entrevistas + LLM + pausa antes de tocar la BD) — el default:
-sas-migrator run -w D:\Migraciones\mi_proyecto
-# (`--stub` es el modo determinista sin LLM ni entrevistas, para CI)
-
-# Estado / reanudar (checkpointer sqlite, sobrevive cortes):
-sas-migrator status -w D:\Migraciones\mi_proyecto
-sas-migrator resume -w D:\Migraciones\mi_proyecto
-
-# Rehacer una fase desde cero (resume la continúa, rewind la reinicia):
-sas-migrator rewind -p 6 -w D:\Migraciones\mi_proyecto
-
-# Conducirlo desde un chat (Claude Desktop, VS Code/Copilot — cualquier host MCP):
-sas-migrator serve -w D:\Migraciones\mi_proyecto
-```
-
-Los tres frentes —CLI, MCP y `MigrationSession` en Python— son el mismo camino
-de ejecución: elegir frente cambia cómo se contestan las entrevistas, no qué
-corre. El README tiene la referencia completa de los tres.
-
-Requisitos para la corrida real: `ANTHROPIC_API_KEY` (o Claude vía Azure AI
-Foundry del trabajo), `db.default_server` en la config, y referencias en
-`input/data/`. Costo típico: decenas de USD por migración (1 llamada de
-traducción por nodo + análisis; system prompt cacheado).
+- La calidad de traducción fuera de los evals grabados solo se mide en el
+  harness nightly opt-in con un `.egp` real (los desvíos van a un backlog, no
+  rompen el build).
+- El e2e de base de datos corre contra sqlite; SQL Server real es opt-in
+  (LocalDB).
+- La estimación de costo previa a la corrida no existe: el costo se ve en
+  `status` a medida que se gasta (el presupuesto global corta antes de
+  excederse).
+- Un nodo cuyo bloque PROC/DATA indivisible supera `translation.max_code_chars`
+  requiere partirse a mano en el `.egp`.
+- La entrevista no tiene «volver atrás» en vivo: corregir una respuesta es
+  `rewind --phase 4` (re-pregunta todo; `answers-template` + `--answers-file`
+  lo hace barato).
 
 ---
 
-## 9. Mapa de archivos del repo
-
-```
-src/sas_migrator/
-├── core/                  # determinista puro (frontera vigilada por test)
-│   ├── extractors/egp.py  #   .egp → FlowGraph + residuo
-│   ├── parser/            #   tokenizador, statements, placement, enrich
-│   ├── assembly/          #   ensamblador de notebooks + chequeos estáticos
-│   ├── db/                #   engine único, verify_tables, profile
-│   ├── validation/        #   cascada numérica, referencias
-│   ├── interview/         #   tarjetas B1-B6, apply, validate
-│   ├── audit.py           #   auditoría semántica (gate 6)
-│   ├── planning.py        #   plan de traducción
-│   └── utils/             #   gates (schema_validation), needs_human,
-│                          #   scaffold (init) / workspace_reset (reset)
-├── templates/             # lo que `init` escribe en el workspace
-├── graph/                 # LangGraph: fases, gates, interrupts, iteración
-├── llm/                   # cliente Anthropic, contratos, prompts/, trace
-├── service/ + mcp_server/ # sesión compartida CLI/MCP, 7 tools
-└── cli/                   # init/doctor/run/resume/status/serve/iterate
-
-tests/  unit (313) · golden (determinismo/UX) · evals (12 casos) ·
-        integration (harness .egp real) · adversarial
-docs/   adr/0001-0008 · este documento
-```
-
----
-
-## 10. Resumen en una frase
-
-Tomas un `.egp`, el sistema extrae **todo** (y declara lo que no pudo), te
-pregunta **solo** lo que no puede saber, traduce nodo a nodo bajo un estándar
-escrito y vigilado por código, no ejecuta **nada** contra tu BD sin tu
-autorización, valida los números contra el SAS original, y te deja notebooks
-trazables + un orquestador + documentación — con cada decisión (tuya, del
-código o del LLM) registrada en un artefacto auditable.
+Mantenimiento de este documento: cambio visible para el usuario → entrada en
+`CHANGELOG.md` **y** la sección correspondiente de este archivo, en el mismo
+commit. `tests/unit/test_docs_drift.py` vigila que las tareas LLM, los
+prompts, las claves de config y los ADRs citados sigan siendo los reales.

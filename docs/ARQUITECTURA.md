@@ -37,8 +37,9 @@ vigilan y un ADR que la explica:
    posición, escritores atómicos con formato pineado, orden de ensamblado por
    plan.
 5. **Frontera `core/`.** `core/` no importa `langgraph`, `anthropic`, `graph/`
-   ni `llm/` — hay un test de arquitectura que lo impide. Todo lo determinista
-   es testeable sin API key.
+   ni `llm/` — `tests/unit/test_architecture.py` lo impide (también vigila la
+   dirección de capas y que `llm/` no importe el orquestador). Todo lo
+   determinista es testeable sin API key.
 6. **Lo específico del cliente vive en config.** `project_config.yaml`
    (estricto: clave desconocida = error con nombre) y `.env` para credenciales.
    El código no trae defaults de infraestructura ajena.
@@ -334,13 +335,17 @@ sequenceDiagram
 
 ## 10. Calidad y observabilidad
 
-- **~460 tests unitarios** + golden de determinismo (byte a byte) + snapshots
-  del UX de entrevistas + eval set de traducción (12 casos recorded SIEMPRE en
-  CI; live con `ANTHROPIC_API_KEY`) + harness `.egp` real
-  (`SASMIG_REAL_EGP`, `tests/integration/`) + test LocalDB/SQL Server en CI
-  windows. Patrón exigido: **cada regla nueva con su falso positivo curado**.
-- **CI** (GitHub Actions, windows-latest, py3.11/3.12): ruff + pytest;
-  **nightly** con evals live y harness `.egp` por dispatch.
+- Suite unitaria amplia (sin conteos acá: cambian solos) + golden de
+  determinismo (byte a byte) + snapshots del UX de entrevistas + eval set de
+  traducción (casos recorded SIEMPRE en CI; live con `ANTHROPIC_API_KEY`) +
+  harness `.egp` real (`SASMIG_REAL_EGP`, `tests/integration/`) + test
+  LocalDB/SQL Server en CI windows. Patrón exigido: **cada regla nueva con su
+  falso positivo curado**. Tests de contrato: toda pregunta de entrevista
+  declara su consumidor (`test_interview_contract.py`) y la deriva docs↔código
+  rompe el build (`test_docs_drift.py`).
+- **CI** (GitHub Actions, windows-latest, py3.11/3.12): ruff + pytest con
+  umbral de cobertura (fijado apenas debajo del real: solo bloquea
+  regresiones); **nightly** con evals live y harness `.egp` por dispatch.
 - **Trazas**: `llm_trace.jsonl` local, sin servicios externos — "el traductor
   anda peor" es un diff de trazas, no una anécdota.
 
@@ -396,14 +401,21 @@ ganan a `run.macro_params`: es lo último que dijo.
 
 ## 13. Deuda declarada
 
-- **Split mecánico de módulos gigantes** (`core/audit.py` ~790 líneas,
-  `core/extractors/egp.py` ~770, `planning.build` ~200): diferido a
-  propósito — son refactors sin cambio de conducta con riesgo de churn alto y
-  cero efecto funcional; hacerlos amerita una sesión propia con la suite como
-  red.
+- **Split mecánico de módulos gigantes** (`core/audit.py::run_audit`,
+  `core/extractors/egp.py::extract_egp`, `core/planning.py::build`,
+  `core/assembly/notebook.py`, `llm/phases.py::_translate_pending`): diferido
+  a propósito — son refactors sin cambio de conducta con riesgo de churn alto
+  y cero efecto funcional; hacerlos amerita una sesión propia con la suite
+  como red y un test de caracterización previo por función.
+- **Registro central de nombres de artefactos**: los loaders ya son únicos
+  por artefacto (`batches.py`, `macro_params.py`, `db/connections.py`,
+  `api/connections.py`), pero los NOMBRES de archivo siguen como literales en
+  muchos módulos. El paso pendiente es constantes en
+  `core/models/artifacts.py` + un test que prohíba literales sueltos —
+  migración mecánica sin cambiar ningún nombre.
 - **`main()` argparse de módulos core**: siguen existiendo como CLIs de
   diagnóstico standalone (`python -m sas_migrator.core.db.verify_tables`);
   se retiran cuando dejen de usarse, no antes.
-- Los 2 tests de credenciales que fallan solo con `--basetemp` dentro del
+- Los tests de credenciales que fallan solo con `--basetemp` dentro del
   repo (el `.env` real contamina la búsqueda hacia arriba): correr la suite
   con basetemp fuera del repo, o aislar `_consulted` en esos tests.
