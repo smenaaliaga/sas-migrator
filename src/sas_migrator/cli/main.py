@@ -742,115 +742,8 @@ def reset(
 # ── Inspección ───────────────────────────────────────────────────────────────
 
 
-def _needs_human_items(state_dir: Path) -> list:
-    from sas_migrator.core.utils.needs_human import unresolved
-
-    try:
-        return unresolved(state_dir)
-    except Exception:  # cola corrupta: no es motivo para no mostrar el resto
-        return []
-
-
-def _trace_summary(state_dir: Path) -> dict:
-    try:
-        from sas_migrator.llm.trace import summarize
-
-        return summarize(state_dir)
-    except Exception:
-        return {"calls": 0, "by_task": {}}
-
-
-def _cost_summary(state_dir: Path) -> dict:
-    """Totales de costo/tokens/cache de la corrida (desde el trace)."""
-    try:
-        from sas_migrator.core.config import load_project_config
-        from sas_migrator.llm.costs import run_totals
-
-        overrides = load_project_config(state_dir.parent).llm.prices
-        return run_totals(state_dir, overrides)
-    except Exception:
-        return {}
-
-
-def _batches_summary(state_dir: Path) -> dict:
-    """Lotes cerrados, lote en curso y flujos pendientes.
-
-    Vacío si el workspace no usa lotes: una migración de una corrida no tiene
-    por qué mostrar una línea que no le aplica.
-    """
-    from sas_migrator.core import batches
-
-    try:
-        doc = batches.load(state_dir)
-        if doc is None:
-            return {}
-        pendientes = batches.pending_flows(state_dir, ignored=_ignored_nodes(state_dir))
-        return {
-            "closed": [
-                {"number": b.number, "flows": b.labels or b.pfd_ids}
-                for b in doc.batches
-                if b.status == "closed"
-            ],
-            "current": next(
-                (
-                    {"number": b.number, "flows": b.labels or b.pfd_ids}
-                    for b in doc.batches
-                    if b.status == "open"
-                ),
-                None,
-            ),
-            "pending_flows": [
-                {
-                    "pfd_id": f.get("pfd_id"),
-                    "label": f.get("pfd_label") or f.get("pfd_id"),
-                    "nodes": f.get("node_count", 0),
-                }
-                for f in pendientes
-            ],
-        }
-    except Exception:
-        return {}
-
-
-def _ignored_nodes(state_dir: Path) -> set[str]:
-    from sas_migrator.core.audit import load_ignored_nodes
-
-    try:
-        return load_ignored_nodes(state_dir)
-    except Exception:
-        return set()
-
-
-def _confidence_summary(state_dir: Path) -> dict:
-    """Distribución de confianza de las traducciones + veredictos del
-    verificador — antes se descartaban y "qué tan confiable quedó esto" no
-    tenía respuesta sin abrir 75 archivos."""
-    out: dict = {}
-    try:
-        mapping = json.loads(
-            (state_dir / "sas_python_mapping.json").read_text(encoding="utf-8")
-        )
-        dist: dict[str, int] = {}
-        for m in mapping.get("mappings", []):
-            c = str(m.get("confidence", "?"))
-            dist[c] = dist.get(c, 0) + 1
-        if dist:
-            out["confidence"] = dist
-    except Exception:
-        pass
-    try:
-        reviews = json.loads(
-            (state_dir / "translation_review.json").read_text(encoding="utf-8")
-        ).get("reviews", [])
-        verdicts: dict[str, int] = {}
-        for r in reviews:
-            v = str(r.get("verdict", "?"))
-            verdicts[v] = verdicts.get(v, 0) + 1
-        if verdicts:
-            out["verify"] = verdicts
-    except Exception:
-        pass
-    return out
+# Los lectores del tablero viven en service/inspect.py: devuelven
+# (dato, problemas) — un artefacto ilegible se declara, no se traga.
 
 
 @app.command(rich_help_panel=PANEL_INSPECT)
@@ -878,12 +771,19 @@ def status(
         except json.JSONDecodeError:
             project = {}
 
+    from sas_migrator.service import inspect as ws_inspect
+
     started = result.status != SessionStatus.NOT_STARTED
-    items = _needs_human_items(state_dir) if started else []
-    trace = _trace_summary(state_dir) if started else {"calls": 0, "by_task": {}}
-    conf = _confidence_summary(state_dir) if started else {}
-    cost = _cost_summary(state_dir) if started else {}
-    lotes = _batches_summary(state_dir) if started else {}
+    problemas: list[str] = []
+    if started:
+        items, p1 = ws_inspect.needs_human_items(state_dir)
+        trace, p2 = ws_inspect.trace_summary(state_dir)
+        conf, p3 = ws_inspect.confidence_summary(state_dir)
+        cost, p4 = ws_inspect.cost_summary(state_dir)
+        lotes, p5 = ws_inspect.batches_summary(state_dir)
+        problemas = p1 + p2 + p3 + p4 + p5
+    else:
+        items, trace, conf, cost, lotes = [], {"calls": 0, "by_task": {}}, {}, {}, {}
 
     if as_json:
         typer.echo(
@@ -906,6 +806,7 @@ def status(
                     "cost": cost,
                     "batches": lotes,
                     "translation": conf,
+                    "problems": problemas,
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -922,6 +823,16 @@ def status(
     typer.echo(f"Proyecto: {project.get('project_name', '?')}")
     typer.echo(f"EGP:      {project.get('egp_file', '?')}")
     typer.echo(f"Estado:   {result.status.value}")
+    if problemas:
+        # El tablero deja de mentir por omisión: un YAML corrupto se veía
+        # como "no hay datos" justo cuando el gate bloqueaba por él.
+        typer.echo("")
+        typer.secho(
+            "⚠ Artefactos ilegibles — el tablero puede estar incompleto:",
+            fg=typer.colors.YELLOW,
+        )
+        for p in problemas[:6]:
+            typer.echo(f"   - {p}")
     typer.echo("")
     typer.echo(render_phases(result.phase, result.completed_phases))
 

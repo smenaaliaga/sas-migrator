@@ -302,6 +302,24 @@ def test_guion_incompleto_dice_que_falta(tmp_path: Path) -> None:
     assert "default: recommended" in result.output
 
 
+def test_status_declara_un_artefacto_ilegible_en_vez_de_ocultarlo(tmp_path: Path) -> None:
+    """Un translation_batches.yaml corrupto se veía como «este workspace no
+    usa lotes» mientras el gate 4 bloqueaba por él: el tablero mentía por
+    omisión justo cuando algo se había roto."""
+    ws = make_workspace(tmp_path)
+    assert CliRunner().invoke(app, ["run", "-w", str(ws), "--stub"]).exit_code == 0
+    (ws / "state" / "translation_batches.yaml").write_text(
+        "batches: [{number: 1, status: quien_sabe}]", encoding="utf-8"
+    )
+    result = CliRunner().invoke(app, ["status", "-w", str(ws)])
+    assert result.exit_code == 0
+    assert "translation_batches.yaml ilegible" in result.output
+
+    como_json = CliRunner().invoke(app, ["status", "-w", str(ws), "--json"])
+    doc = json.loads(como_json.output)
+    assert any("translation_batches" in p for p in doc["problems"])
+
+
 def test_guion_con_valor_invalido_corta_y_nombra_la_pregunta(tmp_path: Path) -> None:
     """`answers_from_script` devuelve lo mismo para la misma tarjeta: dejar que
     el grafo re-preguntara una respuesta rechazada era un bucle INFINITO. Un
