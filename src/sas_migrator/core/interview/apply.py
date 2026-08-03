@@ -709,10 +709,11 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
 
     # 4. B4b → db_connections.yaml + placement_decisions.yaml.
     connect, confirmed, noise, excel = _db_decisions(state_dir, collected)
-    # Si el usuario nombró librefs como base de datos, hay base de datos. Las
-    # tarjetas B4b:resolve:* se preguntan ANTES de cortar por Q-B4b-1, así que
-    # `connect=False` con prefijos confirmados es un estado alcanzable — y así
-    # se perdieron 55 nodos: sin db_connections.yaml el ensamblador no define
+    # Si el usuario nombró librefs como base de datos, hay base de datos.
+    # Aunque los prefijos ahora se preguntan ANTES que Q-B4b-1, «prefijos
+    # confirmados como BD» + «no conectar» sigue siendo alcanzable (y
+    # legítimo: traducir el SQL sin verificar conexión) — y así se perdieron
+    # 55 nodos una vez: sin db_connections.yaml el ensamblador no define
     # `engine` y todo nodo que lo usa cae por undefined_name. Con prefijos
     # confirmados se escribe igual, marcado como supuesto.
     if connect or confirmed:

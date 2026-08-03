@@ -7,12 +7,25 @@ Enter. Testeado por snapshot para proteger el formato por regresión.
 
 from __future__ import annotations
 
+import re
 import textwrap
 from typing import Any
 
 from sas_migrator.core.models.state import PHASE_LABELS
 
 CardDict = dict[str, Any]
+
+# El id de EG dentro de un question id (Q-B2-4-CodeTask-vRkhqURhrfdncIIr) es
+# ruido puro en el prompt: el enunciado está justo arriba y el id completo
+# sigue viajando en el payload (answers-file, status --json).
+_NODE_ID_SUFFIX = re.compile(
+    r"-(?:CodeTask|Query|ImportTask|ProcessFlowContainer|PFD)-\S+$"
+)
+
+
+def short_question_label(question_id: str) -> str:
+    """Etiqueta corta para el prompt de respuesta (D8): sin el id de EG."""
+    return _NODE_ID_SUFFIX.sub("", question_id)
 
 
 # Prometía texto libre en TODA pregunta, y en las de lista numerada es mentira:

@@ -170,6 +170,21 @@ def _ask_improvements(
             break
 
 
+def _libname_db_evidence(state_dir: Path) -> bool:
+    """¿Hay librefs declarados como BD por un LIBNAME explícito?
+
+    Esos no pasan por las tarjetas de prefijo — son evidencia dura, no duda —
+    así que aunque todos los prefijos dudosos resulten archivos, sigue
+    habiendo una base a la que conectarse.
+    """
+    from sas_migrator.core.interview._io import load_json
+
+    ev = load_json(Path(state_dir) / "db_evidence.json") or {}
+    return any(
+        lr.get("source") == "libname_statement" for lr in ev.get("librefs", [])
+    )
+
+
 def _ask_db_block(
     state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
@@ -178,10 +193,13 @@ def _ask_db_block(
     step1 = post_analysis.build_db_step1_card(state_dir)
     if step1 is None:
         return  # sin evidencia de BD: B4b auto-completado, no se pregunta
-    ans1 = ask(step1)
-    collected.append((step1, ans1))
 
+    # Los prefijos van PRIMERO: qué es una base y qué es un archivo determina
+    # si hay algo a lo que conectarse. Preguntar «¿conectamos?» antes de saber
+    # qué es cada cosa creaba el estado contra-intuitivo "no conectar" con
+    # prefijos confirmados como BD, que el apply compensa desde entonces.
     confirmed: list[str] = []
+    no_bd = 0
     resolves = list(post_analysis.build_placement_resolution_cards(state_dir, scope))
     politica = post_analysis.build_prefix_policy_card(resolves)
     en_bloque: str | None = None
@@ -204,9 +222,18 @@ def _ask_db_block(
             card = _con_lote(card, lote)
             rans = ask(card)
         collected.append((card, rans))
-        if _value_of(rans, card.questions[0].id) == post_analysis.PREFIX_OPTIONS[0]:
+        eleccion = _value_of(rans, card.questions[0].id)
+        if eleccion == post_analysis.PREFIX_OPTIONS[0]:
             confirmed.append(card.card_id.split("B4b:resolve:", 1)[1])
+        elif eleccion in (post_analysis.PREFIX_OPTIONS[1], post_analysis.PREFIX_OPTIONS[2]):
+            no_bd += 1
 
+    if resolves and no_bd == len(resolves) and not _libname_db_evidence(state_dir):
+        # TODO lo dudoso resultó archivo y no hay LIBNAME de BD explícito:
+        # no queda nada a lo que conectarse — preguntar sería ruido.
+        return
+    ans1 = ask(step1)
+    collected.append((step1, ans1))
     if _value_of(ans1, "Q-B4b-1") != "Sí, conectar a la base de datos":
         return  # sin conexión: se registra el supuesto y no se piden detalles
     step2 = post_analysis.build_db_connection_card(state_dir)

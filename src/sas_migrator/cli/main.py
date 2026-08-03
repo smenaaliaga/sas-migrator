@@ -36,6 +36,7 @@ from sas_migrator.cli.render import (
     render_phases,
     render_question,
     retained_answers,
+    short_question_label,
 )
 
 # Códigos de salida, estables para scripts y CI.
@@ -232,13 +233,25 @@ def _prompt_card(card: dict, previous: dict | None = None) -> dict:
         # La numeración es la de la tarjeta, no la del reintento: en un
         # reintento parcial "2/3" sigue diciendo dónde está parado.
         typer.echo(render_question(q, i, len(questions)))
-        raw = typer.prompt(f"  {q['id']} >", default="", show_default=False)
+        # Etiqueta corta: el id de EG dentro del id de la pregunta es ruido
+        # para tipear al lado; el id completo sigue en el payload.
+        raw = typer.prompt(
+            f"  {short_question_label(q['id'])} >", default="", show_default=False
+        )
         value, note = parse_answer_and_note(q, raw)
         if value is not None:
             answers.append({"question_id": q["id"], "value": value})
             if note:
                 free_parts.append(note)
         elif raw.strip():
+            free_parts.append(raw.strip())
+    # Donde el texto libre DECIDE (contrapropuestas, renames, SDK), tiene su
+    # propio prompt en vez de compartir línea con la elección: escribir largo
+    # pegado a un número era incómodo y fácil de perder.
+    if card.get("free_text_answers") and not free_parts:
+        raw = typer.prompt("  texto libre (Enter = ninguno) >", default="",
+                           show_default=False)
+        if raw.strip():
             free_parts.append(raw.strip())
     return {"card_id": card["card_id"], "answers": answers, "free_text": "\n".join(free_parts)}
 
