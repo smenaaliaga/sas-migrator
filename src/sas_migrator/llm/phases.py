@@ -320,6 +320,17 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
                 attempts=exc.attempts,
             )
             return None
+        except Exception as exc:
+            # Mismo aislamiento que la traducción: un APIError en un flujo no
+            # cancela el análisis de los demás.
+            if not _is_api_error(exc):
+                raise
+            record_needs_human(
+                state_dir, phase=2, task="analysis_reviews", node_id=None,
+                reason="api_error",
+                detail=f"PFD {pfd_id}: {type(exc).__name__}: {exc}",
+            )
+            return None
 
         known = set(expected_ids)
         reviews = [
@@ -594,6 +605,42 @@ class TranslationSetup:
     max_workers: int = 1
     cell_logging: bool = False  # decisión B5b, viaja en el plan
     db_url: str = ""  # cadena de conexión por defecto del proyecto (§2c)
+    max_calls_per_node: int = 10  # tope de llamadas LLM por nodo (0 = sin tope)
+
+
+class _NodeBudget:
+    """Proxy del caller que corta las llamadas de UN nodo al llegar al tope.
+
+    Sin él, el peor caso por nodo era ~20 llamadas de 128k tokens de salida
+    (3 intentos × 3 reintentos de validación, más verify, más el ciclo de
+    revise) sin ningún techo salvo el presupuesto GLOBAL de la corrida — que
+    corta la corrida entera, no el nodo que la está quemando. Al agotarse, el
+    nodo cae a ``needs_human(node_budget_exhausted)`` y los demás siguen.
+    """
+
+    def __init__(self, caller, node_id: str, limit: int) -> None:
+        self._caller = caller
+        self._node_id = node_id
+        self._limit = max(0, int(limit))
+        self.calls = 0
+
+    def call(self, **kwargs):
+        if self._limit and self.calls >= self._limit:
+            raise NeedsHuman(
+                task=str(kwargs.get("task", "translation")),
+                reason="node_budget_exhausted",
+                attempts=self.calls,
+                detail=(
+                    f"el nodo {self._node_id} ya consumió {self.calls} llamadas "
+                    f"(tope llm.max_calls_per_node={self._limit}). Revisarlo a "
+                    "mano o subir el tope."
+                ),
+            )
+        self.calls += 1
+        return self._caller.call(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._caller, name)
 
 
 def _plan_needs_db(plan: dict) -> bool:
@@ -669,6 +716,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         max_workers=max(1, int(cfg.llm.max_workers)),
         cell_logging=cell_logging,
         db_url=_default_db_url(cfg, conns),
+        max_calls_per_node=max(0, int(cfg.llm.max_calls_per_node)),
     )
 
 
@@ -874,6 +922,21 @@ def _translate_checked(
     raise AssertionError("inalcanzable")  # pragma: no cover
 
 
+def _is_api_error(exc: BaseException) -> bool:
+    """¿Error del API de Anthropic que ya agotó los reintentos del SDK?
+
+    Antes subía por ``future.result()`` y cancelaba TODOS los nodos
+    pendientes: un 429 persistente en un nodo tiraba la fase entera. Import
+    diferido: el extra ``llm`` puede no estar instalado (stub_mode nunca
+    llega acá).
+    """
+    try:
+        import anthropic
+    except ImportError:  # pragma: no cover - con stub no hay APIError posible
+        return False
+    return isinstance(exc, anthropic.APIError)
+
+
 def _should_verify(mode: str, nt: NodeTranslation) -> bool:
     if mode == "off":
         return False
@@ -964,6 +1027,17 @@ def _verify_and_revise(
         rec = _record("unverified", [], nt.confidence, False)
         rec["issues"] = [{"kind": "other", "detail": f"verificador falló: {exc.reason}"}]
         return nt, rec
+    except Exception as exc:
+        # El verificador es una red extra: un APIError suyo no puede tirar una
+        # traducción que ya pasó los chequeos — queda unverified, como
+        # cualquier otro fallo del verificador.
+        if not _is_api_error(exc):
+            raise
+        rec = _record("unverified", [], nt.confidence, False)
+        rec["issues"] = [
+            {"kind": "other", "detail": f"verificador falló: {type(exc).__name__}"}
+        ]
+        return nt, rec
     if v.verdict == "approve":
         return nt, _record("approve", v.issues, v.confidence, False)
 
@@ -984,10 +1058,18 @@ def _verify_and_revise(
         # La revisión no mejoró: se conserva la traducción original con el
         # veredicto revise a la vista (audit medium) — no un notebook sin nodo.
         return nt, _record("revise", v.issues, v.confidence, False)
+    except Exception as exc:
+        if not _is_api_error(exc):
+            raise
+        return nt, _record("revise", v.issues, v.confidence, False)
     try:
         v2 = _verificar(revised, tramos_rev)
         return revised, _record(v2.verdict, v2.issues, v2.confidence, True)
     except NeedsHuman:
+        return revised, _record("unverified", v.issues, v.confidence, True)
+    except Exception as exc:
+        if not _is_api_error(exc):
+            raise
         return revised, _record("unverified", v.issues, v.confidence, True)
 
 
@@ -1047,9 +1129,10 @@ def _translate_pending(
             return None
         code = _node_code(state_dir, nid)
         deps_ctx = _deps_context(target, targets_by_id)
+        caller_nodo = _NodeBudget(caller, nid, setup.max_calls_per_node)
         try:
             nt, tramos = _translate_checked(
-                caller, system=setup.system, target=target,
+                caller_nodo, system=setup.system, target=target,
                 code=code, db_aliases=setup.db_aliases,
                 iteration_note=iteration_note,
                 review_note=review_notes.get(nid),
@@ -1063,9 +1146,23 @@ def _translate_pending(
                 reason=exc.reason, detail=exc.detail, attempts=exc.attempts,
             )
             return None
+        except Exception as exc:
+            # Un APIError tras los 8 reintentos del SDK es problema de ESTE
+            # nodo: registrado y a la cola — los demás pendientes siguen.
+            # Antes subía por future.result() y cancelaba la fase entera.
+            if not _is_api_error(exc):
+                raise
+            record_needs_human(
+                state_dir, phase=phase, task="translation", node_id=nid,
+                node_label=str(target.get("node_label") or ""),
+                reason="api_error",
+                detail=f"{type(exc).__name__}: {exc}",
+                attempts=caller_nodo.calls,
+            )
+            return None
         if _should_verify(setup.verify_mode, nt):
             nt, rec = _verify_and_revise(
-                caller, setup=setup, target=target, code=code, nt=nt,
+                caller_nodo, setup=setup, target=target, code=code, nt=nt,
                 review_note=review_notes.get(nid), dependencies_context=deps_ctx,
                 tramos=tramos,
             )

@@ -134,6 +134,13 @@ class LlmConfig(_StrictSection):
     # sobrecarga del proveedor, y un 529 sin reintentar corta la corrida entera.
     # No tiene nada que ver con max_validation_retries (respuestas mal formadas).
     max_transport_retries: int = 8
+    # Tope de llamadas LLM por NODO en la traducción (0 = sin tope). Sin él,
+    # el peor caso de un nodo terco era ~20 llamadas de 128k de salida (3
+    # intentos × 3 reintentos de validación + verify + ciclo de revise) y el
+    # único freno era el presupuesto GLOBAL — que corta la corrida entera, no
+    # el nodo que la quema. Al agotarse, el nodo cae a
+    # needs_human(node_budget_exhausted) y los demás siguen.
+    max_calls_per_node: int = 10
     # Cómo se obtiene el objeto estructurado:
     #   native → output_config.format (structured outputs del API)
     #   tool   → tool use no-strict + validación Pydantic local

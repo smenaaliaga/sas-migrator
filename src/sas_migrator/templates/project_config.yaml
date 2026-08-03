@@ -86,6 +86,10 @@ llm:
   # SDK. Una fase que traduce decenas de nodos durante horas atraviesa ventanas
   # de sobrecarga del proveedor: el default del SDK (2) corta la corrida.
   # max_transport_retries: 8
+  # Tope de llamadas LLM por NODO en la traducción (0 = sin tope). Un nodo
+  # terco caía en ~20 llamadas de 128k de salida sin más freno que el
+  # presupuesto global; con el tope cae a needs_human y los demás siguen.
+  # max_calls_per_node: 10
   # Cómo se obtiene el objeto estructurado: auto | native | tool. Los
   # workspaces de Foundry sin structured_outputs habilitado necesitan `tool`;
   # `auto` lo detecta solo y degrada en la primera llamada.

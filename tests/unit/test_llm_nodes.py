@@ -578,6 +578,65 @@ def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: P
     assert by_id["CodeTask-2"]["revised"] is True
 
 
+def test_un_api_error_en_un_nodo_no_cancela_los_demas(ws: Path) -> None:
+    """Un 429 persistente (tras los 8 reintentos del SDK) subía por
+    future.result() y cancelaba TODOS los pendientes: una corrida de horas se
+    perdía por un nodo. Ahora ese nodo va a needs_human(api_error) y el resto
+    se traduce igual."""
+    import anthropic
+    import httpx
+
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+
+    def flaky(user: str):
+        head = _header(user)
+        if head["node_id"] == "CodeTask-2":
+            raise anthropic.APIConnectionError(
+                request=httpx.Request("POST", "https://api.anthropic.com")
+            )
+        return _translation_fake(user)
+
+    runtime.set_caller(FakeCaller({"translation": flaky, "verify": _verify_fake}))
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert counts["translated"] == counts["targets"] - 1
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].reason == "api_error"
+    assert "APIConnectionError" in items[0].detail
+
+
+def test_un_nodo_terco_agota_su_presupuesto_y_los_demas_siguen(ws: Path) -> None:
+    """El peor caso por nodo era ~20 llamadas de 128k de salida sin más techo
+    que el presupuesto global — que corta la corrida entera. Con
+    llm.max_calls_per_node, el nodo terco cae a needs_human y el resto sigue."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  max_calls_per_node: 2\n", encoding="utf-8"
+    )
+    llamadas = {"CodeTask-2": 0}
+
+    def terco(user: str):
+        head = _header(user)
+        nt = _translation_fake(user)
+        if head["node_id"] == "CodeTask-2":
+            llamadas["CodeTask-2"] += 1
+            # sintaxis rota: el chequeo estático rechaza y fuerza el retry
+            return nt.model_copy(update={"cells": ["def roto(:\n"]})
+        return nt
+
+    runtime.set_caller(FakeCaller({"translation": terco, "verify": _verify_fake}))
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert llamadas["CodeTask-2"] == 2, "el tope corta la tercera llamada"
+    assert counts["translated"] == counts["targets"] - 1
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].reason == "node_budget_exhausted"
+
+
 def test_nodo_partido_se_verifica_por_tramos_con_veredicto_agregado() -> None:
     """El verificador tiene el mismo techo de prompt que el traductor: un nodo
     partido se revisa tramo a tramo — nunca el SAS entero de una — y el
