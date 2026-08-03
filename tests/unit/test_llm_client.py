@@ -102,7 +102,9 @@ def test_success_first_try_returns_validated_model(monkeypatch) -> None:
         output_model=Demo,
     )
     assert result == Demo(x=7)
-    assert calls[0]["model"] == "claude-opus-5"
+    # el default del schema es la config recomendada: base haiku, y "demo" no
+    # es una de las tareas con override a sonnet
+    assert calls[0]["model"] == "claude-haiku-4-5"
     # prompt caching: breakpoint en el último bloque system, con TTL 1h (el
     # de 5m expiraba entre nodos consecutivos y el prefijo se re-pagaba).
     assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
@@ -741,7 +743,13 @@ def test_config_estricta_nombra_la_clave_desconocida(tmp_path) -> None:
 
 
 def test_llm_config_defaults_and_yaml(tmp_path) -> None:
-    assert ProjectConfig().llm.model == "claude-opus-5"
+    """El default del schema y la plantilla de `init` son LA MISMA config
+    recomendada — eran dos fuentes de verdad y ya habían divergido."""
+    cfg = ProjectConfig().llm
+    assert cfg.model == "claude-haiku-4-5"
+    assert cfg.models_by_task["translation"] == "claude-sonnet-5"
+    assert cfg.models_by_task["verify"] == "claude-sonnet-5"
+    assert cfg.models_by_task["mismatch_diagnosis"] == "claude-sonnet-5"
     (tmp_path / "project_config.yaml").write_text(
         "llm:\n  model: claude-sonnet-5\n  max_validation_retries: 2\n",
         encoding="utf-8",

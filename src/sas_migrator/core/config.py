@@ -79,13 +79,22 @@ class LlmConfig(_StrictSection):
     """
 
     provider: Literal["anthropic", "foundry"] = "anthropic"
-    model: str = "claude-opus-5"
+    # El default del schema ES la configuración recomendada de la plantilla de
+    # `init` (la que sobrevivió una migración real): base barata para analizar
+    # y documentar, modelo fuerte para traducir, verificar y diagnosticar.
+    # Antes el schema decía claude-opus-5 y la plantilla claude-haiku-4-5:
+    # dos fuentes de verdad que ya habían divergido.
+    model: str = "claude-haiku-4-5"
     # Modelo POR TAREA (translation, verify, analysis_reviews, improvements,
     # matching, mismatch_diagnosis, docs). Un solo modelo para todo es el
     # anti-patrón medido en producción (haiku-para-todo): la traducción y el
     # verificador ameritan el modelo fuerte; matching o docs pueden ir en un
     # tier menor. Ausente la clave, rige `model`.
-    models_by_task: dict[str, str] = Field(default_factory=dict)
+    models_by_task: dict[str, str] = Field(default_factory=lambda: {
+        "translation": "claude-sonnet-5",
+        "verify": "claude-sonnet-5",
+        "mismatch_diagnosis": "claude-sonnet-5",
+    })
     # Razonamiento del modelo antes de responder: "adaptive" (el modelo decide
     # cuánto pensar) o "disabled". None NO significa "sin pensar": significa que
     # el parámetro no se manda y rige el default del modelo — y ese default NO
