@@ -658,8 +658,13 @@ def _translate_node(
     iteration_note: str | None = None,
     review_note: str | None = None,
     dependencies_context: dict | None = None,
-) -> NodeTranslation:
+) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo, partiéndolo por bloques si no entra en un prompt.
+
+    Devuelve ``(merged, tramos)`` donde ``tramos`` son los pares
+    ``(sas_del_tramo, traducción_del_tramo)`` en orden — el verificador los
+    necesita para revisar un nodo partido con el mismo techo de prompt que
+    tuvo el traductor, en vez de recibir el nodo entero de una.
 
     Lanza ``NeedsHuman`` si el código no admite un corte honesto: mejor bloquear
     el gate que entregar un notebook que cubre parte del nodo sin decirlo.
@@ -702,7 +707,7 @@ def _translate_node(
             ),
             output_model=NodeTranslation,
         ))
-    return merge_translations(partes)
+    return merge_translations(partes), list(zip(trozos, partes))
 
 
 def _macro_params_by_id(plan: dict) -> dict[str, list[str]]:
@@ -763,8 +768,13 @@ def _translate_checked(
     review_note: str | None = None,
     dependencies_context: dict | None = None,
     allowed_imports: list[str] | None = None,
-) -> NodeTranslation:
+) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
+
+    Devuelve ``(nt, tramos)`` — los tramos del intento aceptado viajan al
+    verificador (nodo partido = verificación por tramo). El strip de
+    autoasignaciones corre sobre el merged; los tramos quedan como salieron
+    del modelo, que para comparar semántica contra su SAS alcanza.
 
     El gate del ensamblador es local al nodo, así que se puede correr acá — el
     momento en que todavía sirve de algo. Corrido solo al ensamblar, un nodo
@@ -789,7 +799,7 @@ def _translate_checked(
     outputs = [str(d) for d in (target.get("output_datasets") or [])]
     incompleto = False
     for intento in range(1, MAX_TRANSLATION_RETRIES + 2):
-        nt = _translate_node(
+        nt, tramos = _translate_node(
             caller, system=system, target=target, code=code,
             db_aliases=db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
@@ -822,7 +832,7 @@ def _translate_checked(
             aviso = coverage_warning(outputs, list(nt.cells))
             if aviso and aviso not in nt.warnings:
                 nt = nt.model_copy(update={"warnings": [*nt.warnings, aviso]})
-            return nt
+            return nt, tramos
         motivo = "\n".join(f"    {i}. {m}" for i, m in enumerate(motivos, start=1))
 
         if intento > MAX_TRANSLATION_RETRIES:
@@ -866,10 +876,43 @@ def _verify_once(caller, target: dict, code: str, nt: NodeTranslation):
     )
 
 
+def _verify_tramos(caller, target: dict, tramos: list[tuple[str, NodeTranslation]]):
+    """Verifica un nodo partido tramo a tramo, con veredicto agregado.
+
+    El verificador tiene el mismo techo de prompt que el traductor: el caso
+    que motivó el split (144 KB de SAS) se traducía en partes pero se
+    verificaba entero, así que justo los nodos más difíciles recibían la
+    revisión menos confiable. ``revise`` si CUALQUIER tramo lo pide; cada
+    issue lleva su tramo; la confianza es la mínima.
+    """
+    from sas_migrator.llm.contracts import TranslationVerdict, VerifyIssue
+
+    orden = [Confidence.LOW, Confidence.MEDIUM, Confidence.HIGH]
+    total = len(tramos)
+    issues: list[VerifyIssue] = []
+    verdict = "approve"
+    peor = Confidence.HIGH
+    for i, (trozo, parte) in enumerate(tramos, start=1):
+        v = _verify_once(caller, target, trozo, parte)
+        if v.verdict == "revise":
+            verdict = "revise"
+        issues.extend(
+            VerifyIssue(kind=iss.kind, detail=f"[tramo {i}/{total}] {iss.detail}")
+            for iss in v.issues
+        )
+        if orden.index(v.confidence) < orden.index(peor):
+            peor = v.confidence
+    return TranslationVerdict(
+        node_id=str(target.get("node_id")),
+        verdict=verdict, issues=issues, confidence=peor,
+    )
+
+
 def _verify_and_revise(
     caller, *, setup: TranslationSetup, target: dict, code: str,
     nt: NodeTranslation, review_note: str | None,
     dependencies_context: dict | None,
+    tramos: list[tuple[str, NodeTranslation]] | None = None,
 ) -> tuple[NodeTranslation, dict]:
     """Verifica la traducción; con veredicto ``revise``, UNA re-traducción con
     los issues como nota y re-verificación. Devuelve (nt_final, registro).
@@ -891,8 +934,13 @@ def _verify_and_revise(
             "revised": revised,
         }
 
+    def _verificar(nt_actual: NodeTranslation, tramos_actuales) -> "object":
+        if tramos_actuales and len(tramos_actuales) > 1:
+            return _verify_tramos(caller, target, tramos_actuales)
+        return _verify_once(caller, target, code, nt_actual)
+
     try:
-        v = _verify_once(caller, target, code, nt)
+        v = _verificar(nt, tramos)
     except NeedsHuman as exc:
         rec = _record("unverified", [], nt.confidence, False)
         rec["issues"] = [{"kind": "other", "detail": f"verificador falló: {exc.reason}"}]
@@ -907,7 +955,7 @@ def _verify_and_revise(
         + "\nRe-traducí el nodo completo corrigiéndolos."
     )
     try:
-        revised = _translate_checked(
+        revised, tramos_rev = _translate_checked(
             caller, system=setup.system, target=target, code=code,
             db_aliases=setup.db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
@@ -918,7 +966,7 @@ def _verify_and_revise(
         # veredicto revise a la vista (audit medium) — no un notebook sin nodo.
         return nt, _record("revise", v.issues, v.confidence, False)
     try:
-        v2 = _verify_once(caller, target, code, revised)
+        v2 = _verificar(revised, tramos_rev)
         return revised, _record(v2.verdict, v2.issues, v2.confidence, True)
     except NeedsHuman:
         return revised, _record("unverified", v.issues, v.confidence, True)
@@ -981,7 +1029,7 @@ def _translate_pending(
         code = _node_code(state_dir, nid)
         deps_ctx = _deps_context(target, targets_by_id)
         try:
-            nt = _translate_checked(
+            nt, tramos = _translate_checked(
                 caller, system=setup.system, target=target,
                 code=code, db_aliases=setup.db_aliases,
                 iteration_note=iteration_note,
@@ -1000,6 +1048,7 @@ def _translate_pending(
             nt, rec = _verify_and_revise(
                 caller, setup=setup, target=target, code=code, nt=nt,
                 review_note=review_notes.get(nid), dependencies_context=deps_ctx,
+                tramos=tramos,
             )
             with sidecar_lock:  # el sidecar es UN archivo: read-modify-write serializado
                 reviews[nid] = rec

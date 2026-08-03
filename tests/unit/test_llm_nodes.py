@@ -548,6 +548,42 @@ def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: P
     assert by_id["CodeTask-2"]["revised"] is True
 
 
+def test_nodo_partido_se_verifica_por_tramos_con_veredicto_agregado() -> None:
+    """El verificador tiene el mismo techo de prompt que el traductor: un nodo
+    partido se revisa tramo a tramo — nunca el SAS entero de una — y el
+    veredicto agregado es revise si CUALQUIER tramo lo pide, con la confianza
+    del peor y cada issue diciendo de qué tramo vino."""
+    from sas_migrator.core.models.translation import Confidence, NodeTranslation
+    from sas_migrator.llm.contracts import TranslationVerdict, VerifyIssue
+
+    tramos_sas = ["PROC SQL; SELECT 1; QUIT;\n", "DATA b; SET a; RUN;\n"]
+    partes = [
+        NodeTranslation(node_id="N", cells=["x = 1\n"]),
+        NodeTranslation(node_id="N", cells=["y = x\n"]),
+    ]
+    vistos: list[str] = []
+
+    def verify(user: str) -> TranslationVerdict:
+        vistos.append(user)
+        if "DATA b" in user:
+            return TranslationVerdict(
+                node_id="N", verdict="revise",
+                issues=[VerifyIssue(kind="missing_logic", detail="falta el SET")],
+                confidence="low",
+            )
+        return TranslationVerdict(node_id="N", verdict="approve", confidence="high")
+
+    caller = FakeCaller({"verify": verify})
+    v = phases._verify_tramos(caller, {"node_id": "N"}, list(zip(tramos_sas, partes)))
+
+    assert len(vistos) == 2, "una llamada por tramo"
+    assert all(("PROC SQL" in u) != ("DATA b" in u) for u in vistos), \
+        "cada llamada ve SOLO su tramo, nunca el SAS entero"
+    assert v.verdict == "revise"
+    assert v.confidence == Confidence.LOW
+    assert v.issues and v.issues[0].detail == "[tramo 2/2] falta el SET"
+
+
 def test_traduccion_paralela_produce_lo_mismo_que_secuencial(ws: Path) -> None:
     """max_workers>1 es una optimización, no un cambio de conducta: mismos
     counts, mismo mapping, notebooks idénticos (el ensamblado es secuencial)."""
