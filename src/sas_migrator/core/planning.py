@@ -128,7 +128,13 @@ is_credential_macro = macro_params.is_credential_macro
 declared_macro_values = macro_params.declared_values
 
 
-def choose_strategy(placement: str | None) -> str:
+def choose_strategy(placement: str | None, ambiguous_strategy: str = "pandas") -> str:
+    """Estrategia de un placement. ``ambiguous_strategy`` es configurable
+    (translation.ambiguous_strategy): el default pandas siempre EJECUTA, pero
+    con ``default_target: sql`` falla hacia el lado caro — baja tablas de
+    servidor enteras a memoria."""
+    if (placement or "") == "ambiguous":
+        return ambiguous_strategy or "pandas"
     return STRATEGY_BY_PLACEMENT.get(placement or "", "pandas")
 
 
@@ -330,7 +336,7 @@ def build(state: Path) -> dict:
             "node_type": meta.get("node_type", ""),
             "pfd_id": pfd_id,
             "pfd_label": pfd_label,
-            "strategy": choose_strategy(placement),
+            "strategy": choose_strategy(placement, cfg.translation.ambiguous_strategy),
             "placement": placement,
             "notebook_path": notebook_path,
             "input_datasets": input_datasets,
@@ -403,9 +409,18 @@ def build(state: Path) -> dict:
         "strategy derivada del placement efectivo (clasificador + overrides de la entrevista B4b); utility → Python plano.",
         "output_tables = salidas calificadas no-WORK del nodo (vista v2); input/output_datasets = vista v2 del parser por nodo.",
     ]
+    estrategia_amb = cfg.translation.ambiguous_strategy
     for nid in ambiguous_nodes:
+        costo = (
+            " — OJO: si el libref resulta ser una base, esto baja la(s) "
+            "tabla(s) del servidor enteras a memoria"
+            if estrategia_amb == "pandas" and cfg.translation.default_target == "sql"
+            else ""
+        )
         assumptions.append(
-            f"placement ambiguous sin resolver en {nid} → strategy pandas (supuesto visible; revisar B4b)"
+            f"placement ambiguous sin resolver en {nid} → strategy "
+            f"{estrategia_amb} (supuesto visible; resolver el prefijo en la "
+            f"entrevista B4b o fijar translation.ambiguous_strategy){costo}"
         )
     # Una línea por macro var sin valor, no una que diga "hay macro vars": el
     # plan prometía "supuestos visibles" y no traía ninguno, mientras cada una

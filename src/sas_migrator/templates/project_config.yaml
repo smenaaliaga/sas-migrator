@@ -177,6 +177,10 @@ translation:
   #            trabajan sobre .sas7bdat en disco y no contra un servidor.
   default_target: sql
   #
+  # Estrategia de un nodo cuyo libref quedó sin resolver en la entrevista
+  # (placement ambiguous): pandas | hybrid | sql_pushdown. pandas siempre
+  # ejecuta, pero con default_target: sql baja tablas de servidor a memoria.
+  # ambiguous_strategy: pandas
   # Techo de caracteres de SAS por prompt: por encima el nodo se parte entre
   # bloques PROC/DATA; un bloque indivisible más grande va a needs_human.
   # max_code_chars: 40000

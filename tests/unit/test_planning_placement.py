@@ -74,6 +74,30 @@ def test_targets_get_strategy_from_placement(tmp_path: Path) -> None:
     assert any("ambiguous sin resolver en D" in a for a in plan["assumptions"])
 
 
+def test_ambiguous_strategy_es_configurable_y_el_supuesto_lo_dice(tmp_path: Path) -> None:
+    """El default pandas siempre ejecuta pero falla hacia el lado caro con
+    default_target: sql (baja tablas de servidor a memoria). La política es
+    configurable por proyecto y el supuesto nombra la clave."""
+    state = _state(tmp_path, placements={"D": "ambiguous"})
+    (state.parent / "project_config.yaml").write_text(
+        "translation:\n  ambiguous_strategy: hybrid\n", encoding="utf-8"
+    )
+    plan = planning.build(state)
+    assert plan["targets"][0]["strategy"] == "hybrid"
+    assert any(
+        "ambiguous sin resolver en D" in a and "hybrid" in a
+        for a in plan["assumptions"]
+    )
+
+    # Con el default (pandas) y default_target sql, el supuesto declara el costo.
+    (state.parent / "project_config.yaml").write_text(
+        "translation:\n  default_target: sql\n", encoding="utf-8"
+    )
+    plan = planning.build(state)
+    assert plan["targets"][0]["strategy"] == "pandas"
+    assert any("enteras a memoria" in a for a in plan["assumptions"])
+
+
 def test_b4b_override_wins_over_classifier(tmp_path: Path) -> None:
     state = _state(
         tmp_path,

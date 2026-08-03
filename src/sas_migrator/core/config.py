@@ -269,6 +269,11 @@ class TranslationConfig(_StrictSection):
     # Dependencias listadas en el contexto de un nodo; más allá del techo el
     # prompt crece sin que el modelo pueda usarlas, y el recorte se anuncia.
     max_deps_in_context: int = 12
+    # Estrategia de un nodo cuyo libref quedó SIN resolver en la entrevista
+    # B4b (placement ambiguous). El default pandas siempre ejecuta, pero con
+    # default_target: sql falla hacia el lado caro: baja tablas de servidor
+    # enteras a memoria. El plan lo declara nodo por nodo en assumptions.
+    ambiguous_strategy: Literal["pandas", "hybrid", "sql_pushdown"] = "pandas"
 
     @field_validator("verify", mode="before")
     @classmethod
