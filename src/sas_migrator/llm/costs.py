@@ -20,7 +20,9 @@ from pathlib import Path
 
 from sas_migrator.llm.trace import TRACE_FILE
 
-# USD por MTok. cache_write = input × 1.25 (TTL 5m); cache_read = input × 0.1.
+# USD por MTok. cache_write = input × 1.25 (TTL 5m); la escritura con TTL 1h
+# se factura input × 2 y se calcula aparte en usage_cost (con el desglose
+# cache_creation del usage). cache_read = input × 0.1.
 DEFAULT_PRICES_PER_MTOK: dict[str, dict[str, float]] = {
     "claude-fable-5": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
     "claude-opus": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
@@ -54,13 +56,23 @@ def usage_cost(model: str, usage: dict | None, overrides: dict | None = None) ->
     price = prices_for(str(model), overrides)
     if price is None:
         return None
+    # La escritura de cache se factura por TTL: 5m = input × 1.25 (la tarifa
+    # `cache_write` de la tabla), 1h = input × 2. Sin el desglose en el usage,
+    # todo lo escrito se tarifa como 5m — el comportamiento anterior.
+    creation = usage.get("cache_creation") or {}
+    write_1h = creation.get("ephemeral_1h_input_tokens") or 0
+    write_total = usage.get("cache_creation_input_tokens") or 0
+    write_5m = creation.get("ephemeral_5m_input_tokens")
+    if write_5m is None:
+        write_5m = max(0, write_total - write_1h)
     tokens = {
         "input": usage.get("input_tokens") or 0,
         "output": usage.get("output_tokens") or 0,
         "cache_read": usage.get("cache_read_input_tokens") or 0,
-        "cache_write": usage.get("cache_creation_input_tokens") or 0,
+        "cache_write": write_5m,
     }
-    return sum(tokens[k] * price.get(k, 0.0) for k in tokens) / 1_000_000
+    fijo = sum(tokens[k] * price.get(k, 0.0) for k in tokens)
+    return (fijo + write_1h * price.get("input", 0.0) * 2.0) / 1_000_000
 
 
 def run_totals(state_dir: Path, overrides: dict | None = None) -> dict:

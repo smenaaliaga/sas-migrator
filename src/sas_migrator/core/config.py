@@ -121,6 +121,13 @@ class LlmConfig(_StrictSection):
     # que un matching. Ausente la clave, rige max_tokens.
     max_tokens_by_task: dict[str, int] = Field(default_factory=dict)
     max_validation_retries: int = 3
+    # TTL del prompt cache: "1h" (default) o "5m". Con max_workers 1 y nodos de
+    # varios minutos, el TTL de 5m expiraba entre nodos consecutivos y el
+    # prefijo (contrato + patrones + few-shot) se re-pagaba entero como
+    # escritura. La escritura 1h cuesta 2× el input (la de 5m, 1.25×) y la
+    # lectura 0.1×: con tres o más llamadas por corrida ya amortiza, y una
+    # corrida real son cientos. "5m" vuelve al comportamiento anterior.
+    cache_ttl: Literal["5m", "1h"] = "1h"
     # Reintentos de TRANSPORTE (429, 5xx, 529 Overloaded) que hace el SDK con
     # backoff exponencial. Su default es 2, pensado para una petición suelta:
     # una fase que traduce decenas de nodos durante horas atraviesa ventanas de

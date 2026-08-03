@@ -103,8 +103,9 @@ def test_success_first_try_returns_validated_model(monkeypatch) -> None:
     )
     assert result == Demo(x=7)
     assert calls[0]["model"] == "claude-opus-5"
-    # prompt caching: breakpoint en el último bloque system
-    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral"}
+    # prompt caching: breakpoint en el último bloque system, con TTL 1h (el
+    # de 5m expiraba entre nodos consecutivos y el prefijo se re-pagaba).
+    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     # sin parámetros de sampling ni thinking
     assert "temperature" not in calls[0] and "thinking" not in calls[0]
 
@@ -117,7 +118,9 @@ def test_cache_escalonado_un_breakpoint_por_bloque(monkeypatch) -> None:
     caller.call(task="t", system_blocks=["contrato", "fewshot", "proyecto"],
                 user_content="c", output_model=Demo)
     system = calls[0]["system"]
-    assert all(b.get("cache_control") == {"type": "ephemeral"} for b in system)
+    assert all(
+        b.get("cache_control") == {"type": "ephemeral", "ttl": "1h"} for b in system
+    )
 
     # más bloques que breakpoints permitidos: los ÚLTIMOS 4 los llevan
     caller.call(task="t", system_blocks=["a", "b", "c", "d", "e"],
@@ -125,6 +128,29 @@ def test_cache_escalonado_un_breakpoint_por_bloque(monkeypatch) -> None:
     system = calls[1]["system"]
     assert "cache_control" not in system[0]
     assert all("cache_control" in b for b in system[1:])
+
+
+def test_cache_ttl_5m_no_manda_el_parametro(monkeypatch) -> None:
+    """5m es el default del API: no se manda, y el request queda con la forma
+    de siempre para quien vuelve al comportamiento anterior."""
+    _, calls = _install_fake_sdk(monkeypatch, [_ok(1)])
+    caller = AnthropicCaller(LlmConfig(cache_ttl="5m"))
+    caller.call(task="t", system_blocks=["contrato"], user_content="c",
+                output_model=Demo)
+    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_la_escritura_de_cache_1h_se_factura_al_doble() -> None:
+    """Sin el desglose por TTL, una corrida con cache 1h se subestimaba: la
+    tarifa de la tabla (input × 1.25) es la de 5m; la de 1h es input × 2."""
+    from sas_migrator.llm.costs import usage_cost
+
+    usage_5m = {"input_tokens": 0, "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000}
+    usage_1h = dict(usage_5m, cache_creation={"ephemeral_1h_input_tokens": 1_000_000})
+
+    assert usage_cost("claude-haiku-4-5", usage_5m) == pytest.approx(1.25)
+    assert usage_cost("claude-haiku-4-5", usage_1h) == pytest.approx(2.0)
 
 
 def test_retry_bounded_then_needs_human(monkeypatch) -> None:

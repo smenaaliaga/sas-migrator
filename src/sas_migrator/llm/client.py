@@ -187,9 +187,15 @@ class AnthropicCaller:
         # (≤4). Con uno solo en el último bloque, cambiar el bloque final
         # (contexto del proyecto) invalidaba también el prefijo compartido
         # (contrato + patrones + few-shot). Lo volátil viaja en el user.
+        cache: dict[str, Any] = {"type": "ephemeral"}
+        ttl = getattr(self.config, "cache_ttl", "5m")
+        if ttl and ttl != "5m":
+            # 5m es el default del API: no se manda, para no cambiar la forma
+            # del request de quien no pidió otra cosa.
+            cache["ttl"] = ttl
         blocks: list[dict[str, Any]] = [{"type": "text", "text": b} for b in system_blocks]
         for block in blocks[-self.MAX_CACHE_BREAKPOINTS:]:
-            block["cache_control"] = {"type": "ephemeral"}
+            block["cache_control"] = dict(cache)
         return blocks
 
     TOOL_NAME = "responder"
@@ -470,6 +476,18 @@ class AnthropicCaller:
                         usage, "cache_creation_input_tokens", None
                     ),
                 }
+                # Desglose por TTL (la escritura 1h se factura 2×, la 5m 1.25×):
+                # sin él, el costo de una corrida con cache 1h se subestima.
+                creation = getattr(usage, "cache_creation", None)
+                if creation is not None:
+                    self.last_usage["cache_creation"] = {
+                        "ephemeral_5m_input_tokens": getattr(
+                            creation, "ephemeral_5m_input_tokens", None
+                        ),
+                        "ephemeral_1h_input_tokens": getattr(
+                            creation, "ephemeral_1h_input_tokens", None
+                        ),
+                    }
 
             stop_reason = getattr(response, "stop_reason", None)
             if stop_reason == "refusal":

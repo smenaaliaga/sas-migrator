@@ -75,6 +75,11 @@ llm:
   # entorno — ANTHROPIC_API_KEY / ANTHROPIC_FOUNDRY_API_KEY. Ver .env.example.
   #
   # ── Ajustes finos (defaults del esquema; descomentar solo si hace falta) ──
+  # TTL del prompt cache: 1h (default) | 5m. Con nodos de varios minutos, el
+  # cache de 5m expiraba entre nodos y el prefijo se re-pagaba entero. La
+  # escritura 1h cuesta 2× el input y la lectura 0.1×: amortiza desde la
+  # tercera llamada de la corrida.
+  # cache_ttl: 1h
   # Reintentos por una respuesta mal formada (no valida el esquema).
   # max_validation_retries: 3
   # Reintentos de TRANSPORTE (429, 5xx, 529 Overloaded) con backoff que hace el
