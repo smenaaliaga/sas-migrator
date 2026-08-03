@@ -7,7 +7,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
@@ -168,8 +167,9 @@ def main() -> None:
         profiles.append(profile_file(f))
 
     report_path = out_path / "profile_report.json"
-    with open(report_path, "w", encoding="utf-8") as fout:
-        json.dump(profiles, fout, indent=2, ensure_ascii=False)
+    from sas_migrator.core.utils.fsio import dump_json
+
+    dump_json(report_path, profiles)
     print(f"\nProfile report written to {report_path} ({len(profiles)} files)")
 
 

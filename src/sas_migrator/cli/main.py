@@ -655,7 +655,10 @@ def rewind(
     """
     ws = _resolve_ws(workspace)
     from sas_migrator.core.reset import (
-        EARNED_DIRS, discard_earned, earned_files, earned_label,
+        EARNED_DIRS,
+        discard_earned,
+        earned_files,
+        earned_label,
     )
 
     etiqueta = earned_label(phase)

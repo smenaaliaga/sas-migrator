@@ -60,8 +60,12 @@ class Issue:
     detail: str
 
 
+# Reexport del único load_json del proyecto (fsio) con el contrato que la
+# auditoría espera: acá los artefactos los garantizan los gates previos.
 def load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    from sas_migrator.core.utils.fsio import load_json as _load
+
+    return _load(path, required=True)
 
 
 # Lo que el proyecto declara. Los valores que se pueden LEER del SAS (hosts que

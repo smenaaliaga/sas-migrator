@@ -809,7 +809,7 @@ def _translate_node(
             output_model=NodeTranslation,
             model=model,
         ))
-    return merge_translations(partes), list(zip(trozos, partes))
+    return merge_translations(partes), list(zip(trozos, partes, strict=True))
 
 
 def _macro_params_by_id(plan: dict) -> dict[str, list[str]]:
@@ -1069,7 +1069,7 @@ def _verify_and_revise(
             "revised": revised,
         }
 
-    def _verificar(nt_actual: NodeTranslation, tramos_actuales) -> "object":
+    def _verificar(nt_actual: NodeTranslation, tramos_actuales) -> object:
         if tramos_actuales and len(tramos_actuales) > 1:
             return _verify_tramos(caller, target, tramos_actuales)
         return _verify_once(caller, target, code, nt_actual)

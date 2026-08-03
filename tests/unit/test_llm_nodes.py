@@ -707,7 +707,9 @@ def test_nodo_partido_se_verifica_por_tramos_con_veredicto_agregado() -> None:
         return TranslationVerdict(node_id="N", verdict="approve", confidence="high")
 
     caller = FakeCaller({"verify": verify})
-    v = phases._verify_tramos(caller, {"node_id": "N"}, list(zip(tramos_sas, partes)))
+    v = phases._verify_tramos(
+        caller, {"node_id": "N"}, list(zip(tramos_sas, partes, strict=True))
+    )
 
     assert len(vistos) == 2, "una llamada por tramo"
     assert all(("PROC SQL" in u) != ("DATA b" in u) for u in vistos), \

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-
 # Artefactos GANADOS de cada fase: los que costaron una llamada al LLM y que
 # la fase, al re-ejecutarse, RETOMA en vez de rehacer. Es lo que permite que un
 # Ctrl-C en el nodo 25 de 28 no tire los 24 anteriores — y también la razón de

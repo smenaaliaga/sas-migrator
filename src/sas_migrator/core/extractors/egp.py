@@ -34,6 +34,7 @@ from sas_migrator.core.models.graph import (
 )
 from sas_migrator.core.parser.statements import parse_sas_code
 from sas_migrator.core.parser.tokenizer import mask_comments
+from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import dump_node
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -815,12 +816,13 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
         os.makedirs(out, exist_ok=True)
         os.makedirs(out / "nodes", exist_ok=True)
 
-        # flow_graph.json (without per-node code to keep it manageable)
+        # flow_graph.json (without per-node code to keep it manageable).
+        # Escritores atómicos de fsio: estos tres eran los únicos artefactos
+        # que quedaban fuera de la invariante (temp + os.replace, siempre LF).
         graph_dict = graph.model_dump(mode="json")
         for n in graph_dict["nodes"]:
             n.pop("code", None)
-        with open(out / "flow_graph.json", "w", encoding="utf-8") as f:
-            json.dump(graph_dict, f, indent=2, ensure_ascii=False)
+        dump_json(out / "flow_graph.json", graph_dict)
 
         # flow_summary.json — inventario de Process Flows (un flujo = un notebook candidato).
         # Una re-extracción NO debe borrar las descripciones de negocio que el
@@ -829,8 +831,7 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
         summary_dict = _merge_flow_descriptions(
             flow_summary.model_dump(mode="json"), out / "flow_summary.json"
         )
-        with open(out / "flow_summary.json", "w", encoding="utf-8") as f:
-            json.dump(summary_dict, f, indent=2, ensure_ascii=False)
+        dump_json(out / "flow_summary.json", summary_dict)
 
         # Individual node files (with code). Igual que arriba: la extracción es
         # la fuente de verdad de la topología y el código, pero NO puede pisar
@@ -841,7 +842,6 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
             dump_node(node_path, node_dict)
 
         # extraction_residue.json — cuadratura .egp ↔ nodos (gate de Fase 2)
-        with open(out / "extraction_residue.json", "w", encoding="utf-8") as f:
-            json.dump(residue.model_dump(mode="json"), f, indent=2, ensure_ascii=False)
+        dump_json(out / "extraction_residue.json", residue.model_dump(mode="json"))
 
     return graph

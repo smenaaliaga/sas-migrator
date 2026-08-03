@@ -36,7 +36,10 @@ from sas_migrator.core.utils.node_io import decode_node_code
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-FILE_EXTENSIONS = {"XLSX", "XLS", "XLSB", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
+# Una sola fuente: dos copias de esta lista ya habían empezado a divergir en
+# otros pares de módulos (.xlsb entró a una y no a la otra).
+from sas_migrator.core.analysis.analyze import FILE_EXTENSIONS  # noqa: E402
+
 WRITE_PATTERNS = re.compile(
     r"\b(?:CREATE\s+TABLE|INSERT\s+INTO|DELETE\s+FROM|UPDATE|APPEND\s+BASE\s*=|DATA)\s+([A-Z][A-Z0-9_]{1,7})\.([A-Z0-9_]+)\b",
     re.I,

@@ -10,7 +10,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sas_migrator.core.profiling import EXCEL_SUFFIXES, PROFILABLE_SUFFIXES, data_files, profile_file
+from sas_migrator.core.profiling import (
+    EXCEL_SUFFIXES,
+    PROFILABLE_SUFFIXES,
+    data_files,
+    profile_file,
+)
 
 
 def _touch(*paths: Path) -> None:
