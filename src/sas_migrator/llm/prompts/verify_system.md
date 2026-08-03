@@ -34,3 +34,32 @@ Devuelve un `TranslationVerdict`.
 Si la traducción es correcta, `approve` con `issues: []`. La `confidence` es
 tu confianza en la CORRECCIÓN de la traducción: high = la revisaste completa y
 cierra; low = el nodo es demasiado grande/ambiguo para asegurarlo.
+
+## Ejemplos (formato exacto del output)
+
+**Approve con matiz** — SAS: `data alto; set work.ventas; where monto > 1000;
+run;` · Traducción: `alto = ventas[ventas["monto"] > 1000].copy()` con el
+warning "se asume monto numérico".
+
+```json
+{"node_id": "ej-1", "verdict": "approve", "issues": [], "confidence": "high"}
+```
+
+El warning declarado NO es motivo de revise (declarar un supuesto razonable es
+el comportamiento correcto) y el filtro booleano de pandas es la equivalencia
+válida del WHERE. Un revise acá dispararía una re-traducción cara para nada.
+
+**Revise accionable** — SAS: `proc sql; create table res as select region,
+sum(monto) as total from work.ventas where periodo = &periodo group by
+region; quit;` · Traducción:
+`res = ventas.groupby("region", as_index=False).agg(total=("monto", "sum"))`
+
+```json
+{"node_id": "ej-2", "verdict": "revise",
+ "issues": [{"kind": "missing_logic",
+   "detail": "el `where periodo = &periodo` del SAS no aparece en el Python: el groupby agrega TODOS los periodos. Falta `ventas[ventas['periodo'] == periodo]` antes de agrupar."}],
+ "confidence": "high"}
+```
+
+La cita nombra ambos lados y dice el cambio concreto — un revise sin cita ni
+remedio no le sirve al traductor que va a corregir.
