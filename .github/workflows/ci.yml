@@ -20,4 +20,6 @@ jobs:
       - name: Lint
         run: python -m ruff check src/ tests/
       - name: Tests
-        run: python -m pytest tests/ -q --basetemp=.pytest_tmp
+        # Umbral de cobertura apenas debajo del real (90% al fijarlo): solo
+        # bloquea REGRESIONES — se sube cuando la cobertura sube, no al revés.
+        run: python -m pytest tests/ -q --basetemp=.pytest_tmp --cov=sas_migrator --cov-fail-under=88
