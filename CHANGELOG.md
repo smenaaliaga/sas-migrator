@@ -10,6 +10,8 @@ internos viven en los commits y las decisiones en `docs/adr/`.
 
 ## [Unreleased]
 
+## [2.0.0a3] - 2026-08-03
+
 ### Added
 - `sas-migrator decisions` muestra en una pantalla todo lo ya decidido: alcance, lotes, prefijos resueltos, conexiones de BD y API, macro params, logging, mejoras M-xxx y si el plan está aprobado. `status` muestra la tarjeta PENDIENTE; lo decidido solo se consolidaba en DECISIONS.md, que recién existe en la fase 8.
 - `sas-migrator answers-template` genera el esqueleto del `--answers-file` para el workspace actual, con cada tarjeta, sus preguntas, las opciones como comentario y el default recomendado como valor. El formato vivía solo en un docstring y los `card_id`/`question_id` había que descubrirlos corriendo la entrevista. Las tarjetas no listadas caen al camino recomendado, así que el guion sirve aunque el análisis no haya corrido todavía.
