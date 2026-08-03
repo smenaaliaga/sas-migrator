@@ -62,6 +62,14 @@ MAX_TRANSLATION_RETRIES = 2
 # Ahí sí se recorta, pero el recorte se anuncia dentro del prompt.
 ANALYSIS_EXCERPT_CHARS = 20_000
 
+# Techo del prompt de análisis de un PFD ENTERO. El extracto por nodo solo
+# acotaba cada nodo: un Process Flow de 30 nodos grandes armaba un user de
+# ~600 KB sin que nada lo mirara. Si el total excede este techo, el extracto
+# por nodo se reduce en partes iguales — con piso, porque debajo de él ya no
+# queda código que analizar; el reparto se anuncia en el prompt.
+ANALYSIS_TOTAL_CHARS = 200_000
+ANALYSIS_EXCERPT_MIN = 2_000
+
 
 def _load_json(path: Path):
     # required=True: acá los artefactos los garantizan los gates previos — un
@@ -281,12 +289,23 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
         pfd_nodes = by_pfd[pfd_id]
         expected_ids = [str(n["id"]) for n in pfd_nodes]
         head = prompt_builder.header_line({"pfd_id": pfd_id, "node_ids": expected_ids})
+        # Cap del PFD entero: N nodos × extracto no puede pasar el techo total.
+        limite = ANALYSIS_EXCERPT_CHARS
+        aviso_reparto = ""
+        if limite * len(pfd_nodes) > ANALYSIS_TOTAL_CHARS:
+            limite = max(ANALYSIS_EXCERPT_MIN, ANALYSIS_TOTAL_CHARS // len(pfd_nodes))
+            aviso_reparto = (
+                f"\n⚠ PFD grande ({len(pfd_nodes)} nodos): el extracto por nodo "
+                f"se acotó a {limite} caracteres para que el flujo entero entre "
+                "en un prompt. Los recortes se anuncian dentro de cada nodo.\n"
+            )
         body = "\n\n".join(
             f"### {n['id']} — {n.get('label', '')} ({n.get('node_type', '?')})\n"
             "```sas\n"
-            f"{_node_excerpt(state_dir, str(n['id']), ANALYSIS_EXCERPT_CHARS)}\n```"
+            f"{_node_excerpt(state_dir, str(n['id']), limite)}\n```"
             for n in pfd_nodes
         )
+        body = aviso_reparto + body
         try:
             out = caller.call(
                 task="analysis_reviews",

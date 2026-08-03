@@ -156,6 +156,36 @@ def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     assert "nodos)" in err
 
 
+def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path, monkeypatch) -> None:
+    """El extracto por nodo solo acotaba cada nodo: un PFD de 30 nodos grandes
+    armaba un user de ~600 KB sin que nada mirara el total. Si N × extracto
+    excede el techo del PFD, el extracto se reparte en partes iguales (con
+    piso) y el reparto se anuncia dentro del prompt."""
+    from sas_migrator.core.utils.node_io import dump_node, load_node
+
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    for path in (state / "nodes").glob("*.json"):
+        node = load_node(path, required=True)
+        node["code"] = "PROC SQL;\n" + ("  SELECT 1;\n" * 3000) + "QUIT;\n"
+        dump_node(path, node)
+    monkeypatch.setattr(phases, "ANALYSIS_TOTAL_CHARS", 8_000)
+    monkeypatch.setattr(phases, "ANALYSIS_EXCERPT_MIN", 1_000)
+
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+
+    users = [c["user_content"] for c in caller.calls if c["task"] == "analysis_reviews"]
+    assert users
+    for user in users:
+        assert "se acotó a" in user, "el reparto se anuncia en el prompt"
+        assert "EXTRACTO" in user, "cada nodo declara su recorte"
+        assert len(user) < 20_000, "menos que UN nodo entero: el techo total manda"
+
+
 def test_analisis_en_paralelo_da_el_mismo_resultado(ws: Path) -> None:
     """max_workers>1 es una optimización, no un cambio de conducta."""
     state = ws / "state"
