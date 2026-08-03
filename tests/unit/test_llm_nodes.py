@@ -474,6 +474,37 @@ def test_stale_bad_translation_on_disk_is_retranslated(ws: Path) -> None:
     assert regenerada["cells"], "el .json vacÃ­o se reemplazÃ³ por una traducciÃ³n real"
 
 
+def test_una_traduccion_que_pisa_un_parametro_se_retraduce_sola(ws: Path) -> None:
+    """El caso real: el plan no declaraba `&Year` (venía de una evidencia
+    recortada), el traductor puso `Year = 2024` y esa traducción quedó cacheada
+    como buena. Arreglado el plan, la vieja tiene que caerse sola: el chequeo
+    corre contra el plan VIGENTE, así que no hay que borrar nada a mano."""
+    state = ws / "state"
+    plan_path = state / "translation_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    for t in plan["targets"]:
+        if t["node_id"] == "CodeTask-2":
+            t["macro_params"] = ["ANIO"]
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+    trans_dir = state / "translations"
+    shutil.rmtree(trans_dir, ignore_errors=True)
+    trans_dir.mkdir(parents=True)
+    (trans_dir / "CodeTask-2.json").write_text(
+        json.dumps({
+            "node_id": "CodeTask-2", "node_label": "viejo", "strategy": "pandas",
+            "cells": ["ANIO = 2024  # parámetro\ndf = leer(ANIO)\n"],
+        }),
+        encoding="utf-8",
+    )
+
+    runtime.set_caller(FakeCaller({"translation": _translation_fake, "verify": _verify_fake}))
+    phases.run_translation(state, ws / "output", ws)
+
+    regenerada = json.loads((trans_dir / "CodeTask-2.json").read_text(encoding="utf-8"))
+    assert not any("ANIO = 2024" in c for c in regenerada["cells"])
+
+
 def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: Path) -> None:
     """El segundo par de ojos: revise → UNA re-traducción con los issues como
     nota → re-verificación. Todo queda en state/translation_review.json."""

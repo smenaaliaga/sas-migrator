@@ -33,6 +33,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sas_migrator.core import macro_params
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import load_node, work_inputs
 
@@ -119,17 +120,12 @@ def effective_placement(node_meta: dict, overrides: dict[str, str]) -> str | Non
     return overrides.get(nid) or node_meta.get("placement")
 
 
-# Fragmentos que delatan una macro var con credenciales. Estas NUNCA suben a
-# la celda de parámetros: el notebook se commitea y se comparte, así que su
-# destino es os.environ (misma regla que ya aplica el traductor y que el
-# scanner de secretos exige en el ensamblado).
-_CREDENTIAL_HINTS = ("user", "pass", "pwd", "uid", "token", "secret", "key", "cred", "auth")
-
-
-def is_credential_macro(variable: str) -> bool:
-    """¿La macro var parece una credencial? Ante la duda, sí."""
-    name = variable.strip().lstrip("&").lower()
-    return any(hint in name for hint in _CREDENTIAL_HINTS)
+# Qué macro vars suben a la celda de parámetros y con qué valor: la regla vive
+# en `core.macro_params` porque la comparten el planner, el `doctor` y la
+# entrevista B4, y tres copias son tres respuestas que pueden divergir. Se
+# re-exporta con el nombre histórico: lo importan por acá desde antes.
+is_credential_macro = macro_params.is_credential_macro
+declared_macro_values = macro_params.declared_values
 
 
 def choose_strategy(placement: str | None) -> str:
@@ -254,17 +250,14 @@ def build(state: Path) -> dict:
     # Variables macro por nodo: en SAS se resuelven fuera del .egp (autoexec,
     # prompts de EG, sesión). En Python no hay equivalente, así que suben a una
     # celda de parámetros del notebook en vez de quedar como literales pegados.
-    # Valores declarados por el proyecto (el .egp no los tiene: venían del
-    # entorno SAS). Las credenciales se filtran incluso si alguien las declaró
-    # acá por error — este archivo se commitea.
+    # Los valores salen de las dos fuentes que hay —`run.macro_params` y lo que
+    # el usuario dictó en la entrevista B4—, con la entrevista arriba: es lo
+    # último que dijo. Las credenciales se filtran incluso si alguien las
+    # declaró por error, que los dos archivos se commitean.
     from sas_migrator.core.config import load_project_config
 
     cfg = load_project_config(state.parent)
-    macro_param_values = {
-        str(k): v
-        for k, v in cfg.run.macro_params.items()
-        if not is_credential_macro(str(k))
-    }
+    macro_param_values = declared_macro_values(state, cfg.run.macro_params)
 
     # Logging por celda: decisión de la entrevista B5b (cell_logging.yaml).
     # Fallback a config solo para states legados sin el artefacto; el flujo
@@ -276,16 +269,6 @@ def build(state: Path) -> dict:
         )
     )
 
-    node_macro_params: dict[str, list[str]] = {}
-    for entry in as_list(load_artifact(state / "analysis_evidence.json"), "macro_variables"):
-        if not isinstance(entry, dict):
-            continue
-        var = str(entry.get("variable", "")).strip()
-        if not var or is_credential_macro(var):
-            continue  # las credenciales van a os.environ, nunca a un parámetro
-        for nid in entry.get("node_ids", []):
-            node_macro_params.setdefault(str(nid), []).append(var)
-
     # ── assemble targets, grouped by in-scope flow ──────────────────────────
     flows = as_list(flow_summary, "flows")
     targets: list[dict] = []
@@ -293,6 +276,14 @@ def build(state: Path) -> dict:
     nb_index = 0
     placement_overrides = load_placement_overrides(state)
     ambiguous_nodes: list[str] = []
+    # Macro vars que van a quedar en `None` en la celda de parámetros: nadie
+    # declaró su valor. Se juntan al armar los targets porque es ahí donde se
+    # sabe qué nodos entran de verdad al plan. Van por grafía normalizada: el
+    # `.egp` escribía `&MES` y `&Mes`, y como el ensamblador busca el valor sin
+    # distinguir mayúsculas, declarar uno resuelve los dos — contarlos por
+    # separado daría un supuesto más que el que anuncia el cierre.
+    declared_lower = {str(k).lower() for k in macro_param_values}
+    pending_macro: dict[str, str] = {}
 
     def make_target(nid: str, pfd_id: str, pfd_label: str, notebook_path: str) -> dict:
         meta = idx.get(nid, {})
@@ -303,7 +294,7 @@ def build(state: Path) -> dict:
         # output_tables: salidas calificadas no-WORK del nodo (vista v2) —
         # son las tablas que la cascada de validación compara contra
         # referencias SAS.
-        node_doc = load_artifact(state / "nodes" / f"{nid}.json") or {}
+        node_doc = load_node(state / "nodes" / f"{nid}.json") or {}
         output_tables = sorted({
             str(o) for o in node_doc.get("outputs", [])
             if "." in str(o) and not str(o).upper().startswith("WORK.")
@@ -314,6 +305,25 @@ def build(state: Path) -> dict:
         # nombres declarados comparaban contra un conjunto vacío.
         input_datasets = sorted({str(i) for i in node_doc.get("inputs", [])})
         output_datasets = sorted({str(o) for o in node_doc.get("outputs", [])})
+        # Macro vars del código de ESTE nodo. Antes salían de
+        # `analysis_evidence.json`, que es un recorte para leer (top 20
+        # variables, 20 nodos de muestra): en un proyecto real `&Year` lo usan
+        # 95 nodos y la muestra nombraba 20, así que 75 targets quedaban con
+        # `macro_params: []` y `&Analista` no figuraba en ninguno. El traductor
+        # recibía "este nodo no tiene parámetros" y resolvía el `&Year` como
+        # podía —`Year = 2024`, `Year = YEAR`—, hasta que el chequeo de nombres
+        # tiraba el nodo por undefined_name. Las credenciales quedan afuera:
+        # su destino es os.environ, nunca la celda de parámetros.
+        # Las que el propio nodo declara con `%LET` quedan afuera: su valor
+        # está en el código, no en el entorno. Subirlas a la celda de
+        # parámetros le pediría al proyecto un dato que el .egp ya tiene, y el
+        # traductor —que sí las tiene que asignar— chocaría con el chequeo de
+        # parámetros pisados.
+        codigo = node_doc.get("code", "")
+        node_macro_params = sorted(macro_params.macro_params_of_code(codigo))
+        for v in node_macro_params:
+            if v.lower() not in declared_lower:
+                pending_macro.setdefault(v.lower(), v)
         return {
             "node_id": nid,
             "node_label": meta.get("label", ""),
@@ -333,7 +343,7 @@ def build(state: Path) -> dict:
             "approved_improvements": node_improvements.get(nid, []),
             "preprocess_steps": node_preprocess.get(nid, []),
             "dependencies": deps,
-            "macro_params": sorted(set(node_macro_params.get(nid, []))),
+            "macro_params": node_macro_params,
             # Opciones del PROC IMPORT leídas por el parser (hoja, rango,
             # formato): el traductor no las adivina del SAS crudo.
             "file_imports": meta.get("file_imports", []),
@@ -396,6 +406,14 @@ def build(state: Path) -> dict:
     for nid in ambiguous_nodes:
         assumptions.append(
             f"placement ambiguous sin resolver en {nid} → strategy pandas (supuesto visible; revisar B4b)"
+        )
+    # Una línea por macro var sin valor, no una que diga "hay macro vars": el
+    # plan prometía "supuestos visibles" y no traía ninguno, mientras cada una
+    # de estas es un `= None` distinto que aborta el notebook al ejecutarlo.
+    for var in sorted(pending_macro.values(), key=str.lower):
+        assumptions.append(
+            f"&{var} sin valor declarado → la celda 'parameters' lo deja en None "
+            "(declararlo en project_config.yaml → run.macro_params o en la entrevista B4)"
         )
     if flow_graph is None:
         assumptions.append("flow_graph.json ausente: 'dependencies' quedó vacío (correr build_indexes/extractor).")

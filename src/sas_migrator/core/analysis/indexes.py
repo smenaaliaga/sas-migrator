@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sas_migrator.core.http_evidence import build_http_evidence
-from sas_migrator.core.parser.statements import resolve_db_engines
+from sas_migrator.core.parser.statements import resolve_db_engines, sql_table_qualifiers
 from sas_migrator.core.parser.tokenizer import mask_comments, mask_noncode
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import decode_node_code
@@ -37,9 +37,6 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 FILE_EXTENSIONS = {"XLSX", "XLS", "XLSB", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
-SQL_KEYWORDS = {"ON", "WHERE", "GROUP", "ORDER", "LEFT", "RIGHT", "INNER",
-                "OUTER", "FULL", "JOIN", "AS", "USING"}
-
 WRITE_PATTERNS = re.compile(
     r"\b(?:CREATE\s+TABLE|INSERT\s+INTO|DELETE\s+FROM|UPDATE|APPEND\s+BASE\s*=|DATA)\s+([A-Z][A-Z0-9_]{1,7})\.([A-Z0-9_]+)\b",
     re.I,
@@ -88,11 +85,7 @@ def topo_order(node_ids: list[str], edges: list[dict]) -> dict[str, int]:
 
 
 def sql_aliases(code_upper: str) -> set[str]:
-    aliases = set()
-    for m in re.finditer(r"\b(?:FROM|JOIN)\s+[\w.&]+\s+(?:AS\s+)?([A-Z][A-Z0-9_]{0,7})\b", code_upper):
-        if m.group(1) not in SQL_KEYWORDS:
-            aliases.add(m.group(1))
-    return aliases
+    return sql_table_qualifiers(code_upper)
 
 
 def declared_libnames(code_upper: str, db_engines: frozenset[str]) -> dict[str, str]:
@@ -143,7 +136,17 @@ def build(state_dir: Path | str) -> None:
     db_engines = resolve_db_engines(state.resolve().parent)
 
     flow_graph = json.loads((state / "flow_graph.json").read_text(encoding="utf-8"))
-    order = topo_order([n["id"] for n in nodes], flow_graph.get("edges", []))
+    # El desempate del orden topológico es el orden del .egp. `load_nodes` lee
+    # el directorio alfabéticamente —CodeTask-6FS3… antes que CodeTask-EOvY…—,
+    # que no significa nada; flow_graph.json conserva el orden en que EG lista
+    # los nodos dentro de cada flujo, que es el que el usuario ve y el que
+    # termina fijando el orden de las celdas del notebook.
+    graph_pos = {str(n.get("id")): i for i, n in enumerate(flow_graph.get("nodes", []))}
+    ids = sorted(
+        (n["id"] for n in nodes),
+        key=lambda nid: (graph_pos.get(nid, len(graph_pos)), nid),
+    )
+    order = topo_order(ids, flow_graph.get("edges", []))
     now = datetime.now(UTC).isoformat()
 
     # Librerías declaradas en el inventario de flujos (señal adicional a LIBNAME)
@@ -277,7 +280,7 @@ def build(state_dir: Path | str) -> None:
             "los comentarios (/* */ y * ... ;) se ignoran: su prosa no declara librefs ni tablas",
             "el contenido de los strings se ignora: una ruta o un hostname citado no declara un libref",
             "en contrapartida, un LIBREF.TABLA que solo exista dentro de código generado (CALL EXECUTE, %STR) no se detecta",
-            "se excluyen WORK, aliases SQL declarados en FROM/JOIN, formatos numéricos y extensiones de archivo",
+            "se excluyen WORK, formatos numéricos, extensiones de archivo y los calificadores que no son librefs: aliases de FROM/JOIN (incluida la lista por comas del join implícito) y nombres de tabla del propio nodo",
             "unverified_prefixes: prefijos sin LIBNAME y con poca evidencia — confirmar con el usuario en el bloque B4b",
         ],
     }

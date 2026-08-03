@@ -103,11 +103,11 @@ def test_snapshot_phase4_scope_queries(queries_state, snapshot) -> None:
 
 
 def test_blocks_without_evidence_do_not_ask(synthetic_state) -> None:
-    """UX lean: sin evidencia no hay tarjeta (mapping/preprocessing/ambigüedades
+    """UX lean: sin evidencia no hay tarjeta (mapping/preprocessing/parámetros
     no aplican al sintético sin archivos de datos ni macro vars)."""
     assert post_analysis.build_mapping_card(synthetic_state) is None
     assert post_analysis.build_preprocessing_card(synthetic_state) is None
-    assert post_analysis.build_ambiguities_card(synthetic_state) is None
+    assert post_analysis.build_macro_params_card(synthetic_state) is None
     assert post_analysis.build_db_mapping_card(synthetic_state) is None
 
 

@@ -106,6 +106,84 @@ _FILE_AS_TARGET = re.compile(r"create\s+table\s*['\"]", re.IGNORECASE)
 # Palabras que siguen a FROM/JOIN pero no son datasets.
 _SQL_STOPWORDS = {"connection", "select", "where", "on", "as", "dual"}
 
+# ── Aliases de tabla en la cláusula FROM/JOIN ────────────────────────────────
+# El alias no siempre viene pegado a la palabra FROM: el Query Builder de EG
+# escribe el join implícito como una lista separada por comas —
+# `FROM GOBGENER.EJECUCION t1, GOBGENER.CR18_T_SCN_2 t3, GOBGENER.CR18_APERTURA t2`
+# — y ahí solo `t1` sigue a FROM. Leer la cláusula entera y partirla por comas
+# recupera `t2` y `t3`; si no, `t2.ACTIVIDAD` se lee como LIBREF.TABLA y la
+# entrevista termina preguntando por una base de datos llamada T2.
+_FROM_CLAUSE = re.compile(
+    r"\b(?:FROM|JOIN)\b(.*?)"
+    r"(?=\b(?:WHERE|GROUP|ORDER|HAVING|ON|USING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|"
+    r"NATURAL|UNION|EXCEPT|INTERSECT|SELECT|CREATE|INSERT|UPDATE|DELETE|"
+    r"QUIT|RUN|PROC|DATA)\b|;|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALIAS_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,7}")
+# Palabras que pueden quedar en la posición del alias sin serlo. Los stopwords
+# de FROM/JOIN más las de la SQL pass-through (`FROM CONNECTION TO ORACLE`).
+_ALIAS_STOPWORDS = _SQL_STOPWORDS | {
+    "to", "group", "order", "having", "using", "inner", "outer", "left",
+    "right", "full", "cross", "join", "union", "distinct",
+}
+
+
+def sql_table_aliases(code: str) -> set[str]:
+    """Aliases de tabla declarados en FROM/JOIN, en MAYÚSCULAS.
+
+    Espera el código ya enmascarado (``mask_noncode``): un FROM citado dentro
+    de un string no declara nada.
+    """
+    aliases: set[str] = set()
+    for clause in _FROM_CLAUSE.finditer(code):
+        for item in clause.group(1).split(","):
+            parts = _DS_OPTS.sub(" ", item).split()
+            if len(parts) < 2:
+                continue
+            if parts[1].lower() == "as":
+                candidate = parts[2] if len(parts) > 2 else ""
+            else:
+                candidate = parts[1]
+            if _ALIAS_TOKEN.fullmatch(candidate) and candidate.lower() not in _ALIAS_STOPWORDS:
+                aliases.add(candidate.upper())
+    return aliases
+
+
+# Tablas nombradas por el nodo. Sin alias, SAS deja calificar una columna con el
+# NOMBRE de la tabla — `DELETE FROM EST_M WHERE EXISTS(SELECT 1 FROM ... WHERE
+# C_CUENTA = EST_M.C_CUENTA)` — y ese `EST_M.` no es un libref: es la misma tabla
+# WORK que el nodo acaba de crear.
+_TABLE_HEADS = re.compile(
+    r"\b(?:CREATE\s+(?:TABLE|VIEW)|DELETE\s+FROM|INSERT\s+INTO|UPDATE|APPEND\s+BASE\s*=|"
+    r"DATA|SET|MERGE|OUT\s*=|DATA\s*=)\s+([A-Za-z_][\w.&]*)",
+    re.IGNORECASE,
+)
+
+
+def sql_table_qualifiers(code: str) -> set[str]:
+    """Todo lo que puede preceder a un punto sin ser un libref: aliases de
+    FROM/JOIN y nombres de tabla del propio nodo, en MAYÚSCULAS.
+
+    Espera el código ya enmascarado (``mask_noncode``).
+    """
+    names: set[str] = set()
+    for clause in _FROM_CLAUSE.finditer(code):
+        for item in clause.group(1).split(","):
+            parts = _DS_OPTS.sub(" ", item).split()
+            if parts:
+                names.add(parts[0])
+    names.update(m.group(1) for m in _TABLE_HEADS.finditer(code))
+
+    qualifiers = sql_table_aliases(code)
+    for name in names:
+        table = name.rsplit(".", 1)[-1]          # el libref no califica columnas
+        # El tope de 8 caracteres de _ALIAS_TOKEN es el mismo de un libref: un
+        # nombre más largo no se confunde con uno, no hace falta filtrarlo.
+        if _ALIAS_TOKEN.fullmatch(table) and table.lower() not in _ALIAS_STOPWORDS:
+            qualifiers.add(table.upper())
+    return qualifiers
+
 # Opciones de PROC IMPORT que cambian cómo se lee el archivo. El resto
 # (SERVER_NAME=, SERVERUSER=, SERVERPASS= del bridge PC Files Server) no se
 # traduce: en Python el archivo se lee por su ruta, sin servidor intermedio.

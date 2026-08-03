@@ -26,10 +26,16 @@ FREE_TEXT_HINT = "  (texto libre vale como contrapropuesta; en las listas, eleg�
 FREE_TEXT_NOTE_HINT = (
     "  (elegí por número; el texto libre queda como nota y no reemplaza la elección)"
 )
+# Y el aviso de la tarjeta sin una sola lista: ahí "elegí por número" nombra
+# algo que no está en pantalla, y lo que se escribe es la respuesta entera
+# (B4 pide el valor de cada macro var, no una opción).
+FREE_TEXT_ONLY_HINT = "  (lo que escribas es la respuesta; Enter toma el default)"
 
 
 def free_text_hint(card: CardDict) -> str:
     """Qué promete la tarjeta sobre el texto libre — nota o respuesta."""
+    if not any(q.get("options") for q in card.get("questions", [])):
+        return FREE_TEXT_ONLY_HINT
     return FREE_TEXT_HINT if card.get("free_text_answers") else FREE_TEXT_NOTE_HINT
 
 # Ancho de la regla y de los enunciados. Un enunciado de 200 caracteres en una

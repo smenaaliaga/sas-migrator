@@ -256,6 +256,38 @@ def test_db_librefs_ignora_el_contenido_de_los_strings():
     assert refs == {"GG.SALIDA"}
 
 
+def test_alias_de_join_implicito_no_es_libref():
+    """El Query Builder de EG escribe el join como lista por comas: solo el
+    primer alias sigue a FROM. Leyendo únicamente ese, `t2.ACTIVIDAD` pasaba por
+    LIBREF.TABLA y B4b preguntaba por una base de datos llamada T2."""
+    code = """
+    PROC SQL;
+    CREATE TABLE GOBGENER.SALIDA AS
+    SELECT t1.C_PARTIDA, t2.ACTIVIDAD, t3.C_SCN
+    FROM GOBGENER.EJECUCION t1, GOBGENER.CR18_T_SCN_2 t3, GOBGENER.CR18_APERTURA t2
+    WHERE t3.ENTIDAD = t2.ENTIDAD AND t1.C_PARTIDA = t3.C_PARTIDA;
+    QUIT;
+    """
+    refs = ga.db_librefs_in_code(code)
+    assert refs == {"GOBGENER.SALIDA", "GOBGENER.EJECUCION",
+                    "GOBGENER.CR18_T_SCN_2", "GOBGENER.CR18_APERTURA"}
+
+
+def test_nombre_de_tabla_como_calificador_no_es_libref():
+    """Sin alias, SAS deja calificar la columna con el NOMBRE de la tabla. Ese
+    `EST_M.` es la tabla WORK que el propio nodo creó, no un libref."""
+    code = """
+    PROC SQL; CREATE TABLE EST_M AS SELECT * FROM GOBGENER.EST_EXP_MM;
+    DELETE FROM EST_M
+    WHERE EXISTS(SELECT 1 FROM GOBGENER.EST_EXP_MIXTAS_M
+                 WHERE (C_CUENTA = EST_M.C_CUENTA AND ENTIDAD = EST_M.ENTIDAD));
+    QUIT;
+    """
+    refs = ga.db_librefs_in_code(code)
+    assert not any(r.startswith("EST_M.") for r in refs)
+    assert "GOBGENER.EST_EXP_MIXTAS_M" in refs
+
+
 def test_las_dos_implementaciones_de_librefs_coinciden():
     """`indexes.qualified_refs` y `analyze.db_librefs_in_code` responden la misma
     pregunta; dos respuestas distintas dejan al analista y al entrevistador con

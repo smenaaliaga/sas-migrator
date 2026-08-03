@@ -89,6 +89,45 @@ def test_sync_reconstruye_cuando_cambian_las_exclusiones(tmp_path: Path) -> None
     assert plan["user_approved"] is False
 
 
+def test_las_macro_vars_salen_del_codigo_del_nodo_no_de_la_evidencia(
+    tmp_path: Path,
+) -> None:
+    """`analysis_evidence.json` es un recorte para leer: las 20 macro vars más
+    frecuentes, con 20 nodos de muestra cada una. Derivar de ahí qué parámetros
+    tiene un nodo dejaba `macro_params: []` en 75 de los 95 nodos que usaban
+    `&Year`, y `&Analista` no figuraba en ninguno: el traductor recibía "este
+    nodo no tiene parámetros" y resolvía el `&Year` como podía."""
+    from sas_migrator.core.utils.node_io import dump_node
+
+    ids = [f"N{i:02d}" for i in range(25)]
+    state = _state(tmp_path, ids)
+    (state / "nodes").mkdir()
+    for nid in ids:
+        dump_node(state / "nodes" / f"{nid}.json", {"id": nid, "code": "WHERE ANIO=&Year;"})
+    dump_node(state / "nodes" / f"{ids[-1]}.json", {
+        "id": ids[-1],
+        # La credencial se detecta pero NO es un parámetro: va a os.environ.
+        "code": 'WHERE ANIO=&Year AND A="&Analista"; SERVERPASS="&Password_PASSWORD";',
+    })
+    # La evidencia nombra tres nodos de los 25: si el planner la leyera, los
+    # otros 22 quedarían sin parámetros.
+    (state / "analysis_evidence.json").write_text(
+        json.dumps({"macro_variables": [
+            {"variable": "Year", "node_count": 25, "node_ids_sample": ids[:3]}
+        ]}),
+        encoding="utf-8",
+    )
+
+    planning.sync(state)
+    targets = {t["node_id"]: t for t in load_json(state / "translation_plan.json")["targets"]}
+
+    assert [t["macro_params"] for t in targets.values()].count(["Year"]) == 24
+    assert targets[ids[-1]]["macro_params"] == ["Analista", "Year"]
+    assert not any(
+        "Password" in v for t in targets.values() for v in t["macro_params"]
+    ), "una credencial nunca sube a la celda de parámetros"
+
+
 def test_el_plan_reconstruido_pasa_el_gate_5(tmp_path: Path) -> None:
     """Cierre del bug: con el plan viejo el gate 5 reporta nodos "fuera del
     alcance"; con el plan sincronizado, no."""

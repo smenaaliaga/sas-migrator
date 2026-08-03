@@ -28,7 +28,11 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
-from sas_migrator.core.parser.statements import DEFAULT_DB_ENGINES, resolve_db_engines
+from sas_migrator.core.parser.statements import (
+    DEFAULT_DB_ENGINES,
+    resolve_db_engines,
+    sql_table_qualifiers,
+)
 from sas_migrator.core.parser.tokenizer import mask_comments, mask_noncode
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import decode_node_code, dump_node
@@ -98,6 +102,30 @@ def code_only(node: dict) -> str:
     return _code_only(node.get("code", ""))
 
 
+def macro_vars_in_code(code: str) -> set[str]:
+    """Macro variables (``&Year``) que el código referencia.
+
+    Sobre la vista VISIBLE y no sobre ``code_only``: en SAS un string con
+    comillas dobles resuelve macro vars (``"&Password_PASSWORD"``), y perder
+    una la convierte en literal en la celda de parámetros.
+
+    Vive acá y la usan el análisis, el planner y el preflight: cada uno tenía
+    que contestar "¿qué macro vars usa este nodo?" y una segunda copia de la
+    regex es una respuesta que puede divergir de la primera.
+    """
+    return set(re.findall(r"&(\w+)", _visible(code)))
+
+
+def macro_vars_declared_in_code(code: str) -> set[str]:
+    """Macro variables que el propio código declara con ``%LET``.
+
+    No son parámetros del notebook: su valor está en el nodo y se traduce a una
+    asignación Python. Pedírselas al proyecto en ``run.macro_params`` sería
+    pedir un dato que el .egp ya tiene.
+    """
+    return set(re.findall(r"%let\s+(\w+)\s*=", _visible(code), re.IGNORECASE))
+
+
 def sink_node_ids(nodes: dict, flow_graph: dict) -> set[str]:
     """Nodos sumidero del DAG: nadie consume sus salidas."""
     with_outgoing = {e.get("source") for e in flow_graph.get("edges", []) if e.get("source")}
@@ -105,17 +133,9 @@ def sink_node_ids(nodes: dict, flow_graph: dict) -> set[str]:
 
 
 def sql_aliases_in_code(code: str) -> set[str]:
-    """Aliases declarados en FROM/JOIN (ej: `FROM tabla t1`, `JOIN x AS t2`)."""
-    aliases = set()
-    for m in re.finditer(
-        r"\b(?:FROM|JOIN)\s+[\w.&]+\s+(?:AS\s+)?([A-Z][A-Z0-9_]{0,7})\b",
-        code.upper(),
-    ):
-        alias = m.group(1)
-        if alias not in ("ON", "WHERE", "GROUP", "ORDER", "LEFT", "RIGHT",
-                         "INNER", "OUTER", "FULL", "JOIN", "AS", "USING"):
-            aliases.add(alias)
-    return aliases
+    """Calificadores que no son librefs: aliases de FROM/JOIN (incluidos los de
+    la lista por comas del join implícito) y nombres de tabla del propio nodo."""
+    return sql_table_qualifiers(code)
 
 
 def db_librefs_in_code(code: str) -> set[str]:
@@ -460,15 +480,21 @@ def find_repeated_expressions(nodes: dict, min_nodes: int = 5) -> list[dict]:
 def build_evidence(nodes: dict, all_smells: list[dict],
                    magic_numbers: dict[str, list[str]],
                    db_engines: frozenset[str] | None = None) -> dict:
-    # Macro variables por frecuencia. `visible_code` y NO `code_only`: en SAS
-    # un string con comillas dobles resuelve macro vars ("&Password_PASSWORD"),
-    # y perder una la convierte en literal en la celda de parámetros.
+    # Macro variables por frecuencia. Esto es EVIDENCIA para leer —el prompt
+    # del análisis y la entrevista—, así que va recortada: las 20 más
+    # frecuentes, con 20 nodos de muestra cada una. Nadie puede derivar de acá
+    # qué macro vars usa un nodo: `node_ids` es una muestra y `node_count` dice
+    # cuántos quedaron afuera. El planner las saca del código de cada nodo
+    # (`macro_vars_in_code`), que es completo; leer este recorte le dejaba
+    # `macro_params: []` a 75 de los 95 nodos que usaban `&Year`, y el
+    # traductor —al que se le decía que el nodo no tenía parámetros— inventaba
+    # un `Year = 2024` distinto en cada celda.
     mv_nodes: dict[str, set[str]] = defaultdict(set)
     for nid, node in nodes.items():
-        for mv in set(re.findall(r'&(\w+)', visible_code(node))):
+        for mv in macro_vars_in_code(node.get("code", "")):
             mv_nodes[mv].add(nid)
     macro_variables = sorted(
-        ({"variable": mv, "node_count": len(nids), "node_ids": sorted(nids)[:20]}
+        ({"variable": mv, "node_count": len(nids), "node_ids_sample": sorted(nids)[:20]}
          for mv, nids in mv_nodes.items()),
         key=lambda m: -m["node_count"],
     )[:20]

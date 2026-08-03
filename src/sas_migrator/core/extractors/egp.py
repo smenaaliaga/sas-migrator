@@ -222,6 +222,51 @@ def _mark_preview_queries(nodes: list[SASNode]) -> None:
             node.metadata["requires_manual_review"] = True
 
 
+def _task_ranks(elements_section, container_order: list[str]) -> dict[str, tuple[int, int]]:
+    """Posición de cada tarea en el .egp: (qué flujo, qué lugar dentro del flujo).
+
+    El `<PFD>` de un contenedor lista sus `<Process>` en el orden del diagrama
+    de EG. Ese orden es el que hay que conservar: es el que el usuario ve y —en
+    los .egp reales— ya respeta las dependencias, así que el orden topológico
+    lo confirma en vez de reordenarlo.
+
+    ``container_order`` fija en qué orden se recorren los flujos (el del árbol
+    de proyecto). Un `<PFD>` suelto —sin contenedor identificable, que es como
+    lo arma el builder sintético— se recorre al final: pierde el orden ENTRE
+    flujos, nunca el orden DENTRO de uno.
+    """
+    if elements_section is None:
+        return {}
+
+    por_contenedor: dict[str, Any] = {}
+    sueltos: list[Any] = []
+    for el_wrapper in elements_section:
+        pfd_elem = el_wrapper.find("PFD")
+        if pfd_elem is None:
+            continue
+        inner = el_wrapper.find("Element")
+        cid = (inner.findtext("ID") or "").strip() if inner is not None else ""
+        if cid:
+            por_contenedor[cid] = pfd_elem
+        else:
+            sueltos.append(pfd_elem)
+
+    secuencia = [por_contenedor[c] for c in container_order if c in por_contenedor]
+    secuencia += [p for c, p in por_contenedor.items() if c not in container_order]
+    secuencia += sueltos
+
+    ranks: dict[str, tuple[int, int]] = {}
+    for flow_pos, pfd_elem in enumerate(secuencia):
+        for proc_pos, process in enumerate(pfd_elem):
+            p_inner = process.find("Element")
+            if p_inner is None:
+                continue
+            p_id = (p_inner.findtext("ID") or "").strip()
+            if p_id and p_id not in ranks:
+                ranks[p_id] = (flow_pos, proc_pos)
+    return ranks
+
+
 # ── Process Flow inventory ──────────────────────────────────────────────────
 
 def _slugify(label: str) -> str:
@@ -279,7 +324,9 @@ def build_flow_summary(graph: FlowGraph) -> FlowSummary:
             container_type=ctype,
             migratable_candidate=migratable,
             node_count=len(pfd_nodes),
-            node_ids=sorted(n.id for n in pfd_nodes),
+            # Sin ordenar: `pfd_nodes` ya viene en el orden del diagrama de EG
+            # (ver `_task_ranks`). Alfabetizar acá lo perdía otra vez.
+            node_ids=[n.id for n in pfd_nodes],
             node_types=dict(sorted(node_types.items())),
             input_datasets=sorted(inputs),
             output_datasets=sorted(outputs),
@@ -436,9 +483,28 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
                     other_task_ids.add(el_id)
 
         # ── Build PFD index (container ID → label) ─────────────────────
+        # El ORDEN de este dict es el que el usuario ve: manda la lista de
+        # flujos de la entrevista de alcance y la numeración NB-NN del plan.
+        # `<Elements>` declara los contenedores por antigüedad (coincide con
+        # su `CreatedOn`), que NO es lo que muestra EG: el árbol de proyecto
+        # se reordena a mano y ese orden vive en `<Containers>`, al final del
+        # archivo. En Proc_Salidas_Gob_REV la diferencia era visible —
+        # "Proceso Sit_Patri_MUN" salía segundo por ser de 2017 cuando en EG
+        # está noveno, y los tres procesos de ejecución no quedaban juntos.
+        containers_elem = root.find("Containers")
+        tree_order = [
+            (child.text or "").strip()
+            for child in (containers_elem if containers_elem is not None else [])
+        ]
         pfds: dict[str, str] = {}
+        for el_id in tree_order:
+            info = element_index.get(el_id)
+            if info is not None and info["type"] == "CONTAINER":
+                pfds[el_id] = info["label"]
+        # Lo que `<Containers>` no lista —proyectos viejos sin el elemento, o
+        # un contenedor que quedó fuera— conserva el orden de declaración.
         for el_id, info in element_index.items():
-            if info["type"] == "CONTAINER":
+            if info["type"] == "CONTAINER" and el_id not in pfds:
                 pfds[el_id] = info["label"]
 
         # ── Extract code.sas for each CodeTask ─────────────────────────
@@ -613,6 +679,17 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
             node_ids_seen.add(t_id)
 
         _mark_preview_queries(nodes)
+
+        # ── Orden de los nodos: el que EG muestra dentro de cada flujo ──
+        # Cada contenedor trae su `<PFD>` con los `<Process>` en el orden del
+        # diagrama. En Proc_Salidas_Gob_REV los 178 nodos aparecen ahí y la
+        # secuencia respeta las dependencias, flujo por flujo. Materializarlos
+        # por ID alfabético —y encima todos los CodeTask antes que los Query—
+        # tiraba ese orden a la basura y dejaba que el desempate del orden
+        # topológico lo decidiera el azar del identificador.
+        task_rank = _task_ranks(elements_section, list(pfds))
+        sin_rango = (len(task_rank) + 1, 0)  # no listado en ningún <PFD>: al final
+        nodes.sort(key=lambda n: task_rank.get(n.id, sin_rango))
 
         # ── Build edges from PFD Dependencies ──────────────────────────
         # Toda arista descartada queda registrada en el residuo con su razón:

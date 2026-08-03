@@ -18,7 +18,7 @@ from pathlib import Path
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from sas_migrator.core import batches
+from sas_migrator.core import batches, macro_params
 from sas_migrator.core.interview import apply, initial, plan_approval, post_analysis
 from sas_migrator.core.interview.validate import AnswerError, validate_answers
 from sas_migrator.core.models.interview import Answer, CardAnswers, InterviewCard
@@ -177,6 +177,49 @@ def _ask_db_block(
         collected.append((step3, ask(step3)))
 
 
+def _ask_macro_params(
+    state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
+) -> None:
+    """B4: valores de las macro vars. Un nombre que el .egp no usa vuelve.
+
+    Guardar ``Yaer=2024`` sería declarar un valor que ningún notebook va a
+    leer: el usuario cree haber contestado y el parámetro sigue en ``None``
+    tres fases después. Se re-presenta la MISMA tarjeta con el nombre que no
+    existe (converge en replay, igual que el paquete del SDK en B4c).
+    """
+    card = post_analysis.build_macro_params_card(state_dir, scope)
+    if card is None:
+        return
+    card = _con_lote(card, lote)
+    pendientes = macro_params.pending_macro_vars(state_dir, scope)
+    # Se valida contra TODAS las del .egp, no solo las pendientes: pisar acá un
+    # valor que venía de `run.macro_params` es legítimo —es lo último que dijo
+    # el usuario— y rechazarlo con "no es una macro var de este .egp" sería
+    # mentirle sobre una variable que sí existe.
+    conocidas = {var.lower() for var in macro_params.usage_counts(state_dir, scope)}
+    current = card
+    while True:
+        ans = ask(current)
+        qid = card.questions[0].id
+        dictados = apply.parse_macro_values(_value_of(ans, qid))
+        dictados.update(apply.parse_macro_values(ans.free_text))
+        desconocidas = [k for k in dictados if k.lower() not in conocidas]
+        if desconocidas:
+            current = card.model_copy(
+                update={
+                    "validation_error": (
+                        f"'{desconocidas[0]}' no es una macro var de este .egp — "
+                        f"las pendientes son: "
+                        f"{', '.join(v for v, _ in pendientes[:8])}"
+                    ),
+                    "invalid_question_id": qid,
+                }
+            )
+            continue
+        collected.append((card, ans))
+        break
+
+
 def _ask_api_block(
     state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
@@ -274,9 +317,7 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
     if prep is not None:
         collected.append((prep, ask(prep)))
 
-    amb = post_analysis.build_ambiguities_card(state_dir)
-    if amb is not None:
-        collected.append((amb, ask(amb)))
+    _ask_macro_params(state_dir, collected, scope, lote)
 
     _ask_db_block(state_dir, collected, scope, lote)
     _ask_api_block(state_dir, collected, scope, lote)

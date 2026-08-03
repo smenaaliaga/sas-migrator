@@ -34,6 +34,7 @@ DECISION_ARTIFACTS = (
     "db_connections.yaml",
     "approved_improvements.yaml",
     "cell_logging.yaml",
+    "macro_params.yaml",
 )
 
 

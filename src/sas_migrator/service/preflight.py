@@ -184,40 +184,51 @@ def check_config(workspace: Path) -> list[Check]:
 
 
 def _macro_vars_del_egp(workspace: Path) -> list[str]:
-    """Las macro vars que ESTE .egp hereda del entorno, si ya se analizó.
+    """Las macro vars que ESTE .egp hereda del entorno, si ya se extrajo.
 
-    Salen de ``state/analysis_evidence.json`` (fase 2), la MISMA fuente que usa
-    el planner para decidir qué sube a la celda ``parameters``. Antes de esa
-    fase la lista está vacía y el chequeo solo puede decir "vacío"; después
-    puede nombrarlas, que es la diferencia entre un aviso y una instrucción.
+    Salen del código de los nodos (``state/nodes/``), la MISMA fuente que usa
+    el planner para decidir qué sube a la celda ``parameters``. Antes de la
+    extracción la lista está vacía y el chequeo solo puede decir "vacío";
+    después puede nombrarlas, que es la diferencia entre un aviso y una
+    instrucción.
+
+    Leía ``analysis_evidence.json``, que es un recorte para leer —las 20 más
+    frecuentes—: nombraba 20 de las 21 que pedía un proyecto real, y la que
+    faltaba (``&Analista``) es exactamente la que después no tenía valor.
 
     Las credenciales quedan fuera: su destino es ``os.environ``, no este YAML
-    —que se commitea—. Es la regla que ya aplican el planner y el ensamblador.
+    —que se commitea—. Es la regla que ya aplican el planner y el ensamblador,
+    y por eso los tres la leen del MISMO módulo (``core.macro_params``): una
+    segunda copia acá podía pedir un nombre que allá quedaba en ``None``.
     """
-    from sas_migrator.core.planning import as_list, is_credential_macro, load_artifact
+    from sas_migrator.core.macro_params import usage_counts
 
     try:
-        evidencia = load_artifact(Path(workspace) / "state" / "analysis_evidence.json")
+        # Alfabético: es una lista para leer en pantalla, y el orden de las
+        # más usadas primero no le dice nada a quien va a declararlas.
+        return sorted(usage_counts(Path(workspace) / "state"), key=str.lower)
     except Exception:
         return []  # artefacto a medio escribir: no es asunto del preflight
-    nombres = {
-        str(entry.get("variable", "")).strip()
-        for entry in as_list(evidencia, "macro_variables")
-        if isinstance(entry, dict)
-    }
-    return sorted(v for v in nombres if v and not is_credential_macro(v))
 
 
 def _check_macro_params(workspace: Path, config: ProjectConfig) -> Check:
     """``run.macro_params`` contra lo que el .egp realmente pide.
 
-    La comparación es por nombre EXACTO, igual que el ensamblador
-    (``notebook.py`` → celda ``parameters``): si acá pasara un nombre que allá
-    queda en ``None``, el chequeo estaría mintiendo.
+    La comparación ignora mayúsculas, igual que el ensamblador (``notebook.py``
+    → celda ``parameters``): en SAS ``&Year`` y ``&YEAR`` son la misma variable
+    y declarar una alcanza. Las dos reglas tienen que moverse juntas — si acá
+    pasara un nombre que allá queda en ``None``, el chequeo estaría mintiendo.
+
+    Cuenta como declarado lo que el usuario dictó en la entrevista B4
+    (``state/macro_params.yaml``): reclamar un valor que ya dio convertiría el
+    aviso en ruido, y es el mismo valor que el planner va a escribir.
     """
-    declaradas = config.run.macro_params
-    faltan = [v for v in _macro_vars_del_egp(workspace) if v not in declaradas]
-    resumen = ", ".join(f"{k}={v}" for k, v in declaradas.items())
+    from sas_migrator.core.macro_params import declared_values
+
+    declaradas = declared_values(Path(workspace) / "state", config.run.macro_params)
+    conocidas = {str(k).lower() for k in declaradas}
+    faltan = [v for v in _macro_vars_del_egp(workspace) if v.lower() not in conocidas]
+    resumen = ", ".join(f"{k}={v}" for k, v in sorted(declaradas.items()))
 
     if declaradas and not faltan:
         return Check("run.macro_params", OK, resumen)

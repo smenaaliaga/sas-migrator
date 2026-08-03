@@ -228,3 +228,72 @@ def test_snapshot_code_entries_are_not_unexplained(synthetic_egp, tmp_path):
     assert residue["unexplained_count"] == 0
     assert residue["orphan_code_entries"] == []
     assert any("CodeTask-viejo" in e for e in residue["snapshot_code_entries"])
+
+
+# ── Orden de los flujos: el que ve el usuario en EG ─────────────────────────
+
+def test_el_orden_de_los_flujos_sale_del_arbol_de_proyecto(synthetic_egp):
+    """`<Containers>` manda sobre el orden de declaración de `<Elements>`.
+
+    EG declara los contenedores por antigüedad y guarda el orden que MUESTRA
+    —reordenable a mano en el árbol de proyecto— en `<Containers>`, al final
+    del project.xml. Ese orden se propaga a la lista de flujos de la
+    entrevista de alcance y a la numeración NB-NN del plan, así que elegir
+    "el 3" tiene que significar lo mismo acá y en pantalla.
+    """
+    from sas_migrator.core.extractors.egp import build_flow_summary
+
+    graph = extract_egp(synthetic_egp(second_flow=True, tree_order=["PFD-2", "PFD-1"]))
+
+    assert list(graph.pfds) == ["PFD-2", "PFD-1"]
+    summary = build_flow_summary(graph)
+    assert [f.pfd_label for f in summary.flows] == ["Flujo Secundario", "Flujo Principal"]
+
+
+def test_sin_arbol_de_proyecto_se_conserva_el_orden_de_declaracion(synthetic_egp):
+    """Un .egp viejo sin `<Containers>` no puede quedarse sin flujos."""
+    from sas_migrator.core.extractors.egp import build_flow_summary
+
+    graph = extract_egp(synthetic_egp(second_flow=True))
+
+    assert list(graph.pfds) == ["PFD-1", "PFD-2"]
+    assert [f.pfd_label for f in build_flow_summary(graph).flows] == [
+        "Flujo Principal", "Flujo Secundario",
+    ]
+
+
+def test_un_contenedor_ausente_del_arbol_no_se_pierde(synthetic_egp):
+    """`<Containers>` incompleto: lo que no lista va al final, nunca se cae."""
+    graph = extract_egp(synthetic_egp(second_flow=True, tree_order=["PFD-2"]))
+
+    assert list(graph.pfds) == ["PFD-2", "PFD-1"]
+
+
+def test_los_nodos_conservan_el_orden_del_diagrama(synthetic_egp):
+    """El `<PFD>` del contenedor lista sus `<Process>` en el orden de EG.
+
+    Antes se materializaban por ID alfabético y por tipo —todos los CodeTask,
+    después los Query, después las tareas nativas—, así que el orden que veía
+    el usuario en EG no sobrevivía a la extracción.
+    """
+    graph = extract_egp(synthetic_egp())
+
+    ids = [n.id for n in graph.nodes if n.pfd_id == "PFD-1"]
+    assert ids == ["CodeTask-1", "CodeTask-2", "Query-1", "ImportTask-1"]
+
+
+def test_flow_summary_no_realfabetiza_los_nodos(synthetic_egp):
+    """`node_ids` alimenta al plan: alfabetizarlo perdía el orden otra vez."""
+    from sas_migrator.core.extractors.egp import build_flow_summary
+
+    summary = build_flow_summary(extract_egp(synthetic_egp()))
+    principal = next(f for f in summary.flows if f.pfd_id == "PFD-1")
+
+    assert principal.node_ids == ["CodeTask-1", "CodeTask-2", "Query-1", "ImportTask-1"]
+
+
+def test_el_orden_de_los_nodos_sigue_al_de_los_flujos(synthetic_egp):
+    """Reordenar el árbol reordena los nodos en bloque, sin mezclar flujos."""
+    graph = extract_egp(synthetic_egp(second_flow=True, tree_order=["PFD-2", "PFD-1"]))
+
+    assert [n.pfd_id for n in graph.nodes] == ["PFD-2"] + ["PFD-1"] * 4

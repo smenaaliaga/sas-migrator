@@ -705,8 +705,17 @@ def _translate_node(
     return merge_translations(partes)
 
 
+def _macro_params_by_id(plan: dict) -> dict[str, list[str]]:
+    return {
+        str(t.get("node_id")): [str(v) for v in (t.get("macro_params") or [])]
+        for t in plan.get("targets", [])
+    }
+
+
 def _load_valid_translations(
-    trans_dir: Path, allowed_imports: list[str] | None = None
+    trans_dir: Path,
+    allowed_imports: list[str] | None = None,
+    macro_params_by_id: dict[str, list[str]] | None = None,
 ) -> dict[str, NodeTranslation]:
     """Traducciones persistidas que HOY pasan el chequeo estático.
 
@@ -717,6 +726,11 @@ def _load_valid_translations(
     se re-traduce — es auto-sanador, no amerita needs_human. No se borra el
     archivo — sirve para mirar qué salió mal, y la próxima traducción lo
     sobrescribe.
+
+    "HOY" es la clave y por eso los ``macro_params`` vienen del plan VIGENTE:
+    una traducción que se hizo cuando el plan no declaraba el parámetro se cae
+    sola en la corrida siguiente, sin que nadie tenga que borrar el archivo a
+    mano.
     """
     import sys
 
@@ -737,7 +751,8 @@ def _load_valid_translations(
                 file=sys.stderr,
             )
             continue
-        if check_node_translation(nt, allowed_imports) is None:
+        macro = (macro_params_by_id or {}).get(nt.node_id)
+        if check_node_translation(nt, allowed_imports, macro) is None:
             translations[nt.node_id] = nt
     return translations
 
@@ -797,7 +812,9 @@ def _translate_checked(
             motivos.append(f"incomplete_translation: {faltante}")
         motivos.extend(
             f"{f.reason}: {f.detail}"
-            for f in check_node_translation_all(nt, allowed_imports)
+            for f in check_node_translation_all(
+                nt, allowed_imports, target.get("macro_params")
+            )
         )
         if not motivos:
             # Pasó el gate, pero si igual falta alguna tabla el revisor tiene
@@ -1074,7 +1091,9 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
         for t in plan.get("targets", [])
         if scope is None or str(t.get("pfd_id") or "") in scope
     ]
-    translations = _load_valid_translations(state_dir / "translations", setup.allowed)
+    translations = _load_valid_translations(
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan)
+    )
     pending = [
         str(t.get("node_id")) for t in del_lote if str(t.get("node_id")) not in translations
     ]
@@ -1115,7 +1134,9 @@ def retranslate_nodes(
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
-    translations = _load_valid_translations(state_dir / "translations", setup.allowed)
+    translations = _load_valid_translations(
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan)
+    )
 
     translations, retranslated, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,

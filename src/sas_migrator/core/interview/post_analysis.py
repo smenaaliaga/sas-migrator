@@ -10,8 +10,9 @@ evidencia. Reglas heredadas del protocolo v1:
   recomiendan lo opuesto). Las consultas de inspección son la excepción
   deliberada: se deciden por política en UNA pregunta, y solo se abren de a
   una si el usuario lo pide.
-- B4: las ambigüedades no son tarea del usuario; el default es continuar con
-  supuestos visibles en el plan.
+- B4: los valores de las macro vars que el .egp no define. Resolverlas no es
+  tarea del usuario —el default es dejarlas como supuestos visibles—, pero lo
+  que escriba SÍ decide: es el valor que va a la celda ``parameters``.
 - B4b: solo se pregunta lo que la evidencia no resolvió. Una tarjeta por causa
   raíz (prefijo sin confirmar), no por nodo. Los nodos ``hybrid`` no generan
   tarjeta (su placement está resuelto por evidencia) ni los ``utility``.
@@ -25,7 +26,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sas_migrator.core import batches
+from sas_migrator.core import batches, macro_params
 from sas_migrator.core.interview._io import load_json, load_yaml
 from sas_migrator.core.models.interview import (
     CardProgress,
@@ -49,7 +50,10 @@ QUERY_POLICY_OPTIONS = [
 ]
 QUERY_REVIEW_OPTIONS = ["Descartar", "Agregar al notebook de consultas"]
 PREPROCESS_OPTIONS = ["Sí, automatizar en Python", "No, lo preparo a mano"]
-AMBIGUITY_OPTIONS = ["Dejar como supuestos", "Quiero aclarar alguna"]
+# B4 no tiene lista de opciones: la respuesta es el valor de cada variable, y
+# una lista con "no declarar nada" como única alternativa real sería la opción
+# decorativa que esta tarjeta tenía antes. Enter responde esto.
+MACRO_PARAMS_SKIP = "dejarlas sin valor (supuestos visibles en el plan)"
 DB_CONNECT_OPTIONS = ["Sí, conectar a la base de datos", "No, usar otra fuente (solo archivos)"]
 PREFIX_OPTIONS = ["Es una base de datos", "Es un archivo Excel",
                   "Es una ruta de archivos (no BD)", "No sé"]
@@ -659,36 +663,71 @@ def build_preprocessing_card(state_dir: Path) -> InterviewCard | None:
     )
 
 
-# ── B4: ambigüedades del código ─────────────────────────────────────────────
+# ── B4: parámetros del SAS sin valor ────────────────────────────────────────
 
-def build_ambiguities_card(state_dir: Path) -> InterviewCard | None:
-    ev = load_json(Path(state_dir) / "analysis_evidence.json") or {}
-    macro_vars = ev.get("macro_variables", [])
-    if not macro_vars:
+# Cuántas variables se nombran con su conteo antes de pasar a la línea resumen.
+# El resto NO se oculta: se nombran todas, sin conteo, en una sola línea.
+MACRO_EVIDENCE_LIMIT = 10
+
+
+def build_macro_params_card(
+    state_dir: Path, scope: set[str] | None = None
+) -> InterviewCard | None:
+    """Los valores de las macro vars que el .egp hereda del entorno.
+
+    Antes esta tarjeta preguntaba si el usuario quería "aclarar" alguna
+    ambigüedad, y las dos opciones hacían exactamente lo mismo: ningún ``apply``
+    leía la respuesta y no existía la tanda de tarjetas que prometía la segunda.
+    Lo único que resuelve un ``&Year`` es su VALOR, y ese es el que se pide acá
+    — el mismo que el ``doctor`` reclama en ``run.macro_params`` y el que el
+    ensamblador escribe en la celda ``parameters``.
+
+    La lista sale del código de cada nodo (``macro_params.pending_macro_vars``),
+    no del recorte de ``analysis_evidence.json``: ese trae las 20 más frecuentes
+    y en un proyecto real dejaba afuera justo las raras —``&Analista`` entre
+    ellas—, que son las que nadie puede adivinar. Y respeta el lote: preguntar
+    por los parámetros de un flujo que esta corrida no traduce es cobrarle al
+    usuario tiempo por trabajo que no va a pasar.
+    """
+    pendientes = macro_params.pending_macro_vars(state_dir, scope)
+    if not pendientes:
         return None
-    top = macro_vars[:5]
+
+    nombradas = pendientes[:MACRO_EVIDENCE_LIMIT]
+    evidence = [
+        f"&{var} — sin valor, en {n} nodo(s)" for var, n in nombradas
+    ]
+    resto = [var for var, _ in pendientes[MACRO_EVIDENCE_LIMIT:]]
+    if resto:
+        # Un "y 24 más" sin nombres deja al usuario aprobando a ciegas justo lo
+        # que no se ve; los nombres entran igual, solo sin el conteo.
+        evidence.append(f"y {len(resto)} más: {', '.join(resto)}")
+    evidence.append(
+        "sin valor, el notebook las deja en None y aborta al ejecutar diciendo "
+        "cuál falta (celda 'parameters')"
+    )
     return _card(
-        "B4-ambiguities",
-        "B4-sas-ambiguities",
-        "Ambigüedades del código SAS",
+        "B4-macro-params",
+        "B4-macro-params",
+        f"Parámetros del SAS sin valor ({len(pendientes)})",
+        transition=(
+            "El .egp usa estas variables pero no las define: en SAS venían del "
+            "entorno (autoexec, prompt de EG, la sesión)."
+        ),
         questions=[
             Question(
-                id="Q-B4-1",
+                id="Q-B4-1P",
                 text=(
-                    "Encontré reglas SAS que puedo traducir de más de una forma "
-                    "(variables macro dinámicas). No necesitas resolverlas: si conoces el "
-                    "contexto de alguna, cuéntame; si no, las dejo como supuestos "
-                    "visibles en el plan."
+                    "Si conoces el valor de alguna, escríbelo como "
+                    "«Year=2024, Trim=4» (solo las que sepas). Las que queden sin "
+                    "valor se registran como supuestos visibles en el plan y se "
+                    "pueden declarar después en project_config.yaml → "
+                    "run.macro_params."
                 ),
-                question_type=QuestionType.SINGLE_CHOICE,
+                question_type=QuestionType.FREE_TEXT,
                 required=False,
-                options=list(AMBIGUITY_OPTIONS),
-                recommended_default="Dejar como supuestos",
-                evidence=[
-                    f"analysis_evidence.json: &{m.get('variable')} en "
-                    f"{m.get('node_count', 0)} nodo(s)"
-                    for m in top
-                ],
+                recommended_default=MACRO_PARAMS_SKIP,
+                evidence=evidence,
             )
         ],
     )

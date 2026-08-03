@@ -49,7 +49,7 @@ from sas_migrator.core.models.translation import (
     SasPythonMapping,
 )
 from sas_migrator.core.utils.pysource import parse_generated
-from sas_migrator.core.validation.symbols import undefined_in_cells
+from sas_migrator.core.validation.symbols import bound_names, undefined_in_cells
 
 BASELINE_IMPORTS = ("import pandas as pd", "import numpy as np")
 
@@ -501,15 +501,46 @@ def _import_resolvable(name: str, allowed: frozenset[str] | set[str]) -> bool:
         return False
 
 
+def _shadowed_parameters(cells: list[str], macro_params: Iterable[str]) -> list[str]:
+    """Parámetros del notebook que el nodo se REASIGNA en el ámbito global.
+
+    La celda ``parameters`` define las macro vars del SAS con el valor del
+    proyecto (o inyectado por papermill). Un nodo que arriba de todo escribe
+    ``Year = 2024`` la tapa: el notebook queda clavado en 2024 diga lo que diga
+    ``run.macro_params``, y nadie se entera porque el código corre perfecto.
+
+    Solo el nivel superior de cada celda: una variable local con el mismo
+    nombre dentro de un ``def`` no le tapa nada a nadie.
+    """
+    objetivo = {str(v) for v in macro_params if str(v).strip()}
+    if not objetivo:
+        return []
+    pisados: list[str] = []
+    for cell in cells:
+        try:
+            tree = parse_generated(cell)
+        except SyntaxError:
+            continue  # ya lo reporta el chequeo de sintaxis, con mejor mensaje
+        for stmt in tree.body:
+            for name in sorted(bound_names(stmt) & objetivo):
+                if name not in pisados:
+                    pisados.append(name)
+    return pisados
+
+
 def check_node_translation_all(
     nt: NodeTranslation,
     allowed_imports: Iterable[str] | None = None,
+    macro_params: Iterable[str] | None = None,
 ) -> list[NodeAssemblyFailure]:
     """TODAS las fallas estáticas del nodo (deduplicadas), no solo la primera.
 
     Devolver solo la primera obligaba al retry a jugar al gato y al ratón: un
     nodo con 4 problemas gastaba 4 rondas de LLM para enterarse de a uno. Con
     la lista completa se corrige en una.
+
+    ``macro_params``: los del target en el plan. Sin ellos el chequeo de
+    parámetros pisados no corre — no es que el nodo no tenga ninguno.
     """
     allowed = frozenset(allowed_imports) if allowed_imports is not None \
         else DEFAULT_ALLOWED_IMPORTS
@@ -522,6 +553,15 @@ def check_node_translation_all(
         failure = NodeAssemblyFailure(nt.node_id, reason, detail)
         if failure not in failures:
             failures.append(failure)
+
+    for name in _shadowed_parameters(list(nt.cells), macro_params or []):
+        add(
+            "shadows_parameter",
+            f"el nodo reasigna '{name}', que es un parámetro del notebook "
+            f"(macro var &{name} del SAS, definida en la celda 'parameters'). "
+            "Se usa tal como viene; darle un valor acá clava el notebook en ese "
+            "valor y hace que run.macro_params no sirva para nada",
+        )
 
     sources = list(nt.imports) + list(nt.cells)
     for src in sources:
@@ -683,13 +723,14 @@ def check_node_translation_all(
 def check_node_translation(
     nt: NodeTranslation,
     allowed_imports: Iterable[str] | None = None,
+    macro_params: Iterable[str] | None = None,
 ) -> NodeAssemblyFailure | None:
     """Primer fallo estático del nodo, o None si es ensamblable.
 
     Local al nodo a propósito: así lo puede correr la fase 6 apenas traduce,
     antes de persistir, y usar el ``detail`` como feedback del reintento.
     """
-    failures = check_node_translation_all(nt, allowed_imports)
+    failures = check_node_translation_all(nt, allowed_imports, macro_params)
     return failures[0] if failures else None
 
 
@@ -738,6 +779,14 @@ def _parameters_cell(nb_targets: list[dict], values: dict | None = None):
     Van arriba, en una celda con la tag ``parameters``: es la convención de
     papermill, así que además quedan inyectables desde afuera sin editar el
     notebook.
+
+    El valor se busca SIN distinguir mayúsculas: en SAS el símbolo se guarda
+    normalizado, así que ``&Year`` y ``&YEAR`` son la misma variable. En Python
+    son dos nombres distintos y las dos se definen —el código traducido usa la
+    grafía que traía el SAS—, pero declarar ``Year`` en ``run.macro_params``
+    alcanza para las dos. Con búsqueda exacta, un proyecto que escribía las dos
+    formas dejaba una en ``None`` y el notebook abortaba pidiendo un parámetro
+    que el usuario creía haber declarado.
     """
     nombres = sorted({
         str(v) for t in nb_targets for v in (t.get("macro_params") or []) if str(v).strip()
@@ -745,20 +794,21 @@ def _parameters_cell(nb_targets: list[dict], values: dict | None = None):
     if not nombres:
         return None
 
-    values = values or {}
+    declarados = {str(k).lower(): v for k, v in (values or {}).items()}
     lines = [
         "# ========= Parámetros =========",
         "# Variables macro del SAS original. El .egp NO las define (venían del",
-        "# entorno SAS): su valor sale de project_config.yaml → run.macro_params,",
-        "# o se inyecta acá (celda 'parameters' de papermill).",
+        "# entorno SAS): su valor sale de la entrevista B4 o de",
+        "# project_config.yaml → run.macro_params, o se inyecta acá",
+        "# (celda 'parameters' de papermill).",
         "",
     ]
     lines.extend(
-        f"{name} = {values[name]!r}  # &{name}" if name in values
-        else f"{name} = None  # &{name} — sin declarar en run.macro_params"
+        f"{name} = {declarados[name.lower()]!r}  # &{name}" if name.lower() in declarados
+        else f"{name} = None  # &{name} — nadie declaró su valor"
         for name in nombres
     )
-    if any(name not in values for name in nombres):
+    if any(name.lower() not in declarados for name in nombres):
         # Fallar acá y con nombre propio: sin esto el None viaja hasta el filtro
         # y revienta con un TypeError de pandas que no dice qué parámetro falta.
         lines.append("")
@@ -925,6 +975,44 @@ def _import_aislado(failure: NodeAssemblyFailure | None) -> bool:
     return failure is not None and failure.reason == "unresolvable_import"
 
 
+def _needs_engine_bootstrap(nodes: list[NodeTranslation]) -> bool:
+    """¿Este notebook consume ``engine`` sin que ningún nodo lo cree?
+
+    ``db_bootstrap`` lo decide el caller con señales de PLAN: hay conexiones
+    declaradas en la entrevista, o algún target salió con estrategia de
+    pushdown. Ninguna de las dos ve el caso más común: un nodo ``pandas`` que
+    igual lee su entrada con ``pd.read_sql(..., engine)`` porque el dataset
+    vive en una tabla de la base. En Proc_Salidas_Gob_REV eso dejó 14 nodos
+    degradados por ``undefined_name: engine`` en un notebook que usaba
+    ``engine`` 45 veces y no lo definía en ninguna.
+
+    La señal se saca del código YA TRADUCIDO, que es lo único que sabe con
+    certeza si el notebook toca la base. Derivarla del plan —"algún target
+    tiene ``output_tables``"— es más barato y peor: un libref que apunta a una
+    carpeta de ``.sas7bdat`` también produce salidas calificadas no-WORK, y
+    ahí la celda de bootstrap sin ``SASMIG_DB_URL`` mata el notebook entero en
+    la celda 1 para nada.
+
+    Si algún nodo se construye su propio engine, no hace falta el bootstrap:
+    manda el nodo, y agregar la celda solo sumaría un ``KeyError`` posible.
+    """
+    usa = define = False
+    for nt in nodes:
+        for cell in nt.cells:
+            try:
+                tree = parse_generated(cell)
+            except SyntaxError:
+                continue  # ya lo reporta el chequeo de sintaxis
+            for sub in ast.walk(tree):
+                if not isinstance(sub, ast.Name) or sub.id != "engine":
+                    continue
+                if isinstance(sub.ctx, ast.Load):
+                    usa = True
+                else:
+                    define = True
+    return usa and not define
+
+
 def _db_bootstrap_source(db_url_default: str) -> str:
     """Celda de configuración: cómo obtiene ``engine`` el notebook.
 
@@ -1033,6 +1121,12 @@ def assemble_notebooks(
     confianza de cada nodo. Sale de ``state/translation_review.json``, que lee
     el caller: este módulo es determinista puro y no toca ``state/``.
 
+    ``db_bootstrap``: el plan dice que el proyecto conecta a la base (hay
+    conexiones declaradas, o algún target hace pushdown) y TODOS los notebooks
+    definen ``engine``. Es un piso, no la última palabra: un notebook cuyo
+    código usa ``engine`` recibe la celda igual aunque la bandera venga en
+    False — ver ``_needs_engine_bootstrap``.
+
     ``db_url_default``: cadena de conexión canónica del proyecto, para cuando
     nadie exporta ``SASMIG_DB_URL``. La construye el caller por la misma razón.
 
@@ -1071,7 +1165,9 @@ def assemble_notebooks(
                     f"traducción '{nt.strategy}' vs plan '{target['strategy']}'",
                 )
             else:
-                failure = check_node_translation(nt, allowed_imports)
+                failure = check_node_translation(
+                    nt, allowed_imports, target.get("macro_params")
+                )
             if failure is not None:
                 failure.emitted = failure.reason not in NON_EMITTABLE_KINDS
                 degraded[nid] = failure
@@ -1084,9 +1180,13 @@ def assemble_notebooks(
             # trabajo hecho. El audit lo declara como diferido; acá no se emite.
             continue
 
+        # La señal de plan vale para TODOS los notebooks; la del código, solo
+        # para este. Un notebook que no toca la base no carga con la celda.
+        needs_engine = db_bootstrap or _needs_engine_bootstrap(nodes)
+
         # Celda de configuración: imports agregados (dedupe, primera aparición).
         imports: list[str] = list(BASELINE_IMPORTS)
-        if db_bootstrap:
+        if needs_engine:
             for line in ("import os", "import sqlalchemy"):
                 if line not in imports:
                     imports.append(line)
@@ -1119,7 +1219,7 @@ def assemble_notebooks(
             | _declared_input_names(nb_targets)
         )
         known.add("faltantes")  # lo define la celda de parámetros
-        if db_bootstrap:
+        if needs_engine:
             known.add("engine")
         if cell_logging:
             known.add("_log")  # lo define la celda de configuración
@@ -1134,7 +1234,7 @@ def assemble_notebooks(
         config_source = (
             "# ========= Celda 1: Configuración =========\n" + "\n".join(imports) + "\n"
         )
-        if db_bootstrap:
+        if needs_engine:
             config_source += _db_bootstrap_source(db_url_default)
         if cell_logging:
             # El notebook corre con cwd=output/ (nbclient y run_all.py), así

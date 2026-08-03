@@ -96,21 +96,23 @@ def test_doctor_advierte_peculiaridades_de_foundry_y_haiku(tmp_path: Path, monke
 
 
 def test_doctor_nombra_las_macro_vars_que_el_egp_necesita(tmp_path: Path) -> None:
-    """Decir «vacío» obliga a ir a buscar cuáles. Después de la fase 2 el
-    migrador YA las sabe: son las que van a la celda `parameters`."""
+    """Decir «vacío» obliga a ir a buscar cuáles. Extraído el .egp el migrador
+    YA las sabe: son las que van a la celda `parameters`."""
     from sas_migrator.service.preflight import check_config
 
     ws = make_workspace(tmp_path)
     # Sin config, `check_config` corta antes de llegar a las macro vars.
     (ws / "project_config.yaml").write_text("", encoding="utf-8")
-    (ws / "state").mkdir()
-    (ws / "state" / "analysis_evidence.json").write_text(
-        json.dumps({"macro_variables": [
-            {"variable": "ANIO", "node_ids": ["1"]},
-            {"variable": "TRIM", "node_ids": ["1"]},
+    (ws / "state" / "nodes").mkdir(parents=True)
+    # Del código de los nodos, no de la evidencia: esa es un recorte de las 20
+    # más frecuentes y con 21 macro vars deja una sin nombrar — justo la que
+    # después no va a tener valor.
+    (ws / "state" / "nodes" / "CodeTask-1.json").write_text(
+        json.dumps({"id": "CodeTask-1", "code_lines": [
+            "WHERE ANIO=&ANIO AND TRIM=&TRIM;",
             # Las credenciales van a os.environ, nunca a este YAML: pedirlas acá
             # sería empujar al usuario a commitear un secreto.
-            {"variable": "DB_PASSWORD", "node_ids": ["1"]},
+            'SERVERPASS="&DB_PASSWORD";',
         ]}),
         encoding="utf-8",
     )
@@ -305,6 +307,48 @@ def test_rewind_a_una_fase_no_alcanzada_explica(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "6"])
     assert result.exit_code == EXIT_USAGE
     assert "sas-migrator status" in result.output
+
+
+def test_rewind_avisa_que_la_fase_va_a_retomar_lo_ya_hecho(tmp_path: Path) -> None:
+    """Rebobinar a la 6 con las traducciones en disco se veía idéntico a
+    rehacerla: misma salida, cero llamadas al LLM, y el mismo resultado que ya
+    estaba bloqueando el gate. La única pista era la fecha de los archivos."""
+    ws = make_workspace(tmp_path)
+    trans = ws / "state" / "translations"
+    trans.mkdir(parents=True)
+    for nid in ("CodeTask-1", "CodeTask-2"):
+        (trans / f"{nid}.json").write_text("{}", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "6"])
+    assert "tiene 2 traducción(es) en disco" in result.output
+    assert "--fresh" in result.output
+
+
+def test_rewind_fresh_descarta_lo_que_la_fase_retomaria(tmp_path: Path) -> None:
+    """Lo que el usuario quiere decir con «rehacer la fase 6»: que TRADUZCA."""
+    ws = make_workspace(tmp_path)
+    trans = ws / "state" / "translations"
+    trans.mkdir(parents=True)
+    for nid in ("CodeTask-1", "CodeTask-2", "CodeTask-3"):
+        (trans / f"{nid}.json").write_text("{}", encoding="utf-8")
+
+    # -n acota: se rehace ese nodo, los otros dos siguen valiendo.
+    result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "6", "-n", "CodeTask-2"])
+    assert "1 traducción(es) descartada(s)" in result.output
+    assert sorted(p.stem for p in trans.glob("*.json")) == ["CodeTask-1", "CodeTask-3"]
+
+    result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "6", "--fresh"])
+    assert "2 traducción(es) descartada(s)" in result.output
+    assert list(trans.glob("*.json")) == []
+
+
+def test_rewind_fresh_en_una_fase_que_no_retoma_nada_lo_dice(tmp_path: Path) -> None:
+    """La fase 5 recalcula el plan sola: no hay nada ganado que descartar, y
+    prometer que se descartó algo sería la misma mentira al revés."""
+    ws = make_workspace(tmp_path)
+    (ws / "state").mkdir(parents=True, exist_ok=True)
+    result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "5", "--fresh"])
+    assert "no retoma nada entre corridas" in result.output
 
 
 def test_phase_fuera_de_rango_se_rechaza_antes_de_tocar_el_checkpoint(tmp_path: Path) -> None:

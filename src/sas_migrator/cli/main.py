@@ -578,14 +578,53 @@ def rewind(
     backup: bool = typer.Option(
         True, "--backup/--no-backup", help="Copiar el checkpoint a .bak antes de rebobinar."
     ),
+    fresh: bool = typer.Option(
+        False, "--fresh",
+        help="Descartar lo que la fase RETOMA (traducciones, análisis) para rehacerlo.",
+    ),
+    node: list[str] = typer.Option(
+        [], "--node", "-n",
+        help="Descartar solo estos nodos en vez de todos. Repetible: -n A -n B.",
+    ),
 ) -> None:
-    """Rehace una fase desde cero, descartando lo hecho desde su inicio.
+    """Rehace una fase, descartando lo hecho desde su inicio.
 
     `resume` continúa una entrevista donde iba; `rewind --phase N` la reinicia
     desde la primera tarjeta. Las fases anteriores no se recalculan: sus
     artefactos en state/ quedan como están.
+
+    Rebobinar mueve el punto de EJECUCIÓN, no borra `state/`. Las fases que
+    retoman lo ya hecho —la 2 sus análisis, la 6 sus traducciones— vuelven a
+    correr pero no le piden nada al LLM si sus artefactos siguen ahí: para
+    ellas un .json válido es trabajo hecho, y no pueden saber que salió de un
+    plan viejo. Para forzar el trabajo de nuevo:
+
+        sas-migrator rewind -p 6 --fresh          # las 28 traducciones
+        sas-migrator rewind -p 6 -n CodeTask-3    # solo esa
     """
     ws = _resolve_ws(workspace)
+    from sas_migrator.core.reset import (
+        EARNED_DIRS, discard_earned, earned_files, earned_label,
+    )
+
+    etiqueta = earned_label(phase)
+    if fresh or node:
+        borrados = discard_earned(ws / "state", phase, list(node) or None)
+        if borrados:
+            typer.echo(f"♻ {len(borrados)} {etiqueta}(es) descartada(s): se rehacen.")
+        elif not EARNED_DIRS.get(phase):
+            typer.echo(f"· la fase {phase} no retoma nada entre corridas: nada que descartar.")
+        else:
+            typer.echo(f"· nada que descartar en la fase {phase}.")
+    elif reusables := earned_files(ws / "state", phase):
+        # Sin esto, rebobinar a una fase que retoma se ve idéntico a una que
+        # rehace: misma salida, cero llamadas al LLM, y el mismo resultado que
+        # ya estaba bloqueando.
+        typer.echo(
+            f"↻ la fase {phase} tiene {len(reusables)} {etiqueta}(es) en disco: retoma "
+            "las que sigan pasando el chequeo — `--fresh` las rehace todas, "
+            "`-n <id>` solo algunas."
+        )
     if backup:
         import shutil
 

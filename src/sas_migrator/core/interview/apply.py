@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from sas_migrator.core import batches
+from sas_migrator.core import batches, macro_params
 from sas_migrator.core.interview import post_analysis
 from sas_migrator.core.interview._io import (
     atomic_write_json,
@@ -115,6 +115,88 @@ def decide_improvement(option: str, free_text: str) -> tuple[str, str]:
 def parse_renames(free_text: str) -> dict[str, str]:
     """Renombres 'LIBREF → NUEVA_BASE' del paso 3 de B4b."""
     return {m.group(1).upper(): m.group(2).upper() for m in _RENAME.finditer(free_text)}
+
+
+# Un valor termina en la coma, el punto y coma o el fin de línea siguiente: son
+# los tres separadores que alguien escribe sin pensarlo al dictar varios pares.
+_MACRO_PAIR = re.compile(r"([A-Za-z_]\w*)\s*=\s*([^,;\n]+)")
+_ENTERO = re.compile(r"-?\d+")
+_DECIMAL = re.compile(r"-?\d+\.\d+")
+
+
+def _typed_macro_value(text: str):
+    """`2024` → int, `1.5` → float, el resto → str.
+
+    Sin esto todo valor viajaría como string y un ``df[df.Year == '2024']``
+    no coincide con una columna numérica — el notebook corre y filtra a cero.
+    Los ceros a la izquierda se quedan en str a propósito: ``Mes=01`` es un
+    literal de dos dígitos, y convertirlo a 1 le cambia el significado.
+    """
+    value = text.strip().strip("\"'").strip()
+    if _ENTERO.fullmatch(value) and not value.lstrip("-").startswith("0"):
+        return int(value)
+    if _DECIMAL.fullmatch(value):
+        return float(value)
+    return value
+
+
+def parse_macro_values(text: str) -> dict:
+    """Pares `Year=2024, Trim=4` dictados en B4, con el tipo puesto.
+
+    Un valor con coma adentro no es expresable acá (la coma separa pares): es
+    el precio de que dictar dos valores sea una sola línea, y el caso real
+    —períodos, años, nombres— no lo necesita.
+    """
+    return {
+        m.group(1): _typed_macro_value(m.group(2)) for m in _MACRO_PAIR.finditer(text or "")
+    }
+
+
+def _macro_values_answered(collected: Collected) -> dict:
+    """Valores dictados en la tarjeta B4, mirando respuesta Y texto libre.
+
+    La pregunta es de texto libre, así que el valor llega como respuesta; pero
+    el usuario que escribe los pares junto a una nota los deja en el texto
+    libre de la tarjeta, y perderlos ahí sería exactamente el silencio que esta
+    tarjeta tenía antes.
+    """
+    valores: dict = {}
+    for card, ans in collected:
+        if card.card_id != "B4-macro-params":
+            continue
+        for texto in (_value_of(ans, "Q-B4-1P"), ans.free_text):
+            valores.update(parse_macro_values(texto))
+    return valores
+
+
+def _write_macro_params(state_dir: Path, collected: Collected) -> dict:
+    """B4 → state/macro_params.yaml (solo si el usuario dictó algún valor).
+
+    Escribir el archivo vacío diría "no hay nada que declarar" donde lo que
+    hubo fue un Enter; el planner y el ``doctor`` tienen que seguir viendo esas
+    variables como pendientes.
+
+    Lo dictado en lotes anteriores se conserva: el lote 2 solo pregunta por las
+    macro vars de SUS flujos, así que reescribir el archivo de cero borraría el
+    valor de ``&Year`` que el lote 1 ya tenía — y los notebooks entregados
+    quedarían pidiendo un parámetro que el usuario ya había dado.
+    """
+    valores = {
+        **macro_params.interview_values(state_dir),
+        **{
+            k: v
+            for k, v in _macro_values_answered(collected).items()
+            # Una credencial dictada acá no se guarda: este archivo se commitea
+            # y su destino es os.environ (misma regla que planner y ensamblador).
+            if not macro_params.is_credential_macro(k)
+        },
+    }
+    if valores:
+        atomic_write_yaml(
+            state_dir / macro_params.DECLARED_FILE,
+            {"macro_params": {k: valores[k] for k in sorted(valores)}},
+        )
+    return valores
 
 
 def _scope_decisions(
@@ -442,8 +524,17 @@ def summarize_counts(state_dir: Path, collected: Collected) -> dict:
         for c in post_analysis.unconfirmed_prefixes(state_dir, scope_lote)
         if c["prefix"] not in resueltos
     ]
-    ev = load_json(state_dir / "analysis_evidence.json") or {}
-    assumptions = len(unresolved) + (1 if ev.get("macro_variables") else 0)
+    # Un supuesto por macro var sin valor, no uno por "hay macro vars": el
+    # cierre decía "1 supuesto visible" donde había 34 variables sin resolver, y
+    # cada una es un `= None` distinto en la celda de parámetros. Se cuentan
+    # contra lo que el usuario acaba de dictar, que todavía no está en disco.
+    dictados = _macro_values_answered(collected)
+    declarados = {
+        **macro_params.declared_values(state_dir),
+        **{k: v for k, v in dictados.items() if not macro_params.is_credential_macro(k)},
+    }
+    sin_valor = macro_params.pending_macro_vars(state_dir, scope_lote, declared=declarados)
+    assumptions = len(unresolved) + len(sin_valor)
     return {
         "migrate": max(total - len(ignored), 0),
         "excluded": len(ignored),
@@ -541,6 +632,9 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     if connect or confirmed:
         _write_db_connections(state_dir, collected, confirmed, assumed=not connect)
     resolved = _write_placement_decisions(state_dir, confirmed, noise, excel)
+
+    # 4b. B4 → macro_params.yaml (los valores que el usuario dictó).
+    _write_macro_params(state_dir, collected)
 
     # 5. B4c → api_connections.yaml (solo si hubo tarjetas de conexión externa).
     _write_api_connections(state_dir, collected)

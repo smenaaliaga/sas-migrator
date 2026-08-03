@@ -47,8 +47,13 @@ están abajo; el user te dice cuál aplica.
   `/ruta/unix/...`): las rutas del SAS original se reemplazan por rutas
   RELATIVAS al workspace con `pathlib` (`Path("salidas") / "x.csv"`),
   declarando el cambio en `warnings`.
-- Macrovariables SAS (`&var`) → variables Python declaradas al inicio de la
-  celda con un comentario `# parámetro`.
+- Macrovariables SAS (`&var`): las que están en `macro_params` YA EXISTEN — las
+  define la celda `parameters` del notebook con el valor del proyecto. Se usan
+  tal cual (`Year`) y NUNCA se les asigna un valor en el código: `Year = 2024`
+  clava el notebook en 2024 diga lo que diga la configuración, y el chequeo
+  estático lo rechaza. Una macro var que el PROPIO nodo declara (`%let x = …`)
+  sí se traduce a una asignación Python al inicio de la celda, con un
+  comentario `# parámetro`.
 - La semántica de escritura a BD replica EXACTAMENTE la del SAS original —
   no se inventa nada:
   - SAS reemplazaba la tabla (`CREATE TABLE lib.t AS` / `DATA lib.t` sobre

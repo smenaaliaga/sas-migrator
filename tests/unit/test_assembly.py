@@ -383,6 +383,66 @@ def test_macro_var_sin_valor_falla_al_ejecutar_diciendo_cual() -> None:
         exec(cell.source, ns)  # noqa: S102 - se valida el código emitido
 
 
+def test_un_nodo_que_se_reasigna_un_parametro_no_pasa_el_chequeo() -> None:
+    """`Year = 2024` en el código tapa la celda `parameters`: el notebook queda
+    clavado en 2024 diga lo que diga run.macro_params, y corre perfecto — nadie
+    se entera. Pasó con tres nodos de una migración real."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    nt = NodeTranslation(
+        node_id="N1", node_label="n", strategy="pandas",
+        cells=["Year = 2024  # parámetro\ndf = leer(Year)\n"],
+    )
+    fallas = check_node_translation_all(nt, macro_params=["Year"])
+    assert [f.reason for f in fallas] == ["shadows_parameter"]
+    assert "Year" in fallas[0].detail
+
+    # Usarlo sin asignarlo es justamente lo que se espera.
+    ok = NodeTranslation(
+        node_id="N1", node_label="n", strategy="pandas", cells=["df = leer(Year)\n"],
+    )
+    assert check_node_translation_all(ok, macro_params=["Year"]) == []
+
+
+def test_una_variable_local_con_el_nombre_de_un_parametro_no_tapa_nada() -> None:
+    """El chequeo mira el nivel superior de la celda: dentro de un `def` el
+    nombre es local y no le pisa el valor a nadie. Un falso positivo acá manda
+    a needs_human un nodo que estaba bien, que es el error caro."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    nt = NodeTranslation(
+        node_id="N1", node_label="n", strategy="pandas",
+        cells=["def calcular(df):\n    Year = df['a'].max()\n    return Year\n"],
+    )
+    assert check_node_translation_all(nt, macro_params=["Year"]) == []
+
+
+def test_sin_macro_params_el_chequeo_de_parametros_no_corre() -> None:
+    """Un nodo sin parámetros declarados en el plan puede llamar `Year` a lo
+    que quiera: no hay celda `parameters` que tapar."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    nt = NodeTranslation(
+        node_id="N1", node_label="n", strategy="pandas", cells=["Year = 2024\n"],
+    )
+    assert check_node_translation_all(nt) == []
+
+
+def test_una_macro_var_declarada_vale_para_todas_sus_grafias() -> None:
+    """En SAS `&Year` y `&YEAR` son la misma variable. En Python son dos
+    nombres y el código traducido usa la grafía que traía el SAS, así que las
+    dos se definen — pero declarar una alcanza. Con búsqueda exacta, el
+    proyecto que escribía las dos formas dejaba `YEAR = None` y el notebook
+    abortaba pidiendo un parámetro que el usuario ya había declarado."""
+    from sas_migrator.core.assembly.notebook import _parameters_cell
+
+    cell = _parameters_cell(
+        [{"macro_params": ["Year"]}, {"macro_params": ["YEAR"]}], {"Year": 2024}
+    )
+    assert "Year = 2024" in cell.source and "YEAR = 2024" in cell.source
+    assert "raise ValueError" not in cell.source
+
+
 def test_flujo_sin_macro_vars_no_lleva_celda_de_parametros() -> None:
     from sas_migrator.core.assembly.notebook import _parameters_cell
 
@@ -771,6 +831,56 @@ def test_un_plan_con_pushdown_define_engine_aunque_no_haya_conexiones() -> None:
     assert _plan_needs_db({"targets": [{"strategy": "pandas"}, {"strategy": "sql_pushdown"}]})
     assert not _plan_needs_db({"targets": [{"strategy": "pandas"}]})
     assert not _plan_needs_db({"targets": []})
+
+
+def test_un_notebook_que_usa_engine_lo_recibe_aunque_el_plan_no_lo_pida(
+    tmp_path: Path,
+) -> None:
+    """El caso Proc_Salidas_Gob_REV: 14 nodos degradados por falta de `engine`.
+
+    Sin conexiones declaradas y con todos los targets en `pandas`, las dos
+    señales de plan dan False — pero los nodos leen tablas de la base con
+    `pd.read_sql(..., engine)` porque ahí viven sus datasets. El notebook tiene
+    que definir `engine` igual.
+    """
+    plan = _plan("A", "B")
+    translations = {
+        "A": _nt("A", ["ventas = pd.read_sql('SELECT * FROM GOB.VENTAS', engine)\n"]),
+        "B": _nt("B", ["ventas.to_sql('RESUMEN', engine, if_exists='append')\n"]),
+    }
+    _, failures = assemble_notebooks(
+        plan, translations, tmp_path / "output", db_bootstrap=False
+    )
+
+    assert failures == [], "nadie queda degradado por undefined_name: engine"
+    config = "".join(_read_nb(tmp_path / "output" / "NB-01_demo.ipynb")["cells"][1]["source"])
+    assert "engine = sqlalchemy.create_engine(" in config
+    assert "import sqlalchemy" in config
+
+
+def test_un_notebook_sin_base_no_carga_con_la_celda_de_engine(tmp_path: Path) -> None:
+    """Sin `SASMIG_DB_URL` esa celda hace KeyError: no se pone "por las dudas"."""
+    translations = {"A": _nt("A", ["df = pd.read_csv('ventas.csv')\n"])}
+    assemble_notebooks(_plan("A"), translations, tmp_path / "output", db_bootstrap=False)
+
+    config = "".join(_read_nb(tmp_path / "output" / "NB-01_demo.ipynb")["cells"][1]["source"])
+    assert "create_engine" not in config
+    assert "import sqlalchemy" not in config
+
+
+def test_un_nodo_que_arma_su_propio_engine_no_recibe_el_bootstrap(tmp_path: Path) -> None:
+    """Manda el nodo: la celda solo agregaría un KeyError posible."""
+    translations = {"A": _nt("A", [
+        "engine = sqlalchemy.create_engine(os.environ['MI_URL'])\n"
+        "df = pd.read_sql('SELECT 1', engine)\n"
+    ], imports=["import os", "import sqlalchemy"])}
+    _, failures = assemble_notebooks(
+        _plan("A"), translations, tmp_path / "output", db_bootstrap=False
+    )
+
+    assert failures == []
+    config = "".join(_read_nb(tmp_path / "output" / "NB-01_demo.ipynb")["cells"][1]["source"])
+    assert "create_engine" not in config
 
 
 def test_la_confianza_del_traductor_llega_al_notebook(tmp_path: Path) -> None:
