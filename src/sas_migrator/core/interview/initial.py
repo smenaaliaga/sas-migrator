@@ -16,6 +16,33 @@ from sas_migrator.core.models.interview import InterviewCard, Question, Question
 
 REFERENCE_OPTIONS = ["sí (entrada y salida)", "solo entrada", "solo salida", "no", "no sé"]
 
+# Respuestas que significan "no hay nada que decir": no aportan contexto.
+_SIN_CONTENIDO = {"no", "no.", "no sé", "no se", "n/a", ""}
+
+
+def business_context(state_dir: Path) -> str:
+    """Contexto de negocio dictado en la Fase 1, listo para inyectar en prompts.
+
+    Q-001 (qué hace el flujo) y Q-002 (consideraciones especiales) se le
+    pedían al usuario y se archivaban: ni la traducción ni la documentación
+    los veían. Devuelve "" si el usuario no aportó nada.
+    """
+    from sas_migrator.core.utils.fsio import load_yaml
+
+    doc = load_yaml(Path(state_dir) / "initial_interview.yaml") or {}
+    respuestas: dict[str, str] = {}
+    for block in doc.get("blocks", []) or []:
+        for a in block.get("answers", []) or []:
+            respuestas[str(a.get("question_id"))] = str(a.get("value") or "").strip()
+    partes: list[str] = []
+    desc = respuestas.get("Q-001", "")
+    if desc and desc.lower() not in _SIN_CONTENIDO:
+        partes.append(f"Qué hace este flujo (según el usuario): {desc}")
+    consid = respuestas.get("Q-002", "")
+    if consid and consid.lower() not in _SIN_CONTENIDO:
+        partes.append(f"Consideraciones especiales declaradas: {consid}")
+    return "\n".join(partes)
+
 
 def build_initial_card(state_dir: Path) -> InterviewCard:
     """La única tarjeta de la Fase 1: tres preguntas fijas de contexto."""

@@ -171,10 +171,58 @@ def _ask_db_block(
     if _value_of(ans1, "Q-B4b-1") != "Sí, conectar a la base de datos":
         return  # sin conexión: se registra el supuesto y no se piden detalles
     step2 = post_analysis.build_db_connection_card(state_dir)
-    collected.append((step2, ask(step2)))
+    # ¿Existe un default al que caer? Lo dice la propia tarjeta: con
+    # default_server configurado, la recomendada es usarlo.
+    hay_default = (
+        step2.questions[0].recommended_default == post_analysis.DB_CONNECTION_OPTIONS[0]
+    )
+    current2 = step2
+    while True:
+        a2 = ask(current2)
+        quiere_otra = (
+            _value_of(a2, "Q-B4b-2") == post_analysis.DB_CONNECTION_OPTIONS[1]
+        )
+        claves = {str(k).lower() for k in apply.parse_macro_values(a2.free_text)}
+        if quiere_otra and "server" not in claves and hay_default:
+            # «Especificar otra conexión» sin `server=` no especifica nada:
+            # antes se aceptaba y la conexión seguía siendo la default. Sin
+            # default configurado NO se re-pregunta (Enter siempre avanza):
+            # ahí la conexión queda sin server y conectar falla explícito,
+            # como siempre — doctor ya lo avisa.
+            current2 = step2.model_copy(update={
+                "validation_error": (
+                    "Elegiste «Especificar otra conexión» pero no encontré "
+                    "`server=...` en el texto libre. Escribí `server=HOST` "
+                    "(opcional `port=1433`), o elegí la conexión por defecto."
+                ),
+                "invalid_question_id": "Q-B4b-2",
+            })
+            continue
+        collected.append((step2, a2))
+        break
     step3 = post_analysis.build_db_mapping_card(state_dir, confirmed)
     if step3 is not None:
-        collected.append((step3, ask(step3)))
+        current = step3
+        while True:
+            rans = ask(current)
+            quiere_renombrar = (
+                _value_of(rans, "Q-B4b-5") == post_analysis.DB_MAPPING_OPTIONS[1]
+            )
+            if quiere_renombrar and not apply.parse_renames(rans.free_text):
+                # Elegir «Renombrar alguna base» sin escribir ningún rename no
+                # hacía NADA y no avisaba: el apply solo lee `LIB → NUEVA` del
+                # texto libre. Se re-pregunta diciendo el formato.
+                current = step3.model_copy(update={
+                    "validation_error": (
+                        "Elegiste «Renombrar alguna base» pero no encontré "
+                        "ningún rename en el texto libre. Escribí `LIB → NUEVA` "
+                        "(uno por línea), o elegí «Mantener todos los nombres»."
+                    ),
+                    "invalid_question_id": "Q-B4b-5",
+                })
+                continue
+            collected.append((step3, rans))
+            break
 
 
 def _ask_macro_params(
@@ -330,11 +378,20 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
     closure = _con_lote(post_analysis.build_closure_card(state_dir, counts), lote)
     closure_ans = ask(closure)
     collected.append((closure, closure_ans))
-    # "No, detener aquí" no aborta el grafo: las decisiones ya tomadas se
-    # persisten igual y el punto de freno real es la aprobación del plan
-    # (Fase 5) — rechazar allí deja el pipeline bloqueado por gate.
 
-    return apply.apply_post_analysis(state_dir, collected)
+    resultado = apply.apply_post_analysis(state_dir, collected)
+    # "No, detener aquí" ahora detiene DE VERDAD: las decisiones quedan
+    # persistidas (arriba) y el marcador bloquea el gate 4 con un mensaje
+    # claro. `resume` lo honra una vez: lo limpia y continúa — sin marcador
+    # no hay bucle de stop.
+    if _value_of(closure_ans, "Q-B6-1") == post_analysis.CLOSURE_OPTIONS[1]:
+        from sas_migrator.core.interview._io import atomic_write_yaml
+
+        atomic_write_yaml(
+            Path(state_dir) / "stop_requested.yaml",
+            {"stop_requested": True, "where": "cierre de la entrevista (Q-B6-1)"},
+        )
+    return resultado
 
 
 # ── Fase 5 ──────────────────────────────────────────────────────────────────

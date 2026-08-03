@@ -125,16 +125,33 @@ def check_references(workspace: Path) -> list[Check]:
     data = Path(workspace) / "input" / "data"
     files = sorted(data.glob("*.csv")) + sorted(data.glob("*.xlsx")) if data.is_dir() else []
     if not files:
-        return [
-            Check(
-                "input/data/",
-                WARN,
-                "sin referencias",
-                "La cascada de la fase 7 compara contra las salidas SAS; sin "
-                "ellas la validación queda sin ground truth.",
-            )
-        ]
+        # La entrevista inicial preguntó si existían referencias (Q-003) y la
+        # respuesta se archivaba sin que nadie la leyera. Si el usuario dijo
+        # que SÍ hay, la carpeta vacía es una promesa incumplida — se dice.
+        prometio = _user_said_references_exist(workspace)
+        detalle = (
+            "En la entrevista inicial dijiste que SÍ existen archivos de "
+            "referencia: copialos a input/data/ para que la fase 7 valide "
+            "contra ellos."
+            if prometio
+            else "La cascada de la fase 7 compara contra las salidas SAS; sin "
+            "ellas la validación queda sin ground truth."
+        )
+        return [Check("input/data/", WARN, "sin referencias", detalle)]
     return [Check("input/data/", OK, f"{len(files)} referencia(s)")]
+
+
+def _user_said_references_exist(workspace: Path) -> bool:
+    from sas_migrator.core.utils.fsio import load_yaml
+
+    doc = load_yaml(Path(workspace) / "state" / "initial_interview.yaml") or {}
+    for block in doc.get("blocks", []) or []:
+        for a in block.get("answers", []) or []:
+            if str(a.get("question_id")) == "Q-003":
+                return str(a.get("value") or "").strip().lower().startswith(
+                    ("sí", "si", "solo")
+                )
+    return False
 
 
 def check_config(workspace: Path) -> list[Check]:

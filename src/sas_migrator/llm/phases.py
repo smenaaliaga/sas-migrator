@@ -105,6 +105,21 @@ def _node_code(state_dir: Path, node_id: str) -> str:
     return str((load_node(path, required=True) or {}).get("code") or "")
 
 
+def _user_note(state_dir: Path, node_id: str) -> str | None:
+    """Descripción manual del nodo escrita en la entrevista (translation_notes).
+
+    Para una tarea nativa de EG o un nodo sin código, es la ÚNICA información
+    que existe — se escribía en nodes/<id>.json y ningún consumidor la leía:
+    el traductor recibía "(sin código)" y la promesa de la tarjeta («lo
+    traducimos con tu descripción») era mentira.
+    """
+    path = state_dir / "nodes" / f"{node_id}.json"
+    if not path.exists():
+        return None
+    note = str((load_node(path) or {}).get("translation_notes") or "").strip()
+    return note or None
+
+
 def _node_excerpt(state_dir: Path, node_id: str, limit: int) -> str:
     """Extracto para prompts de revisión, con el recorte declarado en el texto.
 
@@ -702,6 +717,8 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
     from sas_migrator.core.planning import load_artifact
 
     decisions = load_artifact(state_dir / "placement_decisions.yaml") or {}
+    from sas_migrator.core.interview.initial import business_context
+
     context_block = prompt_builder.build_project_context(
         connections=conns,
         improvements=_approved_improvements(state_dir),
@@ -710,6 +727,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         api_connections=load_api_connections(state_dir),
         excel_prefixes=[str(p) for p in decisions.get("excel_prefixes", [])],
         cell_logging=cell_logging,
+        business_context=business_context(state_dir) or None,
     )
     return TranslationSetup(
         system=prompt_builder.build_translation_system(
@@ -736,6 +754,7 @@ def _translate_node(
     dependencies_context: dict | None = None,
     model: str | None = None,
     max_code_chars: int = MAX_CODE_CHARS,
+    user_note: str | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo, partiéndolo por bloques si no entra en un prompt.
 
@@ -785,6 +804,7 @@ def _translate_node(
                 target, trozo, db_aliases, iteration_note=nota,
                 review_note=review_note,
                 dependencies_context=dependencies_context,
+                user_note=user_note,
             ),
             output_model=NodeTranslation,
             model=model,
@@ -853,6 +873,7 @@ def _translate_checked(
     escalation_model: str = "",
     max_code_chars: int = MAX_CODE_CHARS,
     max_retries: int = MAX_TRANSLATION_RETRIES,
+    user_note: str | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
 
@@ -901,7 +922,7 @@ def _translate_checked(
             caller, system=system, target=target, code=code,
             db_aliases=db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
-            model=modelo, max_code_chars=max_code_chars,
+            model=modelo, max_code_chars=max_code_chars, user_note=user_note,
         )
         # El tic 'X = X' se cura acá, no en el retry: reintentar por esto quema
         # intentos (y plata) en un problema que una pasada de AST resuelve.
@@ -1175,6 +1196,7 @@ def _translate_pending(
                 escalation_model=setup.escalation_model,
                 max_code_chars=setup.max_code_chars,
                 max_retries=setup.max_retries,
+                user_note=_user_note(state_dir, nid),
             )
         except NeedsHuman as exc:
             record_needs_human(
@@ -1442,7 +1464,12 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
         except Exception:
             return None
 
+    from sas_migrator.core.interview.initial import business_context
+
     context = {
+        # Lo que el usuario dictó en la Fase 1 — DECISIONS.md se escribía sin
+        # ver ninguna de las dos entrevistas.
+        "contexto_negocio_del_usuario": business_context(state_dir) or None,
         "flow_summary": _maybe("flow_summary.json"),
         "translation_plan": _maybe("translation_plan.json"),
         "sas_python_mapping": _maybe("sas_python_mapping.json"),

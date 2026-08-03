@@ -110,6 +110,11 @@ class MigrationSession:
         gate = values.get("last_gate") or {}
         terminal = not (snapshot.next or ()) and not snapshot.tasks
         if terminal and gate.get("passed") is False:
+            # «No, detener aquí» se honra UNA vez: resume limpia el marcador
+            # y el gate re-evaluado deja de bloquear por ese motivo.
+            stop = self.workspace / "state" / "stop_requested.yaml"
+            if stop.exists():
+                stop.unlink()
             return self.retry_gate()
         if terminal and self.pending_batch_flows():
             # El lote cerró bien y quedan flujos: "continuar" es abrir el lote

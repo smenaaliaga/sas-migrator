@@ -353,14 +353,13 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
                 ],
             )
         )
-    questions.append(
-        Question(
-            id="Q-B2-3",
-            text="¿Hay algún nodo que sepas que no se usa aunque aparezca conectado?",
-            required=False,
-            recommended_default="no",
-        )
-    )
+    # Q-B2-3 ("¿algún nodo que no se usa?") se eliminó: ningún consumidor leía
+    # la respuesta — la exclusión por nodo ya existe donde se decide de a uno
+    # y con su motivo (huérfanos, nodos sin código). Una pregunta sin efecto
+    # es exactamente el anti-patrón que esta entrevista ya corrigió en B4.
+    if not questions:
+        # Un solo flujo y sin huérfanos: no queda nada que preguntar.
+        return None
     return _card(
         "B2-scope:flows",
         "B2-scope",

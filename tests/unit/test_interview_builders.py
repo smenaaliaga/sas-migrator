@@ -127,7 +127,9 @@ def test_elegir_flujos_nunca_excluye(tmp_path: Path) -> None:
     card = post_analysis.build_scope_flows_card(state)
     assert card is not None
     ids = [q.id for q in card.questions]
-    assert ids == ["Q-B2-1L", "Q-B2-3"], "Q-B2-1 (exclusión definitiva) ya no existe"
+    # Q-B2-1 (exclusión definitiva) y Q-B2-3 (nodo sin uso, sin consumidor)
+    # ya no existen: la única pregunta de flujos es la del lote.
+    assert ids == ["Q-B2-1L"]
     lote = card.questions[0]
     assert "quedan pendientes" in lote.text
     assert lote.options == ["Uno (3 nodos) · PFD-1", "Dos (4 nodos) · PFD-2"]
@@ -146,8 +148,9 @@ def test_un_solo_flujo_no_pregunta_por_lote(tmp_path: Path) -> None:
         flow_graph={"edges": []},
         nodes_index={"nodes": []},
     )
-    card = post_analysis.build_scope_flows_card(state)
-    assert [q.id for q in card.questions] == ["Q-B2-3"]
+    # Con un solo flujo y sin huérfanos no queda pregunta alguna: la tarjeta
+    # entera desaparece (Q-B2-3 se eliminó por no tener consumidor).
+    assert post_analysis.build_scope_flows_card(state) is None
 
 
 def test_los_huerfanos_se_presentan_con_su_nombre(tmp_path: Path) -> None:

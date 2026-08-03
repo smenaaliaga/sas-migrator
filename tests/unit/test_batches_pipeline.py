@@ -205,7 +205,9 @@ def test_un_typo_en_la_pregunta_del_lote_no_rehace_la_tarjeta(ws: Path, monkeypa
     assert result.exit_code == 0, result.output
 
     assert preguntadas.count("Q-B2-1L") == 2, "la culpable sí se re-pregunta"
-    assert preguntadas.count("Q-B2-3") == 1, "lo que ya era válido no se retipea"
+    # (Q-B2-3 ya no existe: la tarjeta de alcance quedó con una sola pregunta,
+    # así que acá no hay "resto ya válido" que conservar — esa mecánica la
+    # cubre test_reintento_parcial de test_cli_ux con una tarjeta multi-pregunta.)
 
     # Y el número resolvió al flujo de verdad: un lote con PFD-1 y nada más.
     doc = batches.load(ws / "state")

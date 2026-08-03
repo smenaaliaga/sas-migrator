@@ -76,11 +76,12 @@ def test_snapshot_phase1_initial(synthetic_state, snapshot) -> None:
     snapshot("phase1_initial", _dump(initial.build_initial_card(synthetic_state)))
 
 
-def test_snapshot_phase4_scope_flows(synthetic_state, snapshot) -> None:
-    snapshot(
-        "phase4_scope_flows",
-        _dump(post_analysis.build_scope_flows_card(synthetic_state)),
-    )
+def test_snapshot_phase4_scope_flows(synthetic_state) -> None:
+    # El sintético tiene UN flujo y ningún huérfano: sin lote que elegir y con
+    # Q-B2-3 eliminada (no tenía consumidor), no queda nada que preguntar y la
+    # tarjeta de alcance desaparece entera. El caso con varios flujos queda
+    # cubierto por el guion con ramas y por test_batches_pipeline.
+    assert post_analysis.build_scope_flows_card(synthetic_state) is None
 
 
 def test_snapshot_phase4_native_nodes(synthetic_state, snapshot) -> None:

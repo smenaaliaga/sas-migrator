@@ -327,6 +327,70 @@ def _db_decisions(
     return connect, sorted(confirmed), sorted(noise), sorted(excel)
 
 
+def _apply_mapping_confirmations(state_dir: Path, collected: Collected) -> None:
+    """B1M → file_mapping.json actualizado. Confirmar no escribía nada: la
+    fase 5 (entradas por nodo, referencia de validación) seguía leyendo el
+    matching crudo como si la tarjeta no hubiera existido."""
+    for card, ans in collected:
+        if card.card_id != "B1-mapping":
+            continue
+        path = state_dir / "file_mapping.json"
+        doc = load_json(path) or {}
+        mappings = [m for m in doc.get("mappings", []) if isinstance(m, dict)]
+        if not mappings:
+            return
+        confirm_all = (
+            _value_of(ans, "Q-B1M-1") == post_analysis.MAPPING_CONFIRM_OPTIONS[0]
+        )
+        # Confirmaciones puntuales: el usuario nombra el archivo en Q-B1M-2 o
+        # en el texto libre de la tarjeta.
+        texto = " ".join(
+            t for t in (_value_of(ans, "Q-B1M-2"), ans.free_text) if t
+        ).lower()
+        for m in mappings:
+            name = Path(str(m.get("file_path", ""))).name.lower()
+            conf = float(m.get("confidence") or 0)
+            if (confirm_all and conf >= 0.5) or (name and name in texto):
+                m["needs_confirmation"] = False
+                m["user_confirmed"] = True
+        faltan = _value_of(ans, "Q-B1M-3").strip()
+        if faltan and faltan.lower() not in ("no", "no.", "no sé", "no se"):
+            # Queda en el artefacto, a la vista del plan y de la documentación.
+            doc["user_reported_missing"] = faltan
+        atomic_write_json(path, doc)
+        return
+
+
+def _write_preprocess_playbook(state_dir: Path, collected: Collected) -> None:
+    """B3 → preprocess_playbook.yaml. El consumidor ya existía (el plan mapea
+    steps a nodos vía file_mapping) pero el productor no: responder «Sí,
+    automatizar en Python» no escribía nada y la tarjeta era decorativa."""
+    for card, ans in collected:
+        if card.card_id != "B3-preprocessing":
+            continue
+        auto = _value_of(ans, "Q-B3-1") == post_analysis.PREPROCESS_OPTIONS[0]
+        manual_note = _value_of(ans, "Q-B3-3").strip()
+        doc = load_json(state_dir / "profile_report.json")
+        profiles = doc if isinstance(doc, list) else (doc or {}).get("profiles", [])
+        steps = [
+            {
+                "id": f"PP-{i:03d}",
+                "file_path": str(p.get("file_path", "")),
+                "error": str(p.get("error", "")),
+                "action": "auto" if auto else "manual",
+            }
+            for i, p in enumerate(
+                (p for p in profiles if isinstance(p, dict) and p.get("error")),
+                start=1,
+            )
+        ]
+        playbook: dict = {"steps": steps}
+        if manual_note and manual_note.lower() not in ("no", "no.", "ninguno"):
+            playbook["manual_note"] = manual_note
+        atomic_write_yaml(state_dir / "preprocess_playbook.yaml", playbook)
+        return
+
+
 def _cell_logging_decision(collected: Collected) -> bool:
     """B5b → ¿logging por celda en los notebooks? Tarjeta ausente = False."""
     for card, ans in collected:
@@ -341,9 +405,25 @@ def _write_db_connections(
     ev = load_json(state_dir / "db_evidence.json") or {}
     role = ConnectionRole.SOURCE
     renames: dict[str, str] = {}
+    server = ""
+    port = 0
     for card, ans in collected:
         if card.card_id == "B4b:step2":
             role = _ROLE_BY_ANSWER.get(_value_of(ans, "Q-B4b-4"), ConnectionRole.SOURCE)
+            # Q-B4b-2 «Especificar otra conexión»: el server (y port) vienen
+            # del texto libre como `server=HOST, port=1433`. Elegir la opción
+            # no hacía NADA y la conexión seguía siendo la default del
+            # proyecto; la entrevista ahora re-pregunta si falta `server=`.
+            if _value_of(ans, "Q-B4b-2") == post_analysis.DB_CONNECTION_OPTIONS[1]:
+                pares = {
+                    str(k).lower(): str(v)
+                    for k, v in parse_macro_values(ans.free_text).items()
+                }
+                server = pares.get("server", "").strip()
+                try:
+                    port = int(pares.get("port", "") or 0)
+                except ValueError:
+                    port = 0
         elif card.card_id == "B4b:step3":
             renames = parse_renames(ans.free_text)
 
@@ -357,6 +437,11 @@ def _write_db_connections(
         if cause["prefix"] in confirmed:
             tables_by_libref[str(cause["prefix"])] = sorted(map(str, cause["tables"]))
 
+    extra = {}
+    if server:
+        extra["server"] = server
+    if port:
+        extra["port"] = port
     connections = [
         DatabaseConnection(
             alias=libref,
@@ -364,6 +449,7 @@ def _write_db_connections(
             role=role,
             tables=tables,
             assumed=assumed,
+            **extra,
         )
         for libref, tables in sorted(tables_by_libref.items())
     ]
@@ -635,6 +721,12 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
 
     # 4b. B4 → macro_params.yaml (los valores que el usuario dictó).
     _write_macro_params(state_dir, collected)
+
+    # 4c. B3 → preprocess_playbook.yaml (los pasos que el plan mapea a nodos).
+    _write_preprocess_playbook(state_dir, collected)
+
+    # 4d. B1M → file_mapping.json (confirmaciones y archivos que faltan).
+    _apply_mapping_confirmations(state_dir, collected)
 
     # 5. B4c → api_connections.yaml (solo si hubo tarjetas de conexión externa).
     _write_api_connections(state_dir, collected)

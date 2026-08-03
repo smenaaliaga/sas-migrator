@@ -21,7 +21,7 @@ def _read(name: str) -> str:
 # json_excerpt). El prompt_hash del trace cubre los bloques system y ESTA
 # revisión: sin ella, un cambio en la forma del user era invisible al diff de
 # trazas. Subirla en todo commit que cambie la forma de algún user prompt.
-USER_TEMPLATES_REV = "2026-08-02"
+USER_TEMPLATES_REV = "2026-08-03"
 
 
 # Llamadas `_log(...)` dentro de las cells de los fewshots (texto crudo: el
@@ -137,6 +137,7 @@ def build_project_context(
     api_connections: list[dict] | None = None,
     excel_prefixes: list[str] | None = None,
     cell_logging: bool = False,
+    business_context: str | None = None,
 ) -> str | None:
     """Bloque system con lo que el proyecto sabe y el traductor necesitaba.
 
@@ -146,6 +147,10 @@ def build_project_context(
     para que el prefijo cachee entre nodos. ``None`` si no hay nada que decir.
     """
     parts: list[str] = ["# Contexto del proyecto (estable durante la corrida)"]
+    if business_context:
+        # Lo que el usuario dictó en la Fase 1 (descripción de negocio y
+        # consideraciones). Se le pedía y se archivaba: ningún prompt lo veía.
+        parts.append("\n## Contexto de negocio (entrevista inicial)\n" + business_context)
     if connections:
         parts.append(
             "\n## Conexiones de BD (alias = libref del SAS)\n"
@@ -313,6 +318,7 @@ def build_translation_user(
     iteration_note: str | None = None,
     review_note: str | None = None,
     dependencies_context: dict | None = None,
+    user_note: str | None = None,
 ) -> str:
     payload = {
         "node_id": target.get("node_id"),
@@ -342,6 +348,14 @@ def build_translation_user(
         )
     if review_note:
         user += f"\n\n## Nota del analista (fase 2) sobre este nodo\n{review_note}"
+    if user_note:
+        # La descripción que el humano escribió en la entrevista (típicamente
+        # un nodo sin código en el .egp). Era la ÚNICA información que existía
+        # sobre el nodo y moría en disco: el modelo recibía "(sin código)".
+        user += (
+            "\n\n## Descripción del USUARIO sobre este nodo (entrevista)\n"
+            f"{user_note}"
+        )
     user += (
         "\n\nCódigo SAS del nodo:\n```sas\n"
         + (node_code or "(sin código)")

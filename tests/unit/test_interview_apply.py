@@ -57,8 +57,11 @@ def test_apply_initial_passes_real_gate1(ws: Path) -> None:
 def _collect_phase4(state: Path) -> list[tuple[InterviewCard, CardAnswers]]:
     collected: list[tuple[InterviewCard, CardAnswers]] = []
 
+    # Con un solo flujo y sin huérfanos la tarjeta de alcance ya no existe
+    # (Q-B2-3 se eliminó por no tener consumidor).
     flows = post_analysis.build_scope_flows_card(state)
-    collected.append((flows, _answer(flows, {"Q-B2-3": "no"})))
+    if flows is not None:
+        collected.append((flows, _answer(flows, {flows.questions[0].id: "todos"})))
 
     for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
@@ -178,8 +181,11 @@ def test_librefs_confirmadas_sin_conectar_igual_dejan_conexion(ws: Path, tmp_pat
     shutil.copytree(ws / "state", state)
 
     collected: list[tuple[InterviewCard, CardAnswers]] = []
+    # Con un solo flujo y sin huérfanos la tarjeta de alcance ya no existe
+    # (Q-B2-3 se eliminó por no tener consumidor).
     flows = post_analysis.build_scope_flows_card(state)
-    collected.append((flows, _answer(flows, {"Q-B2-3": "no"})))
+    if flows is not None:
+        collected.append((flows, _answer(flows, {flows.questions[0].id: "todos"})))
     for card in post_analysis.build_codeless_node_cards(state):
         collected.append(
             (card, _answer(card, {card.questions[0].id: "Traducir a mano"},

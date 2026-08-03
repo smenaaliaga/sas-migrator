@@ -365,6 +365,15 @@ def _phase4_errors(state_path: Path) -> list[str]:
     """Gate 4: alcance registrado y toda mejora M-xxx con decisión explícita."""
     errors: list[str] = []
 
+    if (state_path / "stop_requested.yaml").exists():
+        # El usuario eligió «No, detener aquí» en el cierre de la entrevista.
+        # Antes la opción no hacía nada; ahora el gate corta con sus
+        # decisiones ya persistidas, y `resume` limpia el marcador y sigue.
+        errors.append(
+            "Detenido a pedido del usuario en el cierre de la entrevista. "
+            "Las decisiones quedaron guardadas; `sas-migrator resume` continúa."
+        )
+
     if not (state_path / "ignored_nodes.yaml").exists():
         errors.append(
             "Missing artifact: ignored_nodes.yaml (lista vacía si no se excluyó nada)"
