@@ -20,6 +20,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+import yaml
 from pydantic import ValidationError
 
 from sas_migrator.core.models.batches import TranslationBatch, TranslationBatches
@@ -53,7 +54,9 @@ def load(state_dir: Path) -> TranslationBatches | None:
         return None
     try:
         return TranslationBatches.model_validate(load_yaml(path) or {})
-    except (ValidationError, ValueError) as exc:
+    except (ValidationError, ValueError, yaml.YAMLError) as exc:
+        # yaml.YAMLError incluido: un archivo que ni parsea está tan corrupto
+        # como uno con el schema equivocado, y degradaba distinto.
         raise BatchesError(f"{path}: {exc}") from exc
 
 

@@ -400,8 +400,26 @@ def finish(state: MigrationGraphState) -> dict:
     try:
         lote = batches.close_current(st)
         pendientes = batches.pending_flows(st, ignored=load_ignored_nodes(st))
-    except Exception:
-        lote, pendientes = None, []
+    except batches.BatchesError as exc:
+        # BatchesError existe precisamente para no degradar en silencio: un
+        # archivo de lotes corrupto que terminara en "migración base completa"
+        # sería el mismo agujero que ese error vino a tapar, un piso más
+        # arriba. Se registra y el cierre lo dice — cualquier otra excepción
+        # propaga: visible y reanudable, como el resto del grafo.
+        from sas_migrator.core.utils.needs_human import record
+
+        record(
+            st, phase=9, task="batches", reason="batches_unreadable",
+            detail=str(exc),
+        )
+        return {
+            "current_phase": 9,
+            "done": True,
+            "notes": [
+                "fase 9: el estado de lotes no se pudo leer — el cierre queda "
+                f"en needs_human y la migración NO se da por terminada ({exc})"
+            ],
+        }
 
     if lote is None:
         return {"current_phase": 9, "done": True, "notes": ["fase 9: migración base completa"]}

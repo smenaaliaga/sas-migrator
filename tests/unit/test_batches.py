@@ -131,6 +131,33 @@ def test_archivo_corrupto_falla_fuerte(state: Path) -> None:
         batches.current_pfd_ids(state)
 
 
+def test_yaml_que_ni_parsea_tambien_es_batches_error(state: Path) -> None:
+    """Un archivo que no parsea está tan corrupto como uno con el schema
+    equivocado — degradaba distinto (YAMLError crudo)."""
+    (state / batches.BATCHES_FILE).write_text("batches: [sin cerrar", encoding="utf-8")
+    with pytest.raises(batches.BatchesError):
+        batches.load(state)
+
+
+def test_lotes_corruptos_no_terminan_en_migracion_completa(state: Path) -> None:
+    """El cierre del grafo tragaba el BatchesError con un `except Exception` y
+    la corrida terminaba reportando «migración base completa» — exactamente la
+    degradación silenciosa que ese error existe para impedir, un piso más
+    arriba. Ahora el cierre lo registra en needs_human y lo dice."""
+    from sas_migrator.core.utils.needs_human import unresolved
+    from sas_migrator.graph import nodes
+
+    (state / batches.BATCHES_FILE).write_text(
+        "batches: [{number: 1, status: quien_sabe}]", encoding="utf-8"
+    )
+    out = nodes.finish({"workspace": str(state.parent)})
+
+    assert not any("completa" in n for n in out["notes"])
+    assert any("needs_human" in n for n in out["notes"])
+    items = unresolved(state, phase=9)
+    assert items and items[0].reason == "batches_unreadable"
+
+
 # ── La línea que ve el usuario ──────────────────────────────────────────────
 
 
