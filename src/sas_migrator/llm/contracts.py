@@ -97,12 +97,15 @@ class TranslationVerdict(BaseModel):
     )
 
 
-class DocsOut(BaseModel):
+class DocOut(BaseModel):
     """Salida del doc-writer (fase 8) — el único nodo donde la prosa es el
-    producto. Cinco documentos markdown en español."""
+    producto. UN documento markdown por llamada: los cinco en una sola
+    chocaban contra max_tokens y el truncamiento llegaba como NeedsHuman en
+    la última fase, después de horas de corrida. De a uno, cada documento
+    tiene el tope de salida entero para él y el contexto compartido (system)
+    se lee del cache."""
 
-    readme: str
-    lineage: str
-    decisions: str
-    improvements: str
-    runbook: str
+    content: str = Field(
+        description="El documento pedido en el user, markdown completo en "
+        "español, empezando por su `#` título."
+    )

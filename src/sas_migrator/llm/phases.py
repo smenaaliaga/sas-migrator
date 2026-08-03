@@ -26,7 +26,7 @@ from sas_migrator.core.utils.node_io import load_node
 from sas_migrator.llm import prompt_builder, runtime
 from sas_migrator.llm.contracts import (
     DiagnosesOut,
-    DocsOut,
+    DocOut,
     FileMappingBatch,
     ImprovementsOut,
     PfdAnalysisOut,
@@ -1207,10 +1207,27 @@ def _flujos_diferidos(state_dir: Path) -> list[str]:
         return []
 
 
+# Un documento por llamada (orden de escritura = orden de lectura del equipo).
+_DOC_SPECS = (
+    ("README.md", "readme"),
+    ("LINEAGE.md", "lineage"),
+    ("DECISIONS.md", "decisions"),
+    ("IMPROVEMENTS.md", "improvements"),
+    ("RUNBOOK.md", "runbook"),
+)
+
+
 def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
-    """Escribe los 5 documentos con el doc-writer LLM. Ante NeedsHuman cae al
-    template stub (gate 8 sigue verde en forma) y registra el item (gate 8
-    bloquea por needs_human) — nunca silencio, nunca docs vacíos."""
+    """Escribe los 5 documentos con el doc-writer LLM, UNO por llamada.
+
+    Los cinco en una sola llamada chocaban contra el max_tokens de la tarea
+    (default 16k) y el truncamiento aparecía como NeedsHuman(output_truncated)
+    en la última fase, con horas de corrida ya gastadas. De a uno, cada
+    documento tiene el tope entero para él; el contexto de la migración viaja
+    como bloque de system para que las llamadas 2-5 lo lean del cache.
+
+    Ante NeedsHuman registra el item con el documento culpable (gate 8
+    bloquea por needs_human) — los ya escritos quedan en disco."""
     state_dir = Path(state_dir)
     docs_dir = Path(output_dir) / "docs"
 
@@ -1241,36 +1258,40 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
             ) or {}).get("connections", [])
         ],
     }
-    head = prompt_builder.header_line(
-        {"project": (context.get("translation_plan") or {}).get("project_name", "")}
-    )
-    user = (
-        f"{head}\n\n## Contexto de la migración\n```json\n"
+    import sys
+
+    proyecto = (context.get("translation_plan") or {}).get("project_name", "")
+    # El contexto va en el SYSTEM: es idéntico entre los 5 documentos, así que
+    # el cliente le pone cache_control y las llamadas 2-5 lo leen del cache.
+    contexto = (
+        "## Contexto de la migración\n```json\n"
         + prompt_builder.json_excerpt(context, 60_000)
         + "\n```\n"
     )
     caller = runtime.get_caller(workspace)
-    try:
-        out = caller.call(
-            task="docs",
-            system_blocks=prompt_builder.build_docs_system(),
-            user_content=user,
-            output_model=DocsOut,
-        )
-    except NeedsHuman as exc:
-        record_needs_human(
-            state_dir, phase=8, task="docs", reason=exc.reason,
-            detail=exc.detail, attempts=exc.attempts,
-        )
-        return False
-
     docs_dir.mkdir(parents=True, exist_ok=True)
-    for name, text in (
-        ("README.md", out.readme),
-        ("LINEAGE.md", out.lineage),
-        ("DECISIONS.md", out.decisions),
-        ("IMPROVEMENTS.md", out.improvements),
-        ("RUNBOOK.md", out.runbook),
-    ):
-        fsio.atomic_write_text(docs_dir / name, text.strip() + "\n")
+    total = len(_DOC_SPECS)
+    for indice, (filename, key) in enumerate(_DOC_SPECS, start=1):
+        print(f"  → [{indice}/{total}] {filename} …", file=sys.stderr, flush=True)
+        head = prompt_builder.header_line({"project": proyecto, "doc": key})
+        user = (
+            f"{head}\n\nGenera SOLO el documento `{key}` — su alcance es la "
+            "sección homónima del system. Markdown completo, en español, "
+            "empezando por su `#` título."
+        )
+        try:
+            out = caller.call(
+                task="docs",
+                system_blocks=prompt_builder.build_docs_system() + [contexto],
+                user_content=user,
+                output_model=DocOut,
+            )
+        except NeedsHuman as exc:
+            record_needs_human(
+                state_dir, phase=8, task="docs", reason=exc.reason,
+                detail=f"[{key}] {exc.detail or ''}".strip(),
+                attempts=exc.attempts,
+            )
+            return False
+        fsio.atomic_write_text(docs_dir / filename, out.content.strip() + "\n")
     return True

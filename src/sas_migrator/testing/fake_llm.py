@@ -15,7 +15,7 @@ from sas_migrator.core.models.validation import MismatchDiagnosis
 from sas_migrator.llm.contracts import (
     CategoryVerdict,
     DiagnosesOut,
-    DocsOut,
+    DocOut,
     FileMappingBatch,
     ImprovementsOut,
     NodeReviewNote,
@@ -107,16 +107,11 @@ def fake_diagnoses(user: str) -> DiagnosesOut:
     )
 
 
-def fake_docs(user: str) -> DocsOut:
-    def doc(title: str) -> str:
-        return f"# {title}\n\nDocumento generado por el doc-writer (fake determinista).\n"
-
-    return DocsOut(
-        readme=doc("README"),
-        lineage=doc("LINEAGE"),
-        decisions=doc("DECISIONS"),
-        improvements=doc("IMPROVEMENTS"),
-        runbook=doc("RUNBOOK"),
+def fake_docs(user: str) -> DocOut:
+    head = json.loads(user.splitlines()[0])
+    title = str(head.get("doc", "doc")).upper()
+    return DocOut(
+        content=f"# {title}\n\nDocumento generado por el doc-writer (fake determinista).\n"
     )
 
 

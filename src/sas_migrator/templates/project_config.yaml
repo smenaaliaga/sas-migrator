@@ -42,6 +42,7 @@ llm:
     translation: 128000
     verify: 32000
     mismatch_diagnosis: 32000
+    docs: 32000
   # Razonamiento antes de responder: adaptive | disabled. Ausente NO significa
   # "sin pensar": no se manda el parámetro y rige el default del modelo, que no
   # es el mismo entre familias (Haiku 4.5 no piensa; Sonnet 5 / Opus 5 sí).
