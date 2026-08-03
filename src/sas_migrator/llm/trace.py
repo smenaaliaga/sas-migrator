@@ -122,6 +122,9 @@ class TracingCaller:
             last_model = getattr(self._inner, "last_model", None)
             if last_model:
                 record["model"] = last_model
+            repair = getattr(self._inner, "last_repair", None)
+            if repair:
+                record["repair"] = repair
             usage = getattr(self._inner, "last_usage", None)
             if usage:
                 record["usage"] = usage

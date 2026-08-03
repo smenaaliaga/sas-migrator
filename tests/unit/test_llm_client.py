@@ -409,6 +409,42 @@ def test_tool_mode_repara_json_con_cola_xml_pegada(monkeypatch) -> None:
     assert len(create_calls) == 1, "reparado en el acto, sin gastar reintentos"
 
 
+def test_native_mode_tambien_repara_y_lo_declara(monkeypatch) -> None:
+    """La reparación corría solo en tool mode: la MISMA respuesta con la lista
+    entregada como string se curaba en un camino y quemaba los reintentos en
+    el otro. Y toda reparación se declara en last_repair (→ trace)."""
+    from types import SimpleNamespace
+
+    _, calls = _install_fake_sdk(monkeypatch, [
+        SimpleNamespace(stop_reason="end_turn", parsed_output={"xs": '["a", "b"]'}),
+    ])
+    caller = AnthropicCaller(LlmConfig())
+    result = caller.call(task="t", system_blocks=[], user_content="c",
+                         output_model=DemoLista)
+    assert result.xs == ["a", "b"]
+    assert len(calls) == 1, "reparado en el acto, sin gastar reintentos"
+    assert "contrato reparado" in (caller.last_repair or "")
+
+
+class DemoConWarnings(BaseModel):
+    xs: list[str]
+    warnings: list[str] = []
+
+
+def test_la_reparacion_queda_declarada_en_los_warnings_del_contrato(monkeypatch) -> None:
+    """Los campos sepultados tras la cola XML toman su default en silencio
+    (confidence caía a low sin que nadie lo viera): si el contrato tiene
+    warnings, la reparación queda escrita ahí, a la vista del revisor."""
+    mod, _ = _install_fake_sdk(monkeypatch, [])
+    _add_create(mod, [_tool_response(xs='["a"]')], [])
+
+    caller = AnthropicCaller(LlmConfig(structured_mode="tool"))
+    result = caller.call(task="t", system_blocks=[], user_content="c",
+                         output_model=DemoConWarnings)
+    assert result.xs == ["a"]
+    assert any("contrato reparado" in w for w in result.warnings)
+
+
 def test_tool_mode_string_irreparable_sigue_agotando_reintentos(monkeypatch) -> None:
     mod, _ = _install_fake_sdk(monkeypatch, [])
     _add_create(mod, [_tool_response(xs="[roto"), _tool_response(xs="[roto")], [])

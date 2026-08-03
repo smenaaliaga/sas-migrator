@@ -118,6 +118,20 @@ class AnthropicCaller:
     def last_model(self, value: str | None) -> None:
         self._tls.model = value
 
+    @property
+    def last_repair(self) -> str | None:
+        """Qué reparó ``_validate_repairing`` en la última llamada, si algo.
+
+        Una reparación silenciosa degrada campos a su default (``confidence``
+        cae a low) sin que nadie lo sepa: se declara acá para el trace y en
+        los ``warnings`` del objeto para el revisor.
+        """
+        return getattr(self._tls, "repair", None)
+
+    @last_repair.setter
+    def last_repair(self, value: str | None) -> None:
+        self._tls.repair = value
+
     @staticmethod
     def _build_client(anthropic: Any, config: LlmConfig) -> Any:
         """Instancia el cliente del proveedor configurado.
@@ -353,8 +367,7 @@ class AnthropicCaller:
         # hijo de ninguna. La sangría de cuatro lo colgaba del item de al lado.
         print(f"  LLM · {task}: " + " · ".join(partes), file=sys.stderr, flush=True)
 
-    @staticmethod
-    def _validate_repairing(payload: Any, output_model: type[T]) -> T:
+    def _validate_repairing(self, payload: Any, output_model: type[T]) -> T:
         """Valida, y ante un campo contenedor entregado como string JSON, repara.
 
         Bug conocido de modelos chicos: devuelven ``cells`` (u otra lista) como
@@ -381,7 +394,7 @@ class AnthropicCaller:
             if not isinstance(payload, dict):
                 raise
             repaired = dict(payload)
-            cambio = False
+            claves: list[str] = []
             for key, value in payload.items():
                 if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
                     try:
@@ -393,10 +406,26 @@ class AnthropicCaller:
                             continue
                     if isinstance(parsed, (list, dict)):
                         repaired[key] = parsed
-                        cambio = True
-            if not cambio:
+                        claves.append(str(key))
+            if not claves:
                 raise
-            return output_model.model_validate(repaired)
+            obj = output_model.model_validate(repaired)
+            # La reparación se DECLARA: en el trace (last_repair) y, si el
+            # contrato tiene warnings, en el propio objeto — los campos
+            # sepultados tras una cola XML toman su default sin que nadie lo
+            # vea, y eso es exactamente lo que el revisor tiene que saber.
+            detalle = (
+                "contrato reparado: " + ", ".join(claves) + " llegó/llegaron "
+                "como string JSON; campos sepultados (si los hubo) tomaron su "
+                "default"
+            )
+            self.last_repair = detalle
+            if "warnings" in getattr(output_model, "model_fields", {}):
+                avisos = list(getattr(obj, "warnings", []) or [])
+                if detalle not in avisos:
+                    avisos.append(detalle)
+                obj = obj.model_copy(update={"warnings": avisos})
+            return obj
 
     def _extract(self, response: Any, output_model: type[T]) -> T:
         """Objeto validado desde la respuesta, según el modo que la produjo."""
@@ -409,8 +438,11 @@ class AnthropicCaller:
         parsed = response.parsed_output
         if parsed is None:
             raise ValueError("respuesta sin parsed_output")
-        return output_model.model_validate(
-            parsed if isinstance(parsed, dict) else parsed.model_dump()
+        # El camino nativo también repara: el bug del campo-como-string no
+        # distingue modos, y sin esto la misma respuesta se curaba en tool
+        # mode y quemaba los reintentos en native.
+        return self._validate_repairing(
+            parsed if isinstance(parsed, dict) else parsed.model_dump(), output_model
         )
 
     def call(
@@ -431,6 +463,7 @@ class AnthropicCaller:
         # Sin reset, una llamada que falla en transporte deja el usage de la
         # llamada ANTERIOR y el trace le atribuye tokens que no consumió.
         self.last_usage = None
+        self.last_repair = None
         cfg = self._resolver_tarea(task, max_tokens, model)
         resolved_max_tokens = cfg.max_tokens
         resolved_model = cfg.model
