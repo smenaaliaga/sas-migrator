@@ -606,6 +606,7 @@ class TranslationSetup:
     cell_logging: bool = False  # decisión B5b, viaja en el plan
     db_url: str = ""  # cadena de conexión por defecto del proyecto (§2c)
     max_calls_per_node: int = 10  # tope de llamadas LLM por nodo (0 = sin tope)
+    escalation_model: str = ""  # modelo del intento extra tras agotar reintentos
 
 
 class _NodeBudget:
@@ -717,6 +718,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         cell_logging=cell_logging,
         db_url=_default_db_url(cfg, conns),
         max_calls_per_node=max(0, int(cfg.llm.max_calls_per_node)),
+        escalation_model=str(cfg.llm.escalation_by_task.get("translation") or ""),
     )
 
 
@@ -725,6 +727,7 @@ def _translate_node(
     iteration_note: str | None = None,
     review_note: str | None = None,
     dependencies_context: dict | None = None,
+    model: str | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo, partiéndolo por bloques si no entra en un prompt.
 
@@ -773,6 +776,7 @@ def _translate_node(
                 dependencies_context=dependencies_context,
             ),
             output_model=NodeTranslation,
+            model=model,
         ))
     return merge_translations(partes), list(zip(trozos, partes))
 
@@ -835,6 +839,7 @@ def _translate_checked(
     review_note: str | None = None,
     dependencies_context: dict | None = None,
     allowed_imports: list[str] | None = None,
+    escalation_model: str = "",
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
 
@@ -865,11 +870,25 @@ def _translate_checked(
     plan_strategy = str(target.get("strategy") or "")
     outputs = [str(d) for d in (target.get("output_datasets") or [])]
     incompleto = False
-    for intento in range(1, MAX_TRANSLATION_RETRIES + 2):
+    # Con escalada configurada, el último intento corre con el modelo fuerte:
+    # formaliza el "Sonnet para los nodos tercos" que se hacía a mano.
+    base = MAX_TRANSLATION_RETRIES + 1
+    total = base + (1 if escalation_model else 0)
+    for intento in range(1, total + 1):
+        modelo = escalation_model if intento > base else None
+        if modelo:
+            import sys
+
+            print(
+                f"  ↗ {target.get('node_id')}: escalando a {modelo} "
+                "(agotados los intentos con el modelo base)",
+                file=sys.stderr, flush=True,
+            )
         nt, tramos = _translate_node(
             caller, system=system, target=target, code=code,
             db_aliases=db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
+            model=modelo,
         )
         # El tic 'X = X' se cura acá, no en el retry: reintentar por esto quema
         # intentos (y plata) en un problema que una pasada de AST resuelve.
@@ -902,7 +921,7 @@ def _translate_checked(
             return nt, tramos
         motivo = "\n".join(f"    {i}. {m}" for i, m in enumerate(motivos, start=1))
 
-        if intento > MAX_TRANSLATION_RETRIES:
+        if intento >= total:
             raise NeedsHuman(
                 task="translation",
                 # La causa más informativa manda: "static_check_failed" sobre un
@@ -1138,6 +1157,7 @@ def _translate_pending(
                 review_note=review_notes.get(nid),
                 dependencies_context=deps_ctx,
                 allowed_imports=setup.allowed,
+                escalation_model=setup.escalation_model,
             )
         except NeedsHuman as exc:
             record_needs_human(

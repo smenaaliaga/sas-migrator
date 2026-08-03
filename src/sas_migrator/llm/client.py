@@ -60,6 +60,7 @@ class StructuredCaller(Protocol):
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T: ...
 
     def anunciar_config(self, *tasks: str) -> None: ...
@@ -292,15 +293,19 @@ class AnthropicCaller:
                 thinking=thinking, effort=effort,
             )
 
-    def _resolver_tarea(self, task: str, max_tokens: int | None = None) -> TaskConfig:
+    def _resolver_tarea(
+        self, task: str, max_tokens: int | None = None, model: str | None = None
+    ) -> TaskConfig:
         """Modelo, tope de salida, razonamiento y esfuerzo de una tarea.
 
         Punto ÚNICO de resolución: lo consume el request y lo consume el
         anuncio. Mientras siga así, el anuncio no puede describir una llamada
-        distinta de la que se hace.
+        distinta de la que se hace. ``model`` es el override por llamada (la
+        escalada de un nodo terco); el trace registra el modelo real vía
+        ``last_model``.
         """
         return TaskConfig(
-            model=self.config.models_by_task.get(task) or self.config.model,
+            model=model or self.config.models_by_task.get(task) or self.config.model,
             max_tokens=(
                 max_tokens
                 or self.config.max_tokens_by_task.get(task)
@@ -418,6 +423,7 @@ class AnthropicCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         system = self._system_param(system_blocks)
         messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
@@ -427,7 +433,7 @@ class AnthropicCaller:
         # Sin reset, una llamada que falla en transporte deja el usage de la
         # llamada ANTERIOR y el trace le atribuye tokens que no consumió.
         self.last_usage = None
-        cfg = self._resolver_tarea(task, max_tokens)
+        cfg = self._resolver_tarea(task, max_tokens, model)
         resolved_max_tokens = cfg.max_tokens
         resolved_model = cfg.model
         resolved_thinking = cfg.thinking

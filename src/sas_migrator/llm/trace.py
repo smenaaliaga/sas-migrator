@@ -80,6 +80,7 @@ class TracingCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         from sas_migrator.llm import costs
 
@@ -103,7 +104,7 @@ class TracingCaller:
         try:
             result = self._inner.call(
                 task=task, system_blocks=system_blocks, user_content=user_content,
-                output_model=output_model, max_tokens=max_tokens,
+                output_model=output_model, max_tokens=max_tokens, model=model,
             )
             record["outcome"] = "ok"
             return result

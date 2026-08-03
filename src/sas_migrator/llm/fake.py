@@ -43,6 +43,7 @@ class FakeCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         self.calls.append(
             {
@@ -50,6 +51,7 @@ class FakeCaller:
                 "system_blocks": list(system_blocks),
                 "user_content": user_content,
                 "output_model": output_model.__name__,
+                "model": model,
             }
         )
         if task not in self.responses:

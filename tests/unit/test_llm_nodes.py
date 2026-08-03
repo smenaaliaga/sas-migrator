@@ -607,6 +607,37 @@ def test_un_api_error_en_un_nodo_no_cancela_los_demas(ws: Path) -> None:
     assert "APIConnectionError" in items[0].detail
 
 
+def test_un_nodo_terco_escala_al_modelo_configurado_antes_de_needs_human(ws: Path) -> None:
+    """`llm.escalation_by_task.translation` formaliza el «Sonnet para los
+    nodos tercos»: agotados los reintentos con el modelo base, UN intento más
+    con el modelo fuerte antes de rendirse."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  escalation_by_task: {translation: claude-sonnet-5}\n",
+        encoding="utf-8",
+    )
+
+    def terco(user: str):
+        nt = _translation_fake(user)
+        if _header(user)["node_id"] == "CodeTask-2":
+            return nt.model_copy(update={"cells": ["def roto(:\n"]})
+        return nt
+
+    caller = FakeCaller({"translation": terco, "verify": _verify_fake})
+    runtime.set_caller(caller)
+    phases.run_translation(state, ws / "output", ws)
+
+    de_ese_nodo = [
+        c for c in caller.calls
+        if c["task"] == "translation" and '"node_id": "CodeTask-2"' in c["user_content"]
+    ]
+    assert [c["model"] for c in de_ese_nodo] == [None, None, None, "claude-sonnet-5"]
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].attempts == 4
+
+
 def test_un_nodo_terco_agota_su_presupuesto_y_los_demas_siguen(ws: Path) -> None:
     """El peor caso por nodo era ~20 llamadas de 128k de salida sin más techo
     que el presupuesto global — que corta la corrida entera. Con

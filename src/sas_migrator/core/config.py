@@ -141,6 +141,13 @@ class LlmConfig(_StrictSection):
     # el nodo que la quema. Al agotarse, el nodo cae a
     # needs_human(node_budget_exhausted) y los demás siguen.
     max_calls_per_node: int = 10
+    # Modelo de ESCALADA por tarea (opcional). Agotados los reintentos de la
+    # tarea con su modelo base, UN intento más con este modelo antes de
+    # needs_human — formaliza el "Sonnet para los nodos tercos" que se hacía a
+    # mano con rewind -n. Ojo: el prompt cache es POR MODELO, así que el
+    # intento escalado paga el prefijo frío.
+    #   escalation_by_task: {translation: claude-sonnet-5}
+    escalation_by_task: dict[str, str] = Field(default_factory=dict)
     # Cómo se obtiene el objeto estructurado:
     #   native → output_config.format (structured outputs del API)
     #   tool   → tool use no-strict + validación Pydantic local

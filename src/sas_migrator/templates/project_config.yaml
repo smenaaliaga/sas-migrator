@@ -90,6 +90,10 @@ llm:
   # terco caía en ~20 llamadas de 128k de salida sin más freno que el
   # presupuesto global; con el tope cae a needs_human y los demás siguen.
   # max_calls_per_node: 10
+  # Modelo de escalada por tarea: agotados los reintentos con el modelo base,
+  # UN intento más con este antes de needs_human. El cache es por modelo: el
+  # intento escalado paga prefijo frío.
+  # escalation_by_task: {translation: claude-sonnet-5}
   # Cómo se obtiene el objeto estructurado: auto | native | tool. Los
   # workspaces de Foundry sin structured_outputs habilitado necesitan `tool`;
   # `auto` lo detecta solo y degrada en la primera llamada.
