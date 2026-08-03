@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import yaml
+
 from sas_migrator.core.interview import post_analysis
 
 
@@ -151,6 +153,61 @@ def test_un_solo_flujo_no_pregunta_por_lote(tmp_path: Path) -> None:
     # Con un solo flujo y sin huérfanos no queda pregunta alguna: la tarjeta
     # entera desaparece (Q-B2-3 se eliminó por no tener consumidor).
     assert post_analysis.build_scope_flows_card(state) is None
+
+
+def test_pocas_tarjetas_no_ameritan_politica() -> None:
+    """La tarjeta de política existe para colapsar N interrupts; con 1 o 2 es
+    puro overhead — no aparece."""
+    from sas_migrator.core.models.interview import InterviewCard, Question
+
+    def _c(i: int) -> InterviewCard:
+        return InterviewCard(
+            card_id=f"B2-scope:native:N{i}", interview_type="post_analysis",
+            phase=4, block_id="B2-scope", title=f"Nodo {i}",
+            questions=[Question(id=f"Q-B2-4-N{i}", text="¿?",
+                                options=["Traducir a mano", "Excluir de la migración"],
+                                recommended_default="Excluir de la migración")],
+        )
+
+    assert post_analysis.build_codeless_policy_card([_c(1), _c(2)]) is None
+    politica = post_analysis.build_codeless_policy_card([_c(1), _c(2), _c(3)])
+    assert politica is not None
+    assert politica.questions[0].recommended_default == \
+        post_analysis.CODELESS_POLICY_OPTIONS[1], "aprobar en bloque es opt-in, no Enter"
+    assert "3 nodo(s)" in politica.questions[0].text
+
+
+def test_politica_de_mejoras_solo_con_riesgo_bajo_suficiente(tmp_path: Path) -> None:
+    """~20 interrupts idénticos en una migración real; el bloque solo cubre
+    las de riesgo bajo y revisar sigue siendo el default."""
+    state = tmp_path / "state"
+    state.mkdir()
+    fichas = [
+        {"id": f"M-{i:03d}", "category": "quality", "title": f"Mejora {i}",
+         "description": "d", "justification": "j", "impact": "low",
+         "effort": "low", "risk": "low" if i < 4 else "medium",
+         "recommendation": "r", "affected_nodes": [], "status": "proposed"}
+        for i in range(1, 6)
+    ]
+    (state / "improvements_proposed.yaml").write_text(
+        yaml.safe_dump({"improvements": fichas}), encoding="utf-8"
+    )
+    card = post_analysis.build_improvement_policy_card(state)
+    assert card is not None
+    assert "3 son de riesgo bajo" in card.questions[0].text.replace("; 3", "3") or \
+        "3" in card.questions[0].text
+    assert card.questions[0].recommended_default == \
+        post_analysis.IMPROVEMENT_POLICY_OPTIONS[1]
+    # solo las bajas van en la evidencia
+    assert all("riesgo low" in e for e in card.questions[0].evidence)
+
+    # sin suficientes bajas, no hay política que ofrecer
+    for f in fichas:
+        f["risk"] = "medium"
+    (state / "improvements_proposed.yaml").write_text(
+        yaml.safe_dump({"improvements": fichas}), encoding="utf-8"
+    )
+    assert post_analysis.build_improvement_policy_card(state) is None
 
 
 def test_los_huerfanos_se_presentan_con_su_nombre(tmp_path: Path) -> None:

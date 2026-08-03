@@ -122,8 +122,29 @@ def _ask_query_block(
 def _ask_improvements(
     state_dir: Path, collected: Collected, scope: set[str] | None = None, lote: str = ""
 ) -> None:
+    politica = post_analysis.build_improvement_policy_card(state_dir, scope)
+    bajas_en_bloque: set[str] = set()
+    if politica is not None:
+        pol_ans = ask(_con_lote(politica, lote))
+        collected.append((politica, pol_ans))
+        if (
+            _value_of(pol_ans, "Q-B5-POL")
+            == post_analysis.IMPROVEMENT_POLICY_OPTIONS[0]
+        ):
+            bajas_en_bloque = {
+                str(i.get("id"))
+                for i in post_analysis.pending_improvements(state_dir, scope)
+                if str(i.get("risk", "")).lower() == "low"
+            }
     for card in post_analysis.build_improvement_cards(state_dir, scope):
         imp_id = card.card_id.split(":", 1)[1]
+        if imp_id in bajas_en_bloque:
+            collected.append((card, CardAnswers(
+                card_id=card.card_id,
+                answers=[Answer(question_id=card.questions[0].id, value="Aprobar")],
+                free_text="aprobada en bloque (política: riesgo bajo)",
+            )))
+            continue
         card = _con_lote(card, lote)
         current = card
         while True:
@@ -161,9 +182,27 @@ def _ask_db_block(
     collected.append((step1, ans1))
 
     confirmed: list[str] = []
-    for card in post_analysis.build_placement_resolution_cards(state_dir, scope):
-        card = _con_lote(card, lote)
-        rans = ask(card)
+    resolves = list(post_analysis.build_placement_resolution_cards(state_dir, scope))
+    politica = post_analysis.build_prefix_policy_card(resolves)
+    en_bloque: str | None = None
+    if politica is not None:
+        pol_ans = ask(_con_lote(politica, lote))
+        collected.append((politica, pol_ans))
+        eleccion = _value_of(pol_ans, "Q-B4b-RP")
+        if eleccion != post_analysis.PREFIX_POLICY_OPTIONS[0]:
+            # "Todos son X" → la respuesta de cada tarjeta, sin interrupt.
+            indice = post_analysis.PREFIX_POLICY_OPTIONS.index(eleccion) - 1
+            en_bloque = post_analysis.PREFIX_OPTIONS[indice]
+    for card in resolves:
+        if en_bloque is not None:
+            rans = CardAnswers(
+                card_id=card.card_id,
+                answers=[Answer(question_id=card.questions[0].id, value=en_bloque)],
+                free_text="",
+            )
+        else:
+            card = _con_lote(card, lote)
+            rans = ask(card)
         collected.append((card, rans))
         if _value_of(rans, card.questions[0].id) == post_analysis.PREFIX_OPTIONS[0]:
             confirmed.append(card.card_id.split("B4b:resolve:", 1)[1])
@@ -357,7 +396,23 @@ def run_post_analysis_interview(state_dir: Path) -> dict:
         collected.append((mapping, ask(mapping)))
 
     _ask_query_block(state_dir, collected, scope, lote)
-    for card in post_analysis.build_codeless_node_cards(state_dir, scope):
+    codeless = post_analysis.build_codeless_node_cards(state_dir, scope)
+    politica = post_analysis.build_codeless_policy_card(codeless)
+    if politica is not None:
+        pol_ans = ask(_con_lote(politica, lote))
+        collected.append((politica, pol_ans))
+        if _value_of(pol_ans, "Q-B2-4P") == post_analysis.CODELESS_POLICY_OPTIONS[0]:
+            # En bloque: cada tarjeta recibe su recomendada, igual que Enter
+            # de a una — sin free_text: no hay descripción que inventar.
+            for card in codeless:
+                q = card.questions[0]
+                collected.append((card, CardAnswers(
+                    card_id=card.card_id,
+                    answers=[Answer(question_id=q.id, value=q.recommended_default)],
+                    free_text="",
+                )))
+            codeless = []
+    for card in codeless:
         card = _con_lote(card, lote)
         collected.append((card, ask(card)))
 

@@ -41,6 +41,9 @@ CONSUMERS: dict[str, tuple[str, str]] = {
     "Q-B4c-": ("core/interview/apply.py", "B4c:api:"),
     "Q-B5b-1": ("core/interview/apply.py", "Q-B5b-1"),
     "Q-B6-1": ("graph/interviews.py", "Q-B6-1"),  # «detener aquí» → stop marker
+    "Q-B2-4P": ("graph/interviews.py", "Q-B2-4P"),  # política nodos sin código
+    "Q-B4b-RP": ("graph/interviews.py", "Q-B4b-RP"),  # política de prefijos
+    "Q-B5-POL": ("graph/interviews.py", "Q-B5-POL"),  # política de mejoras
     "Q-EXEC-1": ("graph/nodes.py", "execution_authorized"),
     "Q-PLAN-1": ("core/interview/apply.py", "Q-PLAN-1"),
     "Q-{imp_id}": ("core/interview/apply.py", "B5:"),  # _improvement_decisions

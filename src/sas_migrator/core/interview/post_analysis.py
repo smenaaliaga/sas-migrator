@@ -68,6 +68,20 @@ CELL_LOGGING_OPTIONS = ["Sí, agregar logging de resultados", "No, notebooks sin
 IMPROVEMENT_OPTIONS = ["Aprobar", "Rechazar", "Explicar más"]
 IMPROVEMENT_DETAIL_OPTIONS = ["Aprobar", "Rechazar"]
 CLOSURE_OPTIONS = ["Sí, proceder al plan de traducción", "No, detener aquí"]
+# Tarjetas de POLÍTICA: colapsan N interrupts idénticos en 1 decisión, con
+# "revisar de a uno" siempre disponible — el mismo criterio que ya bajó las
+# consultas de inspección de 28 preguntas a 1.
+CODELESS_POLICY_OPTIONS = ["Aplicar a todos su opción recomendada", "Revisar de a uno"]
+PREFIX_POLICY_OPTIONS = [
+    "Revisar de a uno",
+    "Todos son bases de datos",
+    "Todos son archivos Excel",
+    "Todos son rutas de archivos (no BD)",
+]
+IMPROVEMENT_POLICY_OPTIONS = [
+    "Aprobar en bloque las de riesgo bajo y revisar el resto",
+    "Revisar todas de a una",
+]
 
 
 def _en_scope(node_id: object, scope: set[str] | None) -> bool:
@@ -365,6 +379,40 @@ def build_scope_flows_card(state_dir: Path) -> InterviewCard | None:
         "B2-scope",
         "Alcance de la migración",
         questions=questions,
+    )
+
+
+def build_codeless_policy_card(cards: list[InterviewCard]) -> InterviewCard | None:
+    """Política sobre los nodos sin código: N interrupts idénticos → 1.
+
+    Con 3+ tarjetas, primero se ofrece aplicar a todas su opción recomendada
+    (la misma que Enter elegiría de a una); «Revisar de a uno» sigue siendo
+    el default recomendado — aprobar en bloque es opt-in, no el camino de
+    Enter.
+    """
+    if len(cards) < 3:
+        return None
+    resumen = [
+        f"{c.title} → {c.questions[0].recommended_default}" for c in cards
+    ]
+    return _card(
+        "B2-codeless:policy",
+        "B2-scope",
+        "Nodos sin código — política",
+        questions=[
+            Question(
+                id="Q-B2-4P",
+                text=(
+                    f"Hay {len(cards)} nodo(s) sin código SAS en el .egp. "
+                    "¿Aplicamos a todos su opción recomendada, o los revisamos "
+                    "de a uno?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(CODELESS_POLICY_OPTIONS),
+                recommended_default=CODELESS_POLICY_OPTIONS[1],
+                evidence=resumen[:12],
+            )
+        ],
     )
 
 
@@ -1109,6 +1157,73 @@ def _improvement_question(item: dict, *, detail: bool) -> Question:
         recommended_default=recommended,
         evidence=evidence,
         context=str(item.get("description", "")),
+    )
+
+
+def build_prefix_policy_card(cards: list[InterviewCard]) -> InterviewCard | None:
+    """Política sobre los prefijos sin confirmar: N tarjetas → 1 si son todos
+    lo mismo. «Revisar de a uno» es el default — clasificar en bloque es
+    opt-in, y el caso real (prefijos que son todos hojas de un mismo Excel)
+    existe y costaba una tarjeta por prefijo."""
+    if len(cards) < 4:
+        return None
+    prefijos = [c.card_id.split("B4b:resolve:", 1)[1] for c in cards]
+    return _card(
+        "B4b:policy",
+        "B4b-db-connections",
+        "Prefijos sin confirmar — política",
+        questions=[
+            Question(
+                id="Q-B4b-RP",
+                text=(
+                    f"Quedan {len(cards)} prefijo(s) sin confirmar "
+                    f"({', '.join(prefijos[:8])}{'…' if len(prefijos) > 8 else ''}). "
+                    "¿Son todos lo mismo, o los revisamos de a uno?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(PREFIX_POLICY_OPTIONS),
+                recommended_default=PREFIX_POLICY_OPTIONS[0],
+                evidence=[c.title for c in cards][:12],
+            )
+        ],
+    )
+
+
+def build_improvement_policy_card(
+    state_dir: Path, scope: set[str] | None = None
+) -> InterviewCard | None:
+    """Política sobre las fichas M-xxx: aprobar en bloque las de riesgo bajo.
+
+    En una migración real eran ~20 interrupts seguidos con el mismo gesto.
+    Las de riesgo medio/alto SIEMPRE se revisan de a una; el bloque solo
+    cubre las bajas, y «revisar todas» sigue siendo el default recomendado.
+    """
+    items = pending_improvements(state_dir, scope)
+    bajas = [i for i in items if str(i.get("risk", "")).lower() == "low"]
+    if len(bajas) < 2 or len(items) < 3:
+        return None
+    return _card(
+        "B5:policy",
+        "B5-improvements",
+        "Mejoras propuestas — política",
+        questions=[
+            Question(
+                id="Q-B5-POL",
+                text=(
+                    f"El análisis propone {len(items)} mejora(s); {len(bajas)} "
+                    "son de riesgo bajo. ¿Las aprobamos en bloque y revisamos "
+                    "solo el resto, o vemos todas de a una?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(IMPROVEMENT_POLICY_OPTIONS),
+                recommended_default=IMPROVEMENT_POLICY_OPTIONS[1],
+                evidence=[
+                    f"{i.get('id')}: {i.get('title', '')} "
+                    f"(riesgo {i.get('risk')}, impacto {i.get('impact')})"
+                    for i in bajas
+                ][:12],
+            )
+        ],
     )
 
 
