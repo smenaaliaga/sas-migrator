@@ -302,6 +302,25 @@ def test_guion_incompleto_dice_que_falta(tmp_path: Path) -> None:
     assert "default: recommended" in result.output
 
 
+def test_guion_con_valor_invalido_corta_y_nombra_la_pregunta(tmp_path: Path) -> None:
+    """`answers_from_script` devuelve lo mismo para la misma tarjeta: dejar que
+    el grafo re-preguntara una respuesta rechazada era un bucle INFINITO. Un
+    valor inválido en el guion corta en el acto, nombrando la pregunta."""
+    ws = make_workspace(tmp_path)
+    script = tmp_path / "answers.yaml"
+    script.write_text(
+        "default: recommended\n"
+        "answers:\n"
+        "  B1-initial:\n"
+        '    Q-003: "quizás"\n',  # no es una opción de la lista
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(app, ["run", "-w", str(ws), "-a", str(script)])
+    assert result.exit_code == EXIT_USAGE
+    assert "Q-003" in result.output
+    assert "inválida" in result.output
+
+
 def test_rewind_a_una_fase_no_alcanzada_explica(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     result = CliRunner().invoke(app, ["rewind", "-w", str(ws), "-p", "6"])

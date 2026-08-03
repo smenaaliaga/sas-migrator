@@ -255,15 +255,36 @@ def _drive(session, result, script: dict | None):
     # era válido. Solo se ofrece cuando la tarjeta vuelve con validation_error:
     # dos tarjetas distintas seguidas no comparten respuestas.
     ultimo: dict | None = None
+    ultima_card: str | None = None
     try:
         while result.pending_card is not None:
             card = result.pending_card.model_dump(mode="json")
             if script is not None:
+                # Un guion devuelve LO MISMO para la misma tarjeta: dejar que
+                # el grafo re-pregunte una respuesta rechazada era un bucle
+                # infinito. Acá se corta en el acto, nombrando la culpable.
+                if card.get("validation_error"):
+                    culpable = card.get("invalid_question_id") or card["card_id"]
+                    raise _die(
+                        f"El guion dio una respuesta inválida en {card['card_id']} "
+                        f"({culpable}): {card['validation_error']}",
+                        hint="Corregí ese valor en el YAML — las opciones válidas "
+                        "son las que lista la tarjeta.",
+                    )
                 payload = answers_from_script(card, script)
+                if card["card_id"] == ultima_card and payload == ultimo:
+                    raise _die(
+                        f"El guion contesta '{card['card_id']}' siempre igual y la "
+                        "tarjeta vuelve a presentarse: bucle sin salida.",
+                        hint="Esa respuesta re-abre la tarjeta (p. ej. una "
+                        "contrapropuesta en texto libre): elegí una opción "
+                        "cerrada en el YAML.",
+                    )
             else:
                 payload = _prompt_card(
                     card, previous=ultimo if card.get("validation_error") else None
                 )
+            ultima_card = card["card_id"]
             ultimo = payload
             result = session.answer(payload)
             _echo_messages(result)
