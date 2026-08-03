@@ -80,8 +80,8 @@ def test_fewshot_off_no_contiene_log_y_conserva_la_forma_original() -> None:
     sin el binding `res = ` del pushdown. Protege evals grabados y cache."""
     off = prompt_builder._read_fewshot(False)
     assert "_log" not in off
-    assert "res = conn.exec_driver_sql" not in off
-    assert "conn.exec_driver_sql" in off  # la llamada sigue, sin binding
+    assert "res = conn.execute" not in off
+    assert "conn.execute" in off  # la llamada sigue, sin binding
     assert prompt_builder._read_fewshot() == off, "default = OFF"
 
 

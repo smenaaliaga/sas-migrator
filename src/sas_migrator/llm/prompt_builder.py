@@ -46,7 +46,7 @@ def _read_fewshot(cell_logging: bool = False) -> str:
     if not cell_logging:
         text = _LOG_CALL_RE.sub("", text)
         # El binding `res = ` del ejemplo pushdown existe solo por el log.
-        text = text.replace("res = conn.exec_driver_sql", "conn.exec_driver_sql")
+        text = text.replace("res = conn.execute", "conn.execute")
     return text
 
 
@@ -212,7 +212,7 @@ def build_project_context(
             " produce un resultado importante agrega UNA sola línea:\n"
             '- DataFrame de salida (pandas/hybrid): `_log("cruce", cruce)`.\n'
             "- Escritura SQL (pushdown/passthrough): captura el resultado del"
-            " execute y loguea su rowcount: `res = conn.exec_driver_sql(...)` →"
+            " execute y loguea su rowcount: `res = conn.execute(text(...), params)` →"
             ' `_log("DELETE GOB.dbo.RESUMEN", res.rowcount)`. PROHIBIDO un query'
             " extra (SELECT COUNT) solo para loguear.\n"
             "- Máximo una llamada por celda; solo resultados que importan (no"

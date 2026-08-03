@@ -12,6 +12,6 @@ sas_code: |
     disconnect from plat;
   quit;
 expect:
-  cells_regex_all: ["(?i)delete from", "read_sql|exec_driver_sql|execute"]
-  forbid: ["to_parquet", "duckdb"]
+  cells_regex_all: ["(?i)delete from", 'text\(', "read_sql|execute"]
+  forbid: ["to_parquet", "duckdb", "exec_driver_sql"]
   min_cells: 1

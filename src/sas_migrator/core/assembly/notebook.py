@@ -203,6 +203,41 @@ def _sql_with_dead_placeholder(tree: ast.AST) -> str | None:
     return None
 
 
+# Estilo canónico de parámetros SQL: binds con NOMBRE (`text()` + `:param`).
+# Reglas y few-shots enseñaban dos estilos a la vez (`?` posicional vía
+# exec_driver_sql y `:nombre` vía text()) y el modelo los cruzaba: `text()`
+# con `?` parsea, pasa todos los chequeos y revienta recién contra la base.
+_QUOTED_SQL_LITERAL = re.compile(r"'[^']*'")
+
+
+def _sql_positional_placeholder(tree: ast.AST) -> str | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            flat = "".join(
+                v.value
+                if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                else _PLACEHOLDER
+                for v in node.values
+            )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            flat = node.value
+        else:
+            continue
+        if not _SQL_STATEMENT.search(flat):
+            continue
+        # Un '?' dentro de un literal SQL ('¿stock?') no es un placeholder.
+        if "?" in _QUOTED_SQL_LITERAL.sub("''", flat):
+            return " ".join(flat.replace(_PLACEHOLDER, "{…}").split())[:120]
+    return None
+
+
+def _exec_driver_sql_call(tree: ast.AST) -> bool:
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "exec_driver_sql"
+        for node in ast.walk(tree)
+    )
+
+
 # Rutas absolutas literales (hardening): el SAS original vive lleno de rutas
 # de otro mundo (servidores SAS, unidades de red); el estándar de traducción
 # es ruta RELATIVA al workspace + warning. Se detecta sobre los strings del
@@ -681,6 +716,21 @@ def check_node_translation_all(
                 "sql_no_op",
                 f"'WHERE 1=1' sin predicados: {sql} — el filtro del SAS original "
                 "se perdió y la consulta trae la tabla entera",
+            )
+        sql = _sql_positional_placeholder(tree)
+        if sql is not None:
+            add(
+                "sql_paramstyle",
+                f"placeholder posicional '?' en el SQL: {sql} — los parámetros "
+                "van con NOMBRE: text(\"... WHERE x = :x\") + params={'x': x}. "
+                "Mezclar estilos ('?' con text()) revienta recién contra la base",
+            )
+        if _exec_driver_sql_call(tree):
+            add(
+                "sql_paramstyle",
+                "exec_driver_sql fuerza placeholders posicionales del driver — "
+                "el estándar del proyecto es conn.execute(text(sql), params) "
+                "con binds :nombre",
             )
         lineno = _swallowed_exception(tree)
         if lineno is not None:

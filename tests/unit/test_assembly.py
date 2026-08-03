@@ -428,6 +428,43 @@ def test_sin_macro_params_el_chequeo_de_parametros_no_corre() -> None:
     assert check_node_translation_all(nt) == []
 
 
+def test_placeholder_posicional_en_sql_no_pasa_el_chequeo() -> None:
+    """`text()` con `?` parsea, pasa los chequeos del driver y revienta recién
+    contra la base. El proyecto tiene UN estilo de parámetros: binds `:nombre`."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    nt = _nt("N1", [
+        'sql = "SELECT a FROM t WHERE periodo = ?"\n'
+        "df = pd.read_sql(text(sql), engine, params=(periodo,))\n"
+    ], imports=["from sqlalchemy import text"])
+    assert "sql_paramstyle" in [f.reason for f in check_node_translation_all(nt)]
+
+
+def test_exec_driver_sql_no_pasa_el_chequeo() -> None:
+    """exec_driver_sql fuerza el paramstyle posicional del driver: es la puerta
+    por la que el estilo `?` volvía a entrar aunque las reglas dijeran text()."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    nt = _nt("N1", [
+        "with engine.begin() as conn:\n"
+        "    conn.exec_driver_sql('DELETE FROM t')\n"
+    ])
+    assert [f.reason for f in check_node_translation_all(nt)] == ["sql_paramstyle"]
+
+
+def test_binds_con_nombre_pasan_y_un_signo_en_un_literal_no_confunde() -> None:
+    """El estilo canónico pasa limpio, y un `?` dentro de un literal SQL
+    (`'¿stock?'`) no es un placeholder — falso positivo acá = nodo bueno
+    mandado a needs_human, que es el error caro."""
+    from sas_migrator.core.assembly.notebook import check_node_translation_all
+
+    ok = _nt("N1", [
+        "sql = \"SELECT a FROM t WHERE periodo = :periodo AND tipo = '¿stock?'\"\n"
+        'df = pd.read_sql(text(sql), engine, params={"periodo": periodo})\n'
+    ], imports=["from sqlalchemy import text"])
+    assert check_node_translation_all(ok) == []
+
+
 def test_una_macro_var_declarada_vale_para_todas_sus_grafias() -> None:
     """En SAS `&Year` y `&YEAR` son la misma variable. En Python son dos
     nombres y el código traducido usa la grafía que traía el SAS, así que las

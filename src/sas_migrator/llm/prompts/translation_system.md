@@ -43,6 +43,10 @@ están abajo; el user te dice cuál aplica.
   - `FROM TABLAS.BD_R{ANIO}{TRIM}` ✓ (el nombre es dinámico, no lo congeles)
   - Nunca escribas `{var}` en un string SIN la `f` para esquivar esta regla:
     las llaves llegan literales a la base y la consulta falla.
+- Los binds SIEMPRE con NOMBRE: `text(...)` + `:param`. PROHIBIDO el
+  placeholder posicional `?` y PROHIBIDO `exec_driver_sql` — un solo estilo
+  de parámetros en todo el proyecto. `text()` con `?` compila, pasa los
+  chequeos del driver y revienta recién contra la base.
 - PROHIBIDO rutas absolutas literales (`C:\...`, `\\servidor\...`,
   `/ruta/unix/...`): las rutas del SAS original se reemplazan por rutas
   RELATIVAS al workspace con `pathlib` (`Path("salidas") / "x.csv"`),

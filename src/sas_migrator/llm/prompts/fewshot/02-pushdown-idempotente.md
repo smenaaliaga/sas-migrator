@@ -24,10 +24,10 @@ quit;
   "node_id": "proc-sql-join",
   "node_label": "Resumen por región",
   "strategy": "sql_pushdown",
-  "imports": [],
+  "imports": ["from sqlalchemy import text"],
   "cells": [
-    "sql_resumen = \"\"\"\nSELECT a.id, b.region, SUM(a.monto) AS total\nFROM GOB.dbo.VENTAS a\nINNER JOIN GOB.dbo.SUCURSALES b ON a.suc = b.suc\nWHERE a.periodo = ?\nGROUP BY a.id, b.region\n\"\"\"\nresumen = pd.read_sql(sql_resumen, engine, params=(periodo,))\n_log(\"resumen\", resumen)\n",
-    "with engine.begin() as conn:\n    res = conn.exec_driver_sql(\"DELETE FROM GOB.dbo.RESUMEN WHERE periodo = ?\", (periodo,))\n    _log(\"DELETE GOB.dbo.RESUMEN\", res.rowcount)\nresumen.to_sql(\"RESUMEN\", engine, schema=\"dbo\", if_exists=\"append\", index=False)\n"
+    "sql_resumen = \"\"\"\nSELECT a.id, b.region, SUM(a.monto) AS total\nFROM GOB.dbo.VENTAS a\nINNER JOIN GOB.dbo.SUCURSALES b ON a.suc = b.suc\nWHERE a.periodo = :periodo\nGROUP BY a.id, b.region\n\"\"\"\nresumen = pd.read_sql(text(sql_resumen), engine, params={\"periodo\": periodo})\n_log(\"resumen\", resumen)\n",
+    "with engine.begin() as conn:\n    res = conn.execute(text(\"DELETE FROM GOB.dbo.RESUMEN WHERE periodo = :periodo\"), {\"periodo\": periodo})\n    _log(\"DELETE GOB.dbo.RESUMEN\", res.rowcount)\nresumen.to_sql(\"RESUMEN\", engine, schema=\"dbo\", if_exists=\"append\", index=False)\n"
   ],
   "traceability": {
     "sas_construct": "PROC SQL CREATE TABLE con INNER JOIN y agregación",
@@ -43,4 +43,5 @@ quit;
 Nota: el reemplazo estilo SAS es `DELETE FROM` + append — nunca `DROP TABLE`
 ni `if_exists="replace"`. `&periodo` es `macro_params`: se usa el NOMBRE
 (`periodo`, definido en la celda de parámetros), jamás el literal, y viaja
-como parámetro del SQL (`?`), nunca interpolado en un f-string.
+como bind con nombre (`:periodo` + `params={"periodo": periodo}`), nunca
+interpolado en un f-string ni como `?` posicional.
