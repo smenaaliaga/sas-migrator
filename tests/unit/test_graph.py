@@ -167,14 +167,14 @@ def _artifact_snapshot(ws: Path) -> dict[str, object]:
 
 
 def test_two_runs_produce_identical_artifacts(tmp_path: Path) -> None:
-    from sas_migrator.core.reset import reset_workspace
+    from sas_migrator.core.utils.workspace_reset import apply_reset, plan_reset
 
     ws, egp = make_workspace(tmp_path)
 
     build_graph().invoke(initial_state(ws, egp))
     first = _artifact_snapshot(ws)
 
-    reset_workspace(ws)
+    apply_reset(plan_reset(ws))
     build_graph().invoke(initial_state(ws, egp))
     second = _artifact_snapshot(ws)
 
