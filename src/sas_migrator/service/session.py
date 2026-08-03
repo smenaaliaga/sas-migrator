@@ -132,7 +132,10 @@ class MigrationSession:
         state_dir = self.workspace / "state"
         try:
             return batches.pending_flows(state_dir, ignored=load_ignored_nodes(state_dir))
-        except Exception:
+        except batches.BatchesError:
+            # Lotes ilegibles: el cierre ya lo registró en needs_human y
+            # status lo declara — acá solo significa "no hay lote que abrir".
+            # Cualquier otra excepción propaga: visible y reanudable.
             return []
 
     def retry_gate(self) -> SessionResult:

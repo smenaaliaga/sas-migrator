@@ -118,10 +118,11 @@ def _project_migration_state(
     # gasto), agregado por task. Antes el campo existía y quedaba {} siempre.
     try:
         from sas_migrator.llm.costs import run_totals
-
-        totals = run_totals(ws / "state")
-    except Exception:
+    except ImportError:
+        # Extra `llm` no instalado (stub_mode): no hay gasto que proyectar.
         totals = {}
+    else:
+        totals = run_totals(ws / "state")
     ms = MigrationState(
         project_name=Path(state.get("egp_file", "")).stem,
         egp_file=state.get("egp_file"),

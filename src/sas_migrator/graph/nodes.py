@@ -96,15 +96,24 @@ def phase3_profiling(state: MigrationGraphState) -> dict:
             except Exception as exc:  # perfil fallido se reporta, no revienta
                 profiles.append({"file_path": str(f), "file_type": f.suffix.lstrip("."), "error": str(exc)})
     _dump_json(st / "profile_report.json", profiles)
+    # Un perfil fallido no bloquea el gate 3 A PROPÓSITO: su consumidor es la
+    # tarjeta B3 de la entrevista (que ofrece automatizar la preparación y
+    # escribe el playbook) — bloquear antes impediría justamente ese camino.
+    # Pero tampoco puede pasar en silencio: se cuenta en la nota de fase.
+    fallidos = sum(1 for p in profiles if isinstance(p, dict) and p.get("error"))
+    sufijo = f" · {fallidos} con error (los pregunta la entrevista)" if fallidos else ""
 
     if state.get("stub_mode", True):
         stubs.stub_file_mapping(st)
-        note = f"fase 3: {len(profiles)} perfil(es) + matching (stub)"
+        note = f"fase 3: {len(profiles)} perfil(es){sufijo} + matching (stub)"
     else:
         from sas_migrator.llm.phases import run_matching
 
         counts = run_matching(st, ws)
-        note = f"fase 3: {len(profiles)} perfil(es) + matching (LLM: {counts['mappings']})"
+        note = (
+            f"fase 3: {len(profiles)} perfil(es){sufijo} + matching "
+            f"(LLM: {counts['mappings']})"
+        )
     return {"current_phase": 3, "notes": [note]}
 
 
