@@ -105,6 +105,108 @@ def batches_summary(state_dir: Path) -> tuple[dict, list[str]]:
     return resumen, problemas
 
 
+def decisions_summary(state_dir: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    """Las decisiones humanas registradas, en una línea cada una.
+
+    Antes solo se veía la tarjeta PENDIENTE (`status`); lo ya decidido vivía
+    repartido en ocho YAML y la única vista consolidada era DECISIONS.md — que
+    recién existe en la fase 8.
+    """
+    from sas_migrator.core.utils.fsio import load_yaml
+
+    filas: list[tuple[str, str]] = []
+    problemas: list[str] = []
+
+    def _carga(nombre: str):
+        path = state_dir / nombre
+        if not path.exists():
+            return None
+        try:
+            return load_yaml(path)
+        except Exception as exc:
+            problemas.append(f"{nombre} ilegible: {exc}")
+            return None
+
+    doc = _carga("ignored_nodes.yaml")
+    if doc is not None:
+        ids = [str(n) for n in (doc.get("ignored_nodes") or [])]
+        detalle = f"{len(ids)} nodo(s) excluido(s)"
+        if ids:
+            detalle += ": " + ", ".join(ids[:5]) + ("…" if len(ids) > 5 else "")
+        filas.append(("Alcance", detalle))
+
+    doc = _carga("translation_batches.yaml")
+    if doc is not None:
+        lotes = doc.get("batches") or []
+        cerrados = [b for b in lotes if b.get("status") == "closed"]
+        abiertos = [b for b in lotes if b.get("status") == "open"]
+        detalle = f"{len(cerrados)} lote(s) cerrado(s)"
+        if abiertos:
+            detalle += f" · lote {abiertos[0].get('number')} en curso"
+        filas.append(("Lotes", detalle))
+
+    doc = _carga("placement_decisions.yaml")
+    if doc is not None:
+        partes = []
+        if doc.get("confirmed_prefixes"):
+            partes.append("BD: " + ", ".join(map(str, doc["confirmed_prefixes"])))
+        if doc.get("excel_prefixes"):
+            partes.append("Excel: " + ", ".join(map(str, doc["excel_prefixes"])))
+        if doc.get("noise_prefixes"):
+            partes.append("archivos: " + ", ".join(map(str, doc["noise_prefixes"])))
+        filas.append(("Prefijos", " · ".join(partes) or "sin resoluciones"))
+
+    doc = _carga("db_connections.yaml")
+    if doc is not None:
+        conns = doc.get("connections") or []
+        detalle = " · ".join(
+            f"{c.get('alias')}→{c.get('database')}"
+            + (" (supuesta)" if c.get("assumed") else "")
+            for c in conns
+        )
+        filas.append(("Conexiones BD", detalle or "ninguna"))
+
+    doc = _carga("api_connections.yaml")
+    if doc is not None:
+        conns = doc.get("connections") or []
+        detalle = " · ".join(
+            f"{c.get('host')} ({c.get('mode')})" for c in conns
+        )
+        filas.append(("Conexiones API", detalle or "ninguna"))
+
+    doc = _carga("macro_params.yaml")
+    if doc is not None:
+        valores = doc.get("values") or doc.get("macro_params") or {}
+        detalle = ", ".join(f"{k}={v}" for k, v in list(valores.items())[:8])
+        filas.append(("Macro params", detalle or "sin valores dictados"))
+
+    doc = _carga("cell_logging.yaml")
+    if doc is not None:
+        enabled = bool((doc.get("cell_logging") or {}).get("enabled"))
+        filas.append(("Logging por celda", "sí" if enabled else "no"))
+
+    doc = _carga("approved_improvements.yaml")
+    if doc is not None:
+        por_status: dict[str, int] = {}
+        for i in doc.get("improvements") or []:
+            s = str(i.get("status", "?"))
+            por_status[s] = por_status.get(s, 0) + 1
+        detalle = " · ".join(f"{k} {v}" for k, v in sorted(por_status.items()))
+        filas.append(("Mejoras M-xxx", detalle or "ninguna"))
+
+    plan = state_dir / "translation_plan.json"
+    if plan.exists():
+        try:
+            doc = json.loads(plan.read_text(encoding="utf-8"))
+            filas.append(
+                ("Plan", "aprobado" if doc.get("user_approved") else "SIN aprobar")
+            )
+        except Exception as exc:
+            problemas.append(f"translation_plan.json ilegible: {exc}")
+
+    return filas, problemas
+
+
 def confidence_summary(state_dir: Path) -> tuple[dict, list[str]]:
     """Distribución de confianza + veredictos del verificador."""
     out: dict = {}

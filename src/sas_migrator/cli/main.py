@@ -478,6 +478,10 @@ def run(
     check: bool = typer.Option(
         True, "--check/--no-check", help="Verificar la credencial antes de arrancar."
     ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y",
+        help="No preguntar aunque haya una migración en curso.",
+    ),
 ) -> None:
     """Corre la migración completa desde la fase 0.
 
@@ -514,6 +518,19 @@ def run(
             )
 
     session = _session(ws)
+    # `run` sobre un workspace en curso re-invoca desde el principio; el
+    # comando para continuar es `resume`. Interactivo se confirma; con guion,
+    # stub o --yes no (CI y scripts no pueden contestar prompts).
+    if not yes and not stub and answers_file is None:
+        from sas_migrator.service import SessionStatus
+
+        if session.status().status != SessionStatus.NOT_STARTED:
+            typer.confirm(
+                "Ya hay una migración en curso en este workspace "
+                "(`sas-migrator resume` la continúa; `status` muestra dónde va). "
+                "¿Correr `run` igual?",
+                abort=True,
+            )
     try:
         result = session.start(egp, stub_mode=stub)
     except FileNotFoundError as exc:
@@ -957,6 +974,108 @@ def status(
 
 
 # ── Integración ──────────────────────────────────────────────────────────────
+
+
+@app.command(rich_help_panel=PANEL_INSPECT)
+def decisions(workspace: Path = _ws_option()) -> None:
+    """Las decisiones humanas registradas en state/ — solo lectura.
+
+    `status` muestra la tarjeta PENDIENTE; esto muestra lo ya decidido:
+    alcance, lotes, prefijos, conexiones, macro params, mejoras y plan. La
+    vista consolidada existía recién en la fase 8 (DECISIONS.md).
+    """
+    from sas_migrator.service import inspect as ws_inspect
+
+    ws = _resolve_ws(workspace)
+    filas, problemas = ws_inspect.decisions_summary(ws / "state")
+    typer.echo(f"Workspace: {ws}")
+    typer.echo("")
+    if not filas and not problemas:
+        typer.echo("Sin decisiones registradas todavía (la entrevista no corrió).")
+        raise typer.Exit(code=EXIT_OK)
+    for nombre, detalle in filas:
+        typer.echo(f"  {nombre:18} {detalle}")
+    for p in problemas:
+        typer.secho(f"  ⚠ {p}", fg=typer.colors.YELLOW)
+    typer.echo("")
+    typer.echo(
+        "Para cambiar una decisión: `sas-migrator rewind --phase 4` re-abre la "
+        "entrevista (las respuestas se re-preguntan)."
+    )
+
+
+def _template_de_tarjeta(card) -> list[str]:
+    lineas = [f"  {card.card_id}:"]
+    for q in card.questions:
+        if q.options:
+            lineas.append(f"    # opciones: {' | '.join(q.options)}")
+        valor = q.recommended_default or ""
+        lineas.append(f'    {q.id}: "{valor}"')
+    return lineas
+
+
+@app.command("answers-template", rich_help_panel=PANEL_INTEGRATION)
+def answers_template(
+    workspace: Path = _ws_option(),
+    output: Path = typer.Option(
+        None, "--output", "-o", help="Escribir a un archivo en vez de stdout."
+    ),
+) -> None:
+    """Esqueleto de --answers-file con las tarjetas de ESTE workspace.
+
+    El formato vivía solo en un docstring y los card_id/question_id había que
+    descubrirlos corriendo la entrevista. Las tarjetas no listadas caen al
+    camino recomendado (`default: recommended`), así que el guion sirve
+    aunque el análisis todavía no haya corrido.
+    """
+    from sas_migrator.core import batches
+    from sas_migrator.core.interview import initial, post_analysis
+
+    ws = _resolve_ws(workspace)
+    state = ws / "state"
+    lineas = [
+        "# Guion para `sas-migrator run --answers-file` de este workspace.",
+        "# Las tarjetas no listadas caen al camino recomendado.",
+        "default: recommended",
+        "answers:",
+    ]
+    lineas.extend(_template_de_tarjeta(initial.build_initial_card(state)))
+
+    def _agrega(builder, *args):
+        try:
+            built = builder(*args)
+        except Exception:
+            return  # el artefacto que necesita aún no existe: fase no corrida
+        cards = built if isinstance(built, list) else [built] if built else []
+        for card in cards:
+            lineas.extend(_template_de_tarjeta(card))
+
+    scope = None
+    try:
+        scope = batches.in_scope_node_ids(state)
+    except Exception:
+        pass
+    _agrega(post_analysis.build_scope_flows_card, state)
+    _agrega(post_analysis.build_next_batch_card, state)
+    _agrega(post_analysis.build_mapping_card, state, scope)
+    _agrega(post_analysis.build_query_policy_card, state, scope)
+    _agrega(post_analysis.build_codeless_node_cards, state, scope)
+    _agrega(post_analysis.build_preprocessing_card, state)
+    _agrega(post_analysis.build_macro_params_card, state, scope)
+    _agrega(post_analysis.build_db_step1_card, state)
+    _agrega(post_analysis.build_placement_resolution_cards, state, scope)
+    _agrega(post_analysis.build_db_connection_card, state)
+    _agrega(post_analysis.build_api_connection_cards, state, scope)
+    _agrega(post_analysis.build_improvement_policy_card, state, scope)
+    _agrega(post_analysis.build_improvement_cards, state, scope)
+    _agrega(post_analysis.build_cell_logging_card, state)
+
+    texto = "\n".join(lineas) + "\n"
+    if output is not None:
+        output.write_text(texto, encoding="utf-8")
+        typer.echo(f"Guion escrito en {output}")
+    else:
+        typer.echo(texto)
 
 
 @app.command(rich_help_panel=PANEL_INTEGRATION)

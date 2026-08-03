@@ -320,6 +320,42 @@ def test_status_declara_un_artefacto_ilegible_en_vez_de_ocultarlo(tmp_path: Path
     assert any("translation_batches" in p for p in doc["problems"])
 
 
+def test_decisions_lista_lo_ya_decidido(tmp_path: Path) -> None:
+    """`status` muestra la tarjeta pendiente; lo DECIDIDO no se veía hasta el
+    DECISIONS.md de la fase 8."""
+    ws = make_workspace(tmp_path)
+    assert CliRunner().invoke(app, ["run", "-w", str(ws), "--stub"]).exit_code == 0
+    result = CliRunner().invoke(app, ["decisions", "-w", str(ws)])
+    assert result.exit_code == 0
+    assert "Alcance" in result.output
+    assert "rewind --phase 4" in result.output
+
+
+def test_answers_template_lista_las_tarjetas_del_workspace(tmp_path: Path) -> None:
+    """El formato del guion vivía en un docstring y los ids había que
+    descubrirlos corriendo la entrevista."""
+    ws = make_workspace(tmp_path)
+    assert CliRunner().invoke(app, ["run", "-w", str(ws), "--stub"]).exit_code == 0
+    result = CliRunner().invoke(app, ["answers-template", "-w", str(ws)])
+    assert result.exit_code == 0
+    assert "default: recommended" in result.output
+    assert "B1-initial:" in result.output
+    assert "Q-003" in result.output
+    assert "# opciones:" in result.output
+
+
+def test_run_sobre_migracion_en_curso_confirma(tmp_path: Path) -> None:
+    """`run` re-invoca desde el principio; el comando para continuar es
+    `resume` — y pisar una corrida en curso merece una pregunta."""
+    ws = make_workspace(tmp_path)
+    assert CliRunner().invoke(app, ["run", "-w", str(ws), "--stub"]).exit_code == 0
+    result = CliRunner().invoke(
+        app, ["run", "-w", str(ws), "--no-check"], input="n\n"
+    )
+    assert result.exit_code != 0
+    assert "en curso" in result.output
+
+
 def test_guion_con_valor_invalido_corta_y_nombra_la_pregunta(tmp_path: Path) -> None:
     """`answers_from_script` devuelve lo mismo para la misma tarjeta: dejar que
     el grafo re-preguntara una respuesta rechazada era un bucle INFINITO. Un
