@@ -1009,6 +1009,43 @@ def test_undefined_name_marca_el_nodo_pero_lo_emite(tmp_path: Path) -> None:
     assert "total = bd_ctsi['DATO'].sum()" in codigo
 
 
+def test_la_regla_de_negocio_encabeza_el_nodo_en_el_notebook(tmp_path: Path) -> None:
+    """`business_rule` se persistía en state/ y nunca se renderizaba: el revisor
+    abría el notebook y leía la lista de constructos SAS en vez de qué hace el
+    nodo. Ahora va arriba, en prosa, y el ancla `## label` queda intacta para
+    el audit."""
+    from sas_migrator.core.models.translation import Traceability
+
+    regla = "Detecta los analíticos que NO están en la tabla de clasificaciones."
+    limpio = _nt("A", ["x = 1\n"], traceability=Traceability(
+        sas_construct="PROC SQL CREATE TABLE", business_rule=regla))
+    assemble_notebooks(_plan("A"), {"A": limpio}, tmp_path / "ok")
+    nb = _read_nb(tmp_path / "ok" / "NB-01_demo.ipynb")
+    md = next(s for s in ["".join(c["source"]) for c in nb["cells"]]
+              if s.startswith("## Nodo A"))
+    assert md.startswith("## Nodo A\n\n" + regla), md
+    assert "PROC SQL CREATE TABLE" in md  # el construct sigue, como metadato
+
+    # Un nodo degradado la conserva dentro del banner.
+    degradado = _nt("A", ["total = sin_definir.sum()\n"], traceability=Traceability(
+        business_rule=regla))
+    _, failures = assemble_notebooks(_plan("A"), {"A": degradado}, tmp_path / "deg")
+    assert [f.reason for f in failures] == ["undefined_name"]
+    nb = _read_nb(tmp_path / "deg" / "NB-01_demo.ipynb")
+    banner = next(s for s in ["".join(c["source"]) for c in nb["cells"]]
+                  if s.startswith("## Nodo A"))
+    assert f"> **Qué hace:** {regla}" in banner
+
+
+def test_sin_regla_de_negocio_el_encabezado_no_cambia(tmp_path: Path) -> None:
+    """Traducción vieja o modelo que no la escribió: nada de líneas en blanco
+    ni encabezados a medio armar."""
+    assemble_notebooks(_plan("A"), {"A": _nt("A", ["x = 1\n"])}, tmp_path / "output")
+    nb = _read_nb(tmp_path / "output" / "NB-01_demo.ipynb")
+    sources = ["".join(c["source"]) for c in nb["cells"]]
+    assert "## Nodo A\n\n*confianza: low*" in sources
+
+
 def test_name_defined_by_an_earlier_node_is_visible(tmp_path: Path) -> None:
     translations = {
         "A": _nt("A", ["bd_ctsi = pd.DataFrame({'DATO': [1.0]})\n"]),

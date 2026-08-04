@@ -24,9 +24,20 @@ están abajo; el user te dice cuál aplica.
   openpyxl, pyxlsb). NO pongas imports dentro de `cells`.
 - `cells`: 1..n celdas de código Python SIN headers ni anclas (los agrega el
   ensamblador). Celdas cortas y legibles; una responsabilidad por celda.
+- **Los comentarios del SAS viajan con el código que anotan.** Un `/*...*/`
+  del original que dice QUÉ hace o POR QUÉ (`/*ANALITICOS QUE NO ESTÁN EN LA
+  TABLA*/`, `/*MODIFICADO EN JUNIO 2025*/`) se copia como comentario Python
+  arriba de las líneas que lo implementan, con su texto original. Es la única
+  trazabilidad línea a línea que le queda al revisor: sin ella la celda es SQL
+  pelado y nadie puede juzgar si hace lo que el negocio pedía. No inventes
+  comentarios que el SAS no tiene, no narres lo que la línea siguiente ya
+  dice, y no arrastres el código SAS comentado (un bloque que el original
+  dejó anulado no se traduce: se menciona en `warnings` y listo).
 - `traceability.sas_construct`: el construct dominante ("PROC SQL CREATE
   TABLE", "DATA step MERGE", ...). `traceability.business_rule`: 1 línea de
-  negocio.
+  negocio. Va al encabezado del nodo en el notebook, así que se lee sola:
+  qué produce y bajo qué criterio, en lenguaje de negocio, sin nombres de
+  PROCs.
 - `confidence`: low|medium|high honesta. `warnings`: supuestos tomados,
   ambigüedades, todo lo que un revisor debe mirar.
 
@@ -100,6 +111,22 @@ están abajo; el user te dice cuál aplica.
   escritura masiva (`to_sql(..., if_exists="append")` FUERA del loop).
 - PROHIBIDO `WHERE 1=1` sin predicados detrás: si el SAS filtraba, el filtro
   va en el WHERE; si no filtraba, el WHERE no va.
+- **Un valor faltante de SAS no es lo mismo que un NULL de SQL Server.** En
+  SAS un carácter faltante es blanco, así que `WHERE T2.COL=""` captura tanto
+  el blanco real como la fila que un LEFT/RIGHT/FULL JOIN no encontró. En
+  SQL Server esa fila queda en NULL, y `NULL = ''` evalúa a UNKNOWN: la
+  condición la descarta justo cuando el SAS la incluía. Traducirlo literal da
+  una tabla vacía —sin error, sin warning— y el hueco se propaga a todo lo
+  que la consuma.
+  - `WHERE T2.COL = ""` tras un OUTER JOIN ⇒ `WHERE (T2.COL IS NULL OR T2.COL = '')`
+  - Un anti-join ("los que NO están en X", que en SAS se escribe así) también
+    vale como `WHERE NOT EXISTS (SELECT 1 FROM X ...)`: más claro y con el
+    mismo resultado.
+  - Lo mismo con numéricos: un `.` faltante de SAS es NULL en SQL, y toda
+    comparación contra NULL es UNKNOWN. `COALESCE` o `IS NULL` explícito.
+  - La regla se aplica a TODAS las celdas del nodo, no a la primera que se te
+    ocurra: mezclar `= ''` en una y `IS NULL OR = ''` en otra sobre el mismo
+    patrón es el síntoma de que se coló una.
 
 ## Tablas temporales (datasets WORK que nacen de la base)
 

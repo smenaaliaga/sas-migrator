@@ -156,6 +156,14 @@ Mecánica de una traducción:
    issues como nota. Nunca bloquea: si él falla, la traducción queda
    `unverified` a la vista de la auditoría.
 
+Lo que el traductor recibe incluye los **comentarios del SAS original** —el
+código va verbatim al prompt— y el contrato le pide devolverlos como comentario
+Python arriba del código que los implementa: son la única trazabilidad línea a
+línea que le queda al revisor, y sin ellos una celda es SQL pelado que nadie
+puede juzgar contra la intención del negocio. La `business_rule` del nodo, en
+la misma línea de razonamiento, **encabeza el nodo en el notebook** en vez de
+morir en `state/`.
+
 Presupuestos y robustez: tope global de la corrida
 (`llm.max_run_cost_usd`, reanudable), tope por nodo
 (`llm.max_calls_per_node` → `needs_human` sin frenar a los demás), escalada
@@ -214,6 +222,15 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   con binds `:nombre`. El `?` posicional y `exec_driver_sql` están prohibidos
   y el chequeo `sql_paramstyle` los rechaza — mezclar estilos compila y
   revienta recién contra la base.
+- **Los valores faltantes no se traducen literales.** Un carácter faltante de
+  SAS es blanco, así que `WHERE T2.COL=""` tras un OUTER JOIN captura la fila
+  sin match; en SQL Server esa fila es NULL y `NULL = ''` es UNKNOWN, con lo
+  que la condición descarta justo lo que el SAS incluía y la tabla sale vacía
+  sin error. La regla del prompt exige `IS NULL OR = ''` (o un `NOT EXISTS`)
+  y aplicarla a todas las celdas del nodo. Es una regla de traducción, no un
+  chequeo estático: distinguir el lado externo de un JOIN pide parsear SQL, y
+  un falso positivo acá manda a la cola humana un nodo que estaba bien — el
+  que la ataja en segunda instancia es el verificador LLM.
 - El código generado **nunca gestiona conexiones**: recibe un `engine` que
   el ensamblador inyecta desde `SASMIG_DB_URL` (autenticación AD integrada,
   sin credenciales en el código) y — con estrategia `session_sql` y nodos que

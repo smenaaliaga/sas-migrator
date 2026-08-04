@@ -132,14 +132,20 @@ class NodeTranslation(BaseModel):
     cells: list[str] = Field(
         min_length=1,
         description=(
-            "1..n celdas de código Python SIN headers ni anclas. Un nodo sin "
+            "1..n celdas de código Python SIN headers ni anclas. Los comentarios "
+            "del SAS que dicen qué hace o por qué se copian como comentario "
+            "Python arriba del código que los implementa. Un nodo sin "
             "código traducible NO devuelve cells vacías: devuelve una celda con "
             "raise NotImplementedError('<qué falta>') y el motivo en warnings."
         ),
     )
     traceability: Traceability = Field(
         default_factory=Traceability,
-        description="Construct SAS dominante y regla de negocio en 1 línea.",
+        description=(
+            "Construct SAS dominante y regla de negocio en 1 línea. La regla "
+            "encabeza el nodo en el notebook: se lee sola, en lenguaje de "
+            "negocio y sin nombres de PROCs."
+        ),
     )
     confidence: Confidence = Field(
         default=Confidence.LOW,

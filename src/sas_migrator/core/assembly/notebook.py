@@ -1540,9 +1540,16 @@ def _node_markdown(
     que chequea el audit. Debajo, lo que hasta ahora se persistía y nunca
     llegaba al notebook —confianza, veredicto del verificador, supuestos— y,
     si el nodo falló un chequeo, por qué está marcado.
+
+    ``business_rule`` va PRIMERO y en prosa: es lo único del encabezado que
+    dice qué HACE el nodo. Se persistía en ``state/`` y no se renderizaba, así
+    que el revisor abría el notebook y leía una lista de constructos SAS
+    ("PROC SQL CREATE TABLE encadenados con GROUP BY…") en vez de la regla de
+    negocio que el traductor ya había escrito.
     """
     conf = str(getattr(nt.confidence, "value", nt.confidence))
     construct = (nt.traceability.sas_construct or "").strip()
+    regla = (nt.traceability.business_rule or "").strip()
 
     if failure is None:
         partes = [f"confianza: {conf}"]
@@ -1550,7 +1557,10 @@ def _node_markdown(
             partes.append(f"verificador: {verdict}")
         if construct:
             partes.append(f"SAS: {construct}")
-        return f"## {label}\n\n*{' · '.join(partes)}*"
+        cabecera = f"## {label}"
+        if regla:
+            cabecera += f"\n\n{regla}"
+        return f"{cabecera}\n\n*{' · '.join(partes)}*"
 
     linea_conf = f"**Confianza del traductor:** {conf}"
     if verdict:
@@ -1560,6 +1570,8 @@ def _node_markdown(
         f"> **Chequeo fallido:** `{failure.reason}` — {failure.detail}",
         f"> {linea_conf}",
     ]
+    if regla:
+        bloque.append(f"> **Qué hace:** {regla}")
     if nt.warnings:
         bloque.append("> **Supuestos del traductor:**")
         bloque.append("\n".join(f"> - {w}" for w in nt.warnings))
