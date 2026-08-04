@@ -13,4 +13,4 @@ output/
 .sas-migrator-tmp/
 *.sqlite
 .coverage
-.pytest_tmp/
+.pytest_tmp*/

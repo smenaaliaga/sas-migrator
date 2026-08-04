@@ -36,8 +36,8 @@ def test_los_techos_del_llm_se_configuran_por_proyecto() -> None:
     assert cfg.translation.max_code_chars == 40_000
     assert cfg.translation.max_retries == 2
     assert cfg.translation.max_deps_in_context == 12
-    assert cfg.llm.analysis_excerpt_chars == 20_000
-    assert cfg.llm.analysis_total_chars == 200_000
+    assert cfg.llm.analysis_excerpt_chars == 40_000
+    assert cfg.llm.analysis_total_chars == 500_000
     assert cfg.llm.stream_threshold_tokens == 16_000
 
 

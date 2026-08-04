@@ -97,8 +97,8 @@ llm:
   # Extracto de código por nodo en el prompt de análisis, y techo del prompt
   # de un Process Flow entero (si N nodos × extracto lo excede, el extracto
   # se reparte en partes iguales y el reparto se anuncia en el prompt).
-  # analysis_excerpt_chars: 20000
-  # analysis_total_chars: 200000
+  # analysis_excerpt_chars: 40000
+  # analysis_total_chars: 500000
   # Tope de salida sobre el cual las llamadas pasan a streaming (el SDK veta
   # requests no-streaming largos).
   # stream_threshold_tokens: 16000

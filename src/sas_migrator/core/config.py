@@ -160,8 +160,16 @@ class LlmConfig(_StrictSection):
     # Extracto de código POR NODO en el prompt de análisis (el recorte se
     # anuncia dentro del prompt) y techo del prompt de un PFD ENTERO: si
     # N nodos × extracto lo excede, el extracto se reparte en partes iguales.
-    analysis_excerpt_chars: int = 20_000
-    analysis_total_chars: int = 200_000
+    #
+    # Los valores viejos (20k/200k) dejaban al analista sin ver el 30% del SAS
+    # de un proyecto real —hasta el 50% en los flujos de 17-22 nodos, donde el
+    # reparto daba ~10k por nodo sobre nodos de 15k—, y el recorte no lo
+    # causaba el modelo: 200k caracteres son ~50k tokens, un cuarto de la
+    # ventana de Haiku 4.5. El techo actual (~125k tokens) deja margen para el
+    # system y para un flujo más grande que los medidos; subirlo más arriesga
+    # pasarse de los 200k del modelo de análisis, que es el más chico en uso.
+    analysis_excerpt_chars: int = 40_000
+    analysis_total_chars: int = 500_000
     # Sobre este tope de salida, ambos caminos (nativo y tool use) pasan a
     # streaming — el SDK veta requests no-streaming largos.
     stream_threshold_tokens: int = 16_000
