@@ -106,8 +106,9 @@ Reglas del sistema:
 
 Los bloques de la fase 4, en orden: alcance/lote → mapping de datos →
 consultas de inspección → nodos sin código → preprocesamiento → macro params
-(pide el **valor**) → base de datos (primero qué es cada prefijo, después si
-conectamos) → APIs HTTP → mejoras M-xxx → logging por celda → cierre.
+(pide el **valor**) → base de datos (qué es cada prefijo → dónde corre →
+cómo se materializan los WORK que nacen de la base → si conectamos) → APIs
+HTTP → mejoras M-xxx → logging por celda → cierre.
 
 Sin interacción: `run --answers-file guion.yaml` (el esqueleto lo genera
 `sas-migrator answers-template`); un valor inválido en el guion corta en el
@@ -129,8 +130,8 @@ Siete tareas, cada una con su contrato Pydantic de salida:
 | `docs` | 8 | UN documento por llamada | `doc_writer.md` |
 
 Los few-shots (`fewshot/01-pandas-merge.md`, `02-pushdown-idempotente.md`,
-`03-utility-macro.md`, `04-proc-http-api.md`) enseñan el formato exacto y
-engordan el prefijo cacheable. El system de traducción son tres bloques con
+`03-utility-macro.md`, `04-proc-http-api.md`, `05-session-tmp.md`) enseñan el
+formato exacto y engordan el prefijo cacheable. El system de traducción son tres bloques con
 breakpoint de cache cada uno (contrato+patrones / few-shots / contexto del
 proyecto): cambiar el contexto no invalida el prefijo compartido.
 
@@ -189,6 +190,19 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   (`execution_target` en `placement_decisions.yaml`) gana sobre
   `translation.default_target`. Todo lector pasa por
   `config.effective_default_target`.
+- **Las tablas temporales también son decisión del usuario.** La tarjeta
+  B4d:temp-tables (solo con target SQL y datasets WORK que nacen de la base y
+  se vuelven a cruzar en SQL) pregunta cómo se materializan:
+  `session_sql` — tabla temporal `#tmp` en la conexión de sesión del notebook
+  — o `dataframe` — `pd.read_sql` una vez y pandas de ahí en adelante, con el
+  SQL posterior inlineando la fuente. La decisión (global +
+  excepciones por nodo en `placement_decisions.yaml`) viaja por el plan al
+  prompt de cada nodo relevante y al chequeo estático; todo lector pasa por
+  `config.effective_temp_table_strategy`. Con `dataframe`, WORK vuelve a ser
+  memoria del proceso para el clasificador. La causa raíz es real: sin
+  decisión, el traductor materializó el mismo dataset de dos maneras en el
+  mismo notebook, y 7 de 12 temporales quedaron creadas en una conexión del
+  pool y consultadas en otra.
 - Un nodo MIXTO (bloques SQL y bloques pandas) viaja al traductor con su
   veredicto por bloque (`## Reparto por bloque (parser v2)` en el user): el
   corte SQL/pandas no se adivina — un bloque `sql_pushdown` corre en la BD
@@ -202,15 +216,21 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   revienta recién contra la base.
 - El código generado **nunca gestiona conexiones**: recibe un `engine` que
   el ensamblador inyecta desde `SASMIG_DB_URL` (autenticación AD integrada,
-  sin credenciales en el código). `pyodbc` solo existe dentro del migrador y
-  no está en la allowlist de imports de las traducciones.
+  sin credenciales en el código) y — con estrategia `session_sql` y nodos que
+  usan temporales — una conexión de sesión `work_conn` (AUTOCOMMIT, espejo de
+  la sesión WORK de SAS: las `#tmp` viven ahí y mueren con el kernel).
+  `pyodbc` solo existe dentro del migrador y no está en la allowlist de
+  imports de las traducciones.
 - La semántica de escritura replica al SAS: reemplazo = `DELETE FROM` sin
   WHERE + append (nunca `DROP TABLE` ni `if_exists="replace"`); acumulación =
   append con su warning. Hacerlo idempotente es una mejora M-xxx que aprueba
-  el usuario, jamás decisión del traductor. La única excepción a `replace` es
-  una tabla **temporal** del servidor (nombre con `#`): no tiene DDL ni
-  permisos que preservar, y es como se baja un dataset WORK a la base para que
-  un `DELETE`/`JOIN` correlacionado corra del lado del servidor.
+  el usuario, jamás decisión del traductor. La única excepción a `replace` —
+  y al `DROP TABLE`, en su forma `DROP TABLE IF EXISTS #x` que hace
+  re-ejecutable la celda — es una tabla **temporal** del servidor (nombre con
+  `#`): no tiene DDL ni permisos que preservar. Todo SQL que nombra una `#`
+  corre por `work_conn`; usar `engine` ahí es el chequeo
+  `temp_table_wrong_conn` (una `#tmp` no sobrevive el cambio de conexión del
+  pool).
 - Las tablas de la base son las del catálogo de `db_connections.yaml` más las
   que el plan declara como salida. Nombrar `ALIAS.OTRA_COSA` es `unknown_table`
   y vuelve al modelo: un dataset WORK que dejó otro nodo está en memoria o en
@@ -297,6 +317,7 @@ cargar, nunca un default silencioso.
 
 **`translation:`** — `allowed_imports` (lista blanca del chequeo estático),
 `verify` (off | low | all), `cell_logging`, `default_target` (sql | pandas),
+`temp_table_strategy` (session_sql | dataframe; la entrevista B4d gana),
 `max_code_chars`, `max_retries`, `max_deps_in_context`, `ambiguous_strategy`
 (pandas | hybrid | sql_pushdown).
 

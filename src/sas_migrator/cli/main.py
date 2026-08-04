@@ -1067,6 +1067,11 @@ def answers_template(
     _agrega(post_analysis.build_macro_params_card, state, scope)
     _agrega(post_analysis.build_db_step1_card, state)
     _agrega(post_analysis.build_placement_resolution_cards, state, scope)
+    # B4d y sus temporales: sin confirmaciones B4b a mano, los builders
+    # recomputan los librefs BD desde la evidencia (listas vacías).
+    _agrega(post_analysis.build_execution_target_card, state, [], [], [])
+    _agrega(post_analysis.build_temp_table_policy_card, state, [], [], [], "")
+    _agrega(post_analysis.build_temp_table_node_cards, state, [], [], [], scope)
     _agrega(post_analysis.build_db_connection_card, state)
     _agrega(post_analysis.build_api_connection_cards, state, scope)
     _agrega(post_analysis.build_improvement_policy_card, state, scope)

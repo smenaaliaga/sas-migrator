@@ -162,6 +162,42 @@ def test_sin_proc_import_la_clave_no_aparece_en_el_header() -> None:
     assert "file_imports" not in head
 
 
+def test_temp_table_strategy_viaja_en_el_header_solo_si_el_target_la_trae() -> None:
+    """La decisión B4d:temp-tables llega al traductor Y al verificador con el
+    mismo guard condicional que file_imports: presente en todos cambiaría el
+    header de nodos que no tocan WORK (prompts grabados incluidos)."""
+    target = _target() | {"temp_table_strategy": "session_sql"}
+    head = json.loads(
+        prompt_builder.build_translation_user(target, "PROC SQL; QUIT;", []).splitlines()[0]
+    )
+    assert head["temp_table_strategy"] == "session_sql"
+
+    sin = json.loads(
+        prompt_builder.build_translation_user(_target(), "PROC SQL; QUIT;", []).splitlines()[0]
+    )
+    assert "temp_table_strategy" not in sin
+
+    verify = json.loads(
+        prompt_builder.build_verify_user(target, "PROC SQL; QUIT;", "{}").splitlines()[0]
+    )
+    assert verify["temp_table_strategy"] == "session_sql"
+    verify_sin = json.loads(
+        prompt_builder.build_verify_user(_target(), "PROC SQL; QUIT;", "{}").splitlines()[0]
+    )
+    assert "temp_table_strategy" not in verify_sin
+
+
+def test_fewshot_session_tmp_ensena_work_conn() -> None:
+    """El ejemplo 5 modela la estrategia session_sql: server-side SELECT INTO
+    por work_conn, drop idempotente, y jamás engine sobre una '#'."""
+    fewshot = prompt_builder.build_translation_system()[1]
+    assert "temp_table_strategy" in fewshot
+    assert "DROP TABLE IF EXISTS #ejec_cgr" in fewshot
+    assert "INTO #ejec_cgr" in fewshot
+    assert "work_conn" in fewshot
+    assert 'to_sql(\\"#' not in fewshot or "work_conn" in fewshot
+
+
 def test_nodo_mixto_recibe_el_reparto_por_bloque() -> None:
     """El veredicto por bloque del parser llega al traductor, no muere en el
     índice: sin la sección, "hybrid" era una palabra y el modelo decidía solo

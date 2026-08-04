@@ -156,3 +156,38 @@ def test_enrich_consume_los_prefijos_resueltos_por_b4b(tmp_path: Path) -> None:
     index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
     by_id = {n["id"]: n for n in index["nodes"]}
     assert by_id["CodeTask-1"]["placement"] == "pandas"
+
+
+def test_enrich_honra_temp_table_strategy_y_overrides(tmp_path: Path) -> None:
+    """B4d:temp-tables en el índice: dataframe devuelve WORK a memoria (los
+    nodos que mezclan BD+WORK dejan de ser pushdown) y un override por nodo
+    gana sobre el global — sin re-preguntar nada."""
+    ws = _run(tmp_path)
+    state = ws / "state"
+
+    (state / "placement_decisions.yaml").write_text(
+        "decisions: []\nconfirmed_prefixes: [SRC]\nnoise_prefixes: []\n"
+        "excel_prefixes: []\ntemp_table_strategy: dataframe\n",
+        encoding="utf-8",
+    )
+    resumen = enrich_state(state)
+    assert resumen["temp_table_strategy"] == "dataframe"
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    # CodeTask-1 mezcla SRC (BD) con WORK: con WORK en memoria ya no es
+    # pushdown entero.
+    assert by_id["CodeTask-1"]["placement"] != "sql_pushdown"
+
+    # Override por nodo: CodeTask-1 vuelve a session_sql aunque el global
+    # diga dataframe.
+    (state / "placement_decisions.yaml").write_text(
+        "decisions: []\nconfirmed_prefixes: [SRC]\nnoise_prefixes: []\n"
+        "excel_prefixes: []\ntemp_table_strategy: dataframe\n"
+        "temp_table_overrides:\n"
+        "  - {node_id: CodeTask-1, strategy: session_sql, reason: ''}\n",
+        encoding="utf-8",
+    )
+    enrich_state(state)
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in index["nodes"]}
+    assert by_id["CodeTask-1"]["placement"] == "sql_pushdown"

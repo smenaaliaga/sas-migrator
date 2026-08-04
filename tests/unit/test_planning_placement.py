@@ -165,6 +165,58 @@ def test_datasets_se_pueblan_desde_los_node_files(tmp_path: Path) -> None:
     assert target["output_tables"] == ["GG.SALIDA"]  # solo no-WORK calificadas
 
 
+def test_temp_table_strategy_viaja_global_y_solo_en_targets_relevantes(
+    tmp_path: Path,
+) -> None:
+    """La decisión B4d:temp-tables viaja en el plan: global siempre, y por
+    target SOLO en nodos con datasets WORK y lado SQL (misma regla condicional
+    que file_imports — presente en todos cambiaría el header de TODOS los
+    prompts). El override por nodo llega ya resuelto."""
+    state = _state(tmp_path, placements={
+        "A": "sql_pushdown", "B": "sql_pushdown", "C": "pandas",
+    })
+    (state / "nodes").mkdir()
+    for nid, inputs, outputs in (
+        ("A", ["GG.EJECUCION"], ["WORK.EJEC", "GG.SALIDA"]),   # WORK + SQL → lleva
+        ("B", ["GG.CLIENTES"], ["GG.RESUMEN"]),                # sin WORK → no lleva
+        ("C", ["WORK.EJEC"], ["WORK.OTRA"]),                   # WORK pero pandas → no
+    ):
+        (state / "nodes" / f"{nid}.json").write_text(
+            json.dumps({"id": nid, "inputs": inputs, "outputs": outputs}),
+            encoding="utf-8",
+        )
+    (state / "placement_decisions.yaml").write_text(
+        yaml.safe_dump({
+            "decisions": [],
+            "temp_table_strategy": "dataframe",
+            "temp_table_overrides": [
+                {"node_id": "A", "strategy": "session_sql", "reason": ""}
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    plan = planning.build(state)
+    assert plan["temp_table_strategy"] == "dataframe"
+    by_id = {t["node_id"]: t for t in plan["targets"]}
+    assert by_id["A"]["temp_table_strategy"] == "session_sql"  # override resuelto
+    assert "temp_table_strategy" not in by_id["B"]
+    assert "temp_table_strategy" not in by_id["C"]
+    assert any(
+        "temp_table_strategy=dataframe" in a and "entrevista B4d" in a
+        for a in plan["assumptions"]
+    )
+
+    # Sin decisión de entrevista: el default del config, declarado como tal.
+    (state / "placement_decisions.yaml").unlink()
+    plan = planning.build(state)
+    assert plan["temp_table_strategy"] == "session_sql"
+    assert any(
+        "temp_table_strategy=session_sql" in a and "config" in a
+        for a in plan["assumptions"]
+    )
+
+
 def test_el_modelo_no_borra_claves_del_plan_construido(tmp_path: Path) -> None:
     """Anti-deriva plan↔modelo: validar el dict que build() produce y volver a
     dumpear tiene que conservar TODAS las claves. macro_params y

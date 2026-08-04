@@ -75,9 +75,19 @@ DEFAULT_ALLOWED_IMPORTS = frozenset({
 # reemplazo estilo SAS se replica con DELETE FROM sin WHERE + INSERT. Se
 # buscan sobre el fuente SIN comentarios: tres nodos reales cayeron porque un
 # comentario decía "no usar drop table". La forma exigida (\b y \s+) evita
-# que "backdrop_tables" cuente.
+# que "backdrop_tables" cuente. Excepción espejo de la de `_replace_write`:
+# una tabla TEMPORAL del server (`#tmp`) no tiene DDL que destruir, y el
+# `DROP TABLE IF EXISTS #x` previo al `SELECT ... INTO #x` es lo que hace
+# re-ejecutable la celda — sin él, la segunda corrida muere con "there is
+# already an object named #x". El lookahead cubre ambas formas (`#x` directo
+# y `IF EXISTS #x`) para que el backtracking no lo esquive.
 FORBIDDEN_SUBSTRINGS = ("to_parquet", "duckdb")
-_DROP_TABLE = re.compile(r"(?i)\bdrop\s+table\b")
+_DROP_TABLE = re.compile(r"(?i)\bdrop\s+table\b(?!\s+(?:if\s+exists\s+)?#)")
+# Referencia a una tabla temporal del server dentro de un literal SQL. Se usa
+# para los chequeos de estrategia de temporales: una `#tmp` vive en UNA sesión
+# DBAPI, así que todo SQL que la nombre debe correr por la conexión de sesión
+# del notebook (`work_conn`), nunca por `engine` (otra conexión del pool).
+_SQL_TEMP_TABLE_REF = re.compile(r"(?i)\b(?:from|join|into|update|table|exists)\s+#")
 # Forma de sentencia, no palabra suelta: un print(f"insert completado: {n}")
 # contiene "insert " y no es SQL. Se exige el par verbo+cláusula.
 _SQL_STATEMENT = re.compile(
@@ -97,7 +107,7 @@ _SECRET_PATTERNS = (
 @dataclass
 class NodeAssemblyFailure:
     node_id: str
-    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name | unknown_table
+    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name | unknown_table | temp_table_wrong_conn | temp_table_forbidden
     detail: str
     emitted: bool = True  # el nodo igual fue al notebook, marcado como degradado
 
@@ -565,6 +575,63 @@ def _replace_write(tree: ast.AST) -> str | None:
     return None
 
 
+def _call_uses_engine(call: ast.Call) -> bool:
+    """¿Algún argumento (posicional o con nombre) de la llamada es `engine`?"""
+    valores = [*call.args, *(kw.value for kw in call.keywords)]
+    return any(isinstance(v, ast.Name) and v.id == "engine" for v in valores)
+
+
+def _temp_table_wrong_conn(tree: ast.AST) -> str | None:
+    """Llamada que toca una tabla `#` usando `engine` en vez de `work_conn`.
+
+    Es el bug exacto de 7 de 12 temporales de un notebook real
+    (Proc_Salidas_Gob_REV/NB-02): `to_sql("#tmp_x", engine, ...)` toma una
+    conexión del pool y la devuelve al terminar; el SQL siguiente corre en
+    OTRA conexión y muere con "Invalid object name '#tmp_x'" — una `#local`
+    de SQL Server vive solo en la sesión que la creó. Chequeo por llamada
+    (AST): el `#` y el `engine` tienen que convivir en la MISMA llamada; el
+    SQL transportado en variables lejanas queda para el verificador LLM y la
+    auditoría.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _call_uses_engine(node):
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "to_sql":
+            nombre = node.args[0] if node.args else None
+            for kw in node.keywords:
+                if kw.arg == "name":
+                    nombre = kw.value
+            if isinstance(nombre, ast.Constant) and isinstance(nombre.value, str) \
+                    and nombre.value.startswith("#"):
+                return f"to_sql('{nombre.value}', engine, ...)"
+        for flat in _sql_text_literals(node):
+            if _SQL_TEMP_TABLE_REF.search(flat):
+                return flat.strip().split("\n")[0][:70]
+    return None
+
+
+def _temp_table_usage(tree: ast.AST) -> str | None:
+    """Primer uso de una tabla `#` o de `work_conn` en el árbol, o None.
+
+    Para la estrategia `dataframe`: el plan dijo que los WORK bajan a memoria,
+    así que ninguna celda del nodo puede crear ni consultar temporales del
+    server (ni usar la conexión de sesión, que el bootstrap no va a definir).
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "work_conn":
+            return "work_conn"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "to_sql" and node.args:
+            nombre = node.args[0]
+            if isinstance(nombre, ast.Constant) and isinstance(nombre.value, str) \
+                    and nombre.value.startswith("#"):
+                return f"to_sql('{nombre.value}', ...)"
+    for flat in _sql_text_literals(tree):
+        if _SQL_TEMP_TABLE_REF.search(flat):
+            return flat.strip().split("\n")[0][:70]
+    return None
+
+
 # Referencia calificada a una tabla dentro de un literal SQL: `ALIAS.TABLA` o
 # `ALIAS.schema.TABLA`. Solo se mira dentro de strings (ahí vive el SQL) y solo
 # cuenta si el alias está declarado en db_connections.yaml — de lo contrario
@@ -679,6 +746,8 @@ def check_node_translation_all(
     allowed_imports: Iterable[str] | None = None,
     macro_params: Iterable[str] | None = None,
     known_tables: dict[str, set[str]] | None = None,
+    *,
+    temp_table_strategy: str | None = None,
 ) -> list[NodeAssemblyFailure]:
     """TODAS las fallas estáticas del nodo (deduplicadas), no solo la primera.
 
@@ -692,6 +761,10 @@ def check_node_translation_all(
     ``known_tables``: alias de BD → tablas que existen de verdad
     (db_connections.yaml + las que el plan declara como ``output_tables``).
     Sin catálogo el chequeo de tablas inventadas no corre.
+
+    ``temp_table_strategy``: la del nodo según el plan (decisión
+    B4d:temp-tables, override por nodo ya resuelto). ``None`` = sin decisión
+    (callers legados, stubs): los chequeos de temporales no corren.
     """
     allowed = frozenset(allowed_imports) if allowed_imports is not None \
         else DEFAULT_ALLOWED_IMPORTS
@@ -727,7 +800,10 @@ def check_node_translation_all(
             add(
                 "forbidden_pattern",
                 "DROP TABLE destruye DDL (permisos, índices) — el reemplazo "
-                "estilo SAS es DELETE FROM sin WHERE + append",
+                "estilo SAS es DELETE FROM sin WHERE + append. La única "
+                "excepción es una tabla TEMPORAL del server (DROP TABLE IF "
+                "EXISTS #x antes del SELECT INTO #x, que hace re-ejecutable "
+                "la celda)",
             )
         for pattern in _SECRET_PATTERNS:
             m = pattern.search(src)
@@ -859,9 +935,31 @@ def check_node_translation_all(
                 "WHERE + append. Si lo que necesitás es materializar un dataset "
                 "WORK en la base para que un DELETE/JOIN corra del lado del "
                 "server, va a una tabla TEMPORAL: nombre con '#' "
-                "(to_sql('#tmp_x', ...)), que sí admite replace y muere con la "
-                "sesión",
+                "(to_sql('#tmp_x', work_conn, ...)), que sí admite replace y "
+                "muere con la sesión",
             )
+        if temp_table_strategy == "dataframe":
+            uso = _temp_table_usage(tree)
+            if uso is not None:
+                add(
+                    "temp_table_forbidden",
+                    f"el plan dice temp_table_strategy=dataframe para este nodo "
+                    f"y el código usa una temporal del server: {uso}. Los WORK "
+                    "bajan a DataFrame con pd.read_sql; el SQL posterior "
+                    "inlinea la consulta fuente o el cruce se hace en pandas",
+                )
+        elif temp_table_strategy is not None:
+            llamada = _temp_table_wrong_conn(tree)
+            if llamada is not None:
+                add(
+                    "temp_table_wrong_conn",
+                    f"SQL sobre una tabla '#' ejecutado con `engine`: {llamada}. "
+                    "Una #tmp vive en UNA sesión y `engine` toma otra conexión "
+                    "del pool — el SELECT siguiente muere con 'Invalid object "
+                    "name'. Todo acceso a tablas '#' va por `work_conn` (la "
+                    "define la celda de configuración; no la crees ni la "
+                    "cierres)",
+                )
         for ref in _unknown_table_refs(tree, known_tables or {}):
             alias = ref.split(".")[0].upper()
             add(
@@ -907,6 +1005,8 @@ def check_node_translation(
     allowed_imports: Iterable[str] | None = None,
     macro_params: Iterable[str] | None = None,
     known_tables: dict[str, set[str]] | None = None,
+    *,
+    temp_table_strategy: str | None = None,
 ) -> NodeAssemblyFailure | None:
     """Primer fallo estático del nodo, o None si es ensamblable.
 
@@ -914,7 +1014,8 @@ def check_node_translation(
     antes de persistir, y usar el ``detail`` como feedback del reintento.
     """
     failures = check_node_translation_all(
-        nt, allowed_imports, macro_params, known_tables
+        nt, allowed_imports, macro_params, known_tables,
+        temp_table_strategy=temp_table_strategy,
     )
     return failures[0] if failures else None
 
@@ -1198,7 +1299,32 @@ def _needs_engine_bootstrap(nodes: list[NodeTranslation]) -> bool:
     return usa and not define
 
 
-def _db_bootstrap_source(db_url_default: str) -> str:
+def _needs_session_bootstrap(nodes: list[NodeTranslation]) -> bool:
+    """¿Este notebook consume ``work_conn`` sin que ningún nodo la cree?
+
+    Calco de ``_needs_engine_bootstrap`` para la conexión de sesión de las
+    tablas temporales (estrategia session_sql). La señal sale del código YA
+    TRADUCIDO: un notebook cuyos nodos no tocan temporales no carga con una
+    conexión abierta toda la corrida.
+    """
+    usa = define = False
+    for nt in nodes:
+        for cell in nt.cells:
+            try:
+                tree = parse_generated(cell)
+            except SyntaxError:
+                continue  # ya lo reporta el chequeo de sintaxis
+            for sub in ast.walk(tree):
+                if not isinstance(sub, ast.Name) or sub.id != "work_conn":
+                    continue
+                if isinstance(sub.ctx, ast.Load):
+                    usa = True
+                else:
+                    define = True
+    return usa and not define
+
+
+def _db_bootstrap_source(db_url_default: str, *, session_conn: bool = False) -> str:
     """Celda de configuración: cómo obtiene ``engine`` el notebook.
 
     El orquestador (ejecución autorizada) sigue mandando vía ``SASMIG_DB_URL``.
@@ -1207,20 +1333,40 @@ def _db_bootstrap_source(db_url_default: str) -> str:
     (``core/db/engine.connection_string``), con autenticación integrada y sin
     credenciales en el código. Si el proyecto tampoco define un servidor, el
     caller manda cadena vacía y se conserva el error explícito de antes.
+
+    ``session_conn`` (estrategia session_sql con nodos que usan temporales):
+    agrega la conexión de sesión ``work_conn`` — espejo de la sesión WORK de
+    SAS: las tablas ``#tmp`` viven en ESA conexión y mueren con el kernel. El
+    nombre NO es ``conn`` a propósito: las celdas usan ``with engine.begin()
+    as conn:``, que rebindea y cierra ese nombre al salir — la sesión moriría
+    en el primer nodo. AUTOCOMMIT replica la semántica statement-a-statement
+    de los pasos SAS y evita el autobegin de SQLAlchemy 2.x (un
+    ``work_conn.execute`` abriría transacción implícita y el siguiente
+    ``with work_conn.begin():`` reventaría con ``InvalidRequestError``); una
+    ``#tmp`` es de sesión, no de transacción — no se pierde nada.
     """
     if not db_url_default:
-        return (
+        fuente = (
             "\n# Conexión a BD — la define el orquestador al ejecutar\n"
             'engine = sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"])\n'
         )
-    return (
-        "\n# Conexión a BD — la fija el orquestador con SASMIG_DB_URL; si no está,\n"
-        "# se usa la conexión por defecto del proyecto (SUPUESTO: verificar servidor\n"
-        "# y base antes de correr contra datos reales).\n"
-        "engine = sqlalchemy.create_engine(\n"
-        f"    os.environ.get(\"SASMIG_DB_URL\", {db_url_default!r})\n"
-        ")\n"
-    )
+    else:
+        fuente = (
+            "\n# Conexión a BD — la fija el orquestador con SASMIG_DB_URL; si no está,\n"
+            "# se usa la conexión por defecto del proyecto (SUPUESTO: verificar servidor\n"
+            "# y base antes de correr contra datos reales).\n"
+            "engine = sqlalchemy.create_engine(\n"
+            f"    os.environ.get(\"SASMIG_DB_URL\", {db_url_default!r})\n"
+            ")\n"
+        )
+    if session_conn:
+        fuente += (
+            "# Sesión de BD del notebook — espejo de la sesión WORK de SAS: las\n"
+            "# tablas temporales #tmp viven en ESTA conexión y mueren al cerrar el\n"
+            "# kernel. AUTOCOMMIT: cada statement commitea, como los pasos de SAS.\n"
+            'work_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")\n'
+        )
+    return fuente
 
 
 def _hueco_msg(label: str, failure: NodeAssemblyFailure) -> str:
@@ -1355,7 +1501,11 @@ def assemble_notebooks(
                 )
             else:
                 failure = check_node_translation(
-                    nt, allowed_imports, target.get("macro_params"), known_tables
+                    nt, allowed_imports, target.get("macro_params"), known_tables,
+                    temp_table_strategy=(
+                        target.get("temp_table_strategy")
+                        or plan.get("temp_table_strategy")
+                    ),
                 )
             if failure is not None:
                 failure.emitted = failure.reason not in NON_EMITTABLE_KINDS
@@ -1371,7 +1521,14 @@ def assemble_notebooks(
 
         # La señal de plan vale para TODOS los notebooks; la del código, solo
         # para este. Un notebook que no toca la base no carga con la celda.
-        needs_engine = db_bootstrap or _needs_engine_bootstrap(nodes)
+        # La conexión de sesión (work_conn) se emite solo si la estrategia de
+        # temporales lo permite Y algún nodo la usa — y arrastra el engine,
+        # del que se crea.
+        session_permitida = plan.get("temp_table_strategy", "session_sql") == "session_sql" or any(
+            t.get("temp_table_strategy") == "session_sql" for t in nb_targets
+        )
+        needs_session = session_permitida and _needs_session_bootstrap(nodes)
+        needs_engine = db_bootstrap or _needs_engine_bootstrap(nodes) or needs_session
 
         # Celda de configuración: imports agregados (dedupe, primera aparición).
         imports: list[str] = list(BASELINE_IMPORTS)
@@ -1410,6 +1567,8 @@ def assemble_notebooks(
         known.add("faltantes")  # lo define la celda de parámetros
         if needs_engine:
             known.add("engine")
+        if needs_session:
+            known.add("work_conn")  # la define la celda de configuración
         if cell_logging:
             known.add("_log")  # lo define la celda de configuración
         for nid, failure in _flag_undefined_names(nodes, known).items():
@@ -1424,7 +1583,9 @@ def assemble_notebooks(
             "# ========= Celda 1: Configuración =========\n" + "\n".join(imports) + "\n"
         )
         if needs_engine:
-            config_source += _db_bootstrap_source(db_url_default)
+            config_source += _db_bootstrap_source(
+                db_url_default, session_conn=needs_session
+            )
         if cell_logging:
             # El notebook corre con cwd=output/ (nbclient y run_all.py), así
             # que Path("log") resuelve a output/log/.

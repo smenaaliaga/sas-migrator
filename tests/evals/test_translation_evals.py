@@ -38,7 +38,7 @@ def _load_case(path: Path) -> dict:
 
 
 def _target(case: dict) -> dict:
-    return {
+    target = {
         "node_id": case["id"],
         "node_label": case.get("node_label", case["id"]),
         "strategy": case["strategy"],
@@ -47,19 +47,29 @@ def _target(case: dict) -> dict:
         # un caso del eval es UN nodo aislado, así que sus entradas no las
         # define ninguna celda anterior — las declara el plan.
         "input_datasets": case.get("input_datasets", []),
+        "macro_params": case.get("macro_params", []),
         "notebook_path": "output/NB-01_eval.ipynb",
     }
+    # Condicional, como en el plan real: presente siempre cambiaría el header
+    # de todos los casos grabados.
+    if case.get("temp_table_strategy"):
+        target["temp_table_strategy"] = case["temp_table_strategy"]
+    return target
 
 
 def _assert_expectations(case: dict, nt: NodeTranslation, tmp_path: Path) -> None:
     exp = case.get("expect", {})
-    failure = check_node_translation(nt)
+    failure = check_node_translation(
+        nt, temp_table_strategy=case.get("temp_table_strategy") or None
+    )
     assert failure is None, f"chequeo estático falló: {failure}"
     assert len(nt.cells) >= int(exp.get("min_cells", 1))
 
     joined = "\n".join(nt.imports) + "\n" + "\n".join(nt.cells)
     for pattern in exp.get("cells_regex_all", []):
         assert re.search(pattern, joined), f"esperaba /{pattern}/ en la traducción"
+    for pattern in exp.get("cells_regex_none", []):
+        assert not re.search(pattern, joined), f"regex prohibida presente: /{pattern}/"
     for bad in exp.get("forbid", []):
         assert bad not in joined, f"patrón prohibido presente: {bad}"
     if exp.get("imports_any"):

@@ -265,6 +265,16 @@ class TranslationConfig(_StrictSection):
     # ejecutaba ese UPDATE en la base. Se puede volver a `pandas` por proyecto
     # (p. ej. flujos que en realidad trabajan sobre .sas7bdat en disco).
     default_target: Literal["sql", "pandas"] = "sql"
+    # ¿Cómo se materializan los datasets WORK que nacen de la base y vuelven a
+    # cruzarse con ella en SQL?
+    #   session_sql → tabla temporal #tmp en la MISMA conexión de sesión del
+    #                 notebook (work_conn) — espejo de la sesión WORK de SAS.
+    #   dataframe   → pd.read_sql una vez y pandas de ahí en adelante; el SQL
+    #                 posterior inlinea la fuente o cruza en pandas.
+    # Este flag es la RECOMENDACIÓN; la decisión que manda es la de la
+    # entrevista B4d (state/placement_decisions.yaml → temp_table_strategy),
+    # vía config.effective_temp_table_strategy.
+    temp_table_strategy: Literal["session_sql", "dataframe"] = "session_sql"
     # Techo de caracteres de SAS por prompt de traducción: por encima, el nodo
     # se parte entre bloques PROC/DATA (cada tramo con su aviso). El techo no
     # lo fija la ventana de contexto sino la resistencia de SALIDA del modelo:
@@ -387,3 +397,22 @@ def effective_default_target(workspace: Path | str | None) -> str:
         if objetivo in ("sql", "pandas"):
             return objetivo
     return load_project_config(workspace).translation.default_target
+
+
+def effective_temp_table_strategy(workspace: Path | str | None) -> str:
+    """``translation.temp_table_strategy`` EFECTIVO del proyecto.
+
+    Mismo contrato que ``effective_default_target``: la respuesta de la
+    entrevista B4d (``temp_table_strategy`` en
+    ``state/placement_decisions.yaml``) gana sobre ``project_config.yaml``.
+    Todo lector que afecte al placement o al ensamblado debe pasar por acá.
+    """
+    if workspace is not None:
+        ruta = Path(workspace) / "state" / "placement_decisions.yaml"
+        doc = (
+            yaml.safe_load(ruta.read_text(encoding="utf-8")) if ruta.exists() else None
+        ) or {}
+        estrategia = str(doc.get("temp_table_strategy") or "")
+        if estrategia in ("session_sql", "dataframe"):
+            return estrategia
+    return load_project_config(workspace).translation.temp_table_strategy

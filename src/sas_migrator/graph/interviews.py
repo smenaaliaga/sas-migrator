@@ -284,9 +284,35 @@ def _ask_db_block(
     # decisión de traducción, no de infraestructura — «no conectar» sigue
     # generando SQL, solo que sin verificarlo contra la base.
     b4d = post_analysis.build_execution_target_card(state_dir, confirmed, noise, excel)
+    objetivo = ""
     if b4d is not None:
         bans = ask(b4d)
         collected.append((b4d, bans))
+        eleccion = _value_of(bans, "Q-B4d-1")
+        if eleccion == post_analysis.EXECUTION_TARGET_OPTIONS[0]:
+            objetivo = "sql"
+        elif eleccion == post_analysis.EXECUTION_TARGET_OPTIONS[1]:
+            objetivo = "pandas"
+    # B4d:temp-tables — refinación de la anterior: cómo se materializan los
+    # WORK que nacen de la base. La respuesta B4d de ESTA corrida viaja en
+    # memoria (ADR-0002: el yaml aún no existe). Con «Decidir nodo por nodo»
+    # se abren las tarjetas por nodo; una estrategia global NO las rellena en
+    # bloque — el yaml guarda el global y solo los overrides que difieren.
+    politica_tmp = post_analysis.build_temp_table_policy_card(
+        state_dir, confirmed, noise, excel, execution_target=objetivo
+    )
+    if politica_tmp is not None:
+        pans = ask(politica_tmp)
+        collected.append((politica_tmp, pans))
+        if (
+            _value_of(pans, "Q-B4d-2")
+            == post_analysis.TEMP_TABLE_POLICY_OPTIONS[2]
+        ):
+            for card in post_analysis.build_temp_table_node_cards(
+                state_dir, confirmed, noise, excel, scope
+            ):
+                card = _con_lote(card, lote)
+                collected.append((card, ask(card)))
     ans1 = ask(step1)
     collected.append((step1, ans1))
     if _value_of(ans1, "Q-B4b-1") != "Sí, conectar a la base de datos":

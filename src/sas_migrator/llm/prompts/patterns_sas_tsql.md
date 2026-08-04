@@ -8,6 +8,9 @@ jamás f-strings.
 | SAS | T-SQL |
 |---|---|
 | `CREATE TABLE lib.t AS SELECT ...` | `SELECT ... INTO base.dbo.t` (tabla nueva) o DELETE+INSERT (tabla existente) |
+| `CREATE TABLE work.t AS SELECT ... FROM lib.x` (session_sql) | `DROP TABLE IF EXISTS #t; SELECT ... INTO #t FROM BASE.dbo.X ...` por `work_conn` — server-side, sin pasar por pandas |
+| `CREATE TABLE work.t AS SELECT ... FROM lib.x` (dataframe) | `t = pd.read_sql(text("SELECT ... FROM BASE.dbo.X ..."), engine, params=...)` y pandas de ahí en adelante |
+| SQL posterior que consume `work.t` | (session_sql) el mismo SQL contra `#t`, por `work_conn` · (dataframe) inline de la consulta fuente o merge en pandas |
 | `LIBREF.TABLA` | `BASE.dbo.TABLA` según el mapeo de db_connections.yaml (alias = libref) |
 | `&periodo` en WHERE | parámetro `:periodo` (sqlalchemy `text()` + params) |
 | `CONNECT TO x; EXECUTE (...) BY x;` (passthrough) | el SQL interno se conserva casi literal — ya era SQL nativo |
@@ -39,3 +42,8 @@ INSERT INTO BASE.dbo.T (...) SELECT ...;
   completa para procesarla en pandas.
 - `hybrid`: el `WHERE` del extract filtra al mínimo necesario; el resto del
   cómputo en pandas; la escritura replica la semántica SAS del nodo.
+- `DELETE`/`JOIN` correlacionado contra un dataset WORK (session_sql): el
+  WORK se materializa como `#tmp` por `work_conn` (server-side si nace de la
+  base; `to_sql("#tmp_x", work_conn, if_exists="replace")` si ya estaba en
+  pandas) y el statement corre por la MISMA `work_conn`:
+  `work_conn.execute(text("DELETE t FROM BASE.dbo.T t WHERE EXISTS (SELECT 1 FROM #tmp_x x WHERE x.k = t.k)"))`.

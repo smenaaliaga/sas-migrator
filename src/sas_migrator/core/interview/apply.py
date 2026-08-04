@@ -21,7 +21,11 @@ from sas_migrator.core.interview._io import (
     load_json,
     load_yaml,
 )
-from sas_migrator.core.models.analysis import PlacementDecisions, PlacementResolution
+from sas_migrator.core.models.analysis import (
+    PlacementDecisions,
+    PlacementResolution,
+    TempTableOverride,
+)
 from sas_migrator.core.models.data import (
     ApiConnection,
     ApiConnectionMode,
@@ -447,6 +451,41 @@ def _execution_target_decision(collected: Collected) -> str:
     return ""
 
 
+def _temp_table_strategy_value(eleccion: str) -> str:
+    """Opción de tarjeta → valor canónico ("session_sql" | "dataframe" | "")."""
+    if eleccion == post_analysis.TEMP_TABLE_OPTIONS[0]:
+        return "session_sql"
+    if eleccion == post_analysis.TEMP_TABLE_OPTIONS[1]:
+        return "dataframe"
+    return ""
+
+
+def _temp_table_decision(collected: Collected) -> tuple[str, list[tuple[str, str]]]:
+    """Respuestas de B4d:temp-tables y B4d:tmp:<id>.
+
+    Devuelve ``(global, [(node_id, strategy)])``. Con «Decidir nodo por nodo»
+    el global queda en "session_sql" (la recomendada): el yaml siempre tiene
+    un global aplicable a nodos futuros o no candidatos, y cada respuesta por
+    nodo que difiera sobrevive como override.
+    """
+    estrategia = ""
+    overrides: list[tuple[str, str]] = []
+    for card, ans in collected:
+        if card.card_id == "B4d:temp-tables":
+            eleccion = _value_of(ans, "Q-B4d-2")
+            estrategia = _temp_table_strategy_value(eleccion)
+            if eleccion == post_analysis.TEMP_TABLE_POLICY_OPTIONS[2]:
+                estrategia = "session_sql"
+        elif card.card_id.startswith("B4d:tmp:"):
+            nid = card.card_id.split("B4d:tmp:", 1)[1]
+            valor = _temp_table_strategy_value(
+                _value_of(ans, f"Q-B4d-T-{nid}")
+            )
+            if nid and valor:
+                overrides.append((nid, valor))
+    return estrategia, overrides
+
+
 def _apply_mapping_confirmations(state_dir: Path, collected: Collected) -> None:
     """B1M → file_mapping.json actualizado. Confirmar no escribía nada: la
     fase 5 (entradas por nodo, referencia de validación) seguía leyendo el
@@ -602,9 +641,12 @@ def _write_placement_decisions(
     noise: list[str],
     excel: list[str] | None = None,
     execution_target: str = "",
+    temp_table_strategy: str = "",
+    temp_table_overrides: list[tuple[str, str]] | None = None,
 ) -> int:
     """Re-clasifica los nodos ambiguos con los prefijos resueltos por B4b."""
     excel = excel or []
+    temp_table_overrides = temp_table_overrides or []
     from sas_migrator.core.config import load_project_config
     from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
     from sas_migrator.core.parser.segments import (
@@ -623,6 +665,17 @@ def _write_placement_decisions(
     excel = sorted(set(excel) | (set(previo.get("excel_prefixes") or []) - respondidos))
     # B4d: la respuesta de este lote gana; sin tarjeta, vale la anterior.
     execution_target = execution_target or str(previo.get("execution_target") or "")
+    # B4d:temp-tables: mismo arrastre. Los overrides respondidos AHORA ganan
+    # por node_id; los de lotes anteriores no re-preguntados se conservan.
+    temp_table_strategy = temp_table_strategy or str(
+        previo.get("temp_table_strategy") or ""
+    )
+    overrides_previos = {
+        str(o["node_id"]): str(o.get("strategy") or "")
+        for o in (previo.get("temp_table_overrides") or [])
+        if isinstance(o, dict) and o.get("node_id")
+    }
+    overrides_map = {**overrides_previos, **dict(temp_table_overrides)}
     # Excel y "ruta de archivos" son el mismo caso para el placement: no son
     # BD. La distinción sobrevive en la razón y en el YAML.
     local = sorted(set(noise) | set(excel))
@@ -655,6 +708,14 @@ def _write_placement_decisions(
         sql_first = (
             execution_target or load_project_config(workspace).translation.default_target
         ) == "sql"
+        # La decisión de temporales viaja en memoria (ADR-0002: el yaml se
+        # escribe recién al final) — mismo criterio que enrich: dataframe
+        # devuelve WORK a memoria del proceso.
+        estrategia_global = (
+            temp_table_strategy
+            or load_project_config(workspace).translation.temp_table_strategy
+        )
+        work_db_global = sql_first and estrategia_global == "session_sql"
         parses = {}
         codes: dict[str, str] = {}
         for n in ambiguous:
@@ -669,16 +730,24 @@ def _write_placement_decisions(
             # Mismo veredicto que usa enrich para el índice: resumen POR
             # BLOQUE. Clasificar el nodo entero acá producía overrides que
             # contradecían los placement_segments que lee el traductor.
+            estrategia_nodo = overrides_map.get(nid, "")
+            work_db_nodo = (
+                sql_first and estrategia_nodo == "session_sql"
+                if estrategia_nodo
+                else work_db_global
+            )
             segments = classify_segments(
                 codes[nid], db_libs, engines,
                 sql_first=sql_first, local_librefs=local_set,
+                work_as_db=work_db_nodo,
             )
             if segments:
                 placement = node_placement_from_segments(segments)
                 fallback = sorted({r for s in segments for r in s.reasons})
             else:
                 decision = classify_placement(
-                    parse, db_libs, engines, sql_first=sql_first, local_librefs=local_set
+                    parse, db_libs, engines, sql_first=sql_first,
+                    local_librefs=local_set, work_as_db=work_db_nodo,
                 )
                 placement, fallback = decision.placement, decision.reasons
             if placement == "ambiguous":
@@ -698,12 +767,24 @@ def _write_placement_decisions(
                 )
             )
 
+    # Solo los overrides que difieren del global EFECTIVO (entrevista o, sin
+    # respuesta, el config): N entradas idénticas duplicarían la decisión.
+    estrategia_efectiva = (
+        temp_table_strategy
+        or load_project_config(Path(state_dir).parent).translation.temp_table_strategy
+    )
     doc = PlacementDecisions(
         decisions=resolutions,
         confirmed_prefixes=confirmed,
         noise_prefixes=noise,
         excel_prefixes=excel,
         execution_target=execution_target,
+        temp_table_strategy=temp_table_strategy,
+        temp_table_overrides=[
+            TempTableOverride(node_id=nid, strategy=estrategia)
+            for nid, estrategia in sorted(overrides_map.items())
+            if estrategia and estrategia != estrategia_efectiva
+        ],
     )
     atomic_write_yaml(state_dir / "placement_decisions.yaml", _model_dump(doc))
 
@@ -713,7 +794,7 @@ def _write_placement_decisions(
     # `ambiguous — librefs sin confirmar` para siempre). Un cambio de
     # execution_target (B4d) también recomputa aunque no haya prefijos: el
     # flag sql_first cambia el veredicto de nodos que nunca fueron ambiguos.
-    if (confirmed or local or execution_target) and (
+    if (confirmed or local or execution_target or temp_table_strategy or overrides_map) and (
         state_dir / "nodes_index.json"
     ).exists():
         from sas_migrator.core.parser.enrich import enrich_state
@@ -908,9 +989,12 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     # confirmados se escribe igual, marcado como supuesto.
     if connect or confirmed:
         _write_db_connections(state_dir, collected, confirmed, assumed=not connect)
+    tmp_global, tmp_overrides = _temp_table_decision(collected)
     resolved = _write_placement_decisions(
         state_dir, confirmed, noise, excel,
         execution_target=_execution_target_decision(collected),
+        temp_table_strategy=tmp_global,
+        temp_table_overrides=tmp_overrides,
     )
 
     # 4b. B4 → macro_params.yaml (los valores que el usuario dictó).

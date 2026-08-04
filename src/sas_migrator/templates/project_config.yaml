@@ -177,6 +177,16 @@ translation:
   #            trabajan sobre .sas7bdat en disco y no contra un servidor.
   default_target: sql
   #
+  # Cómo se materializan los datasets WORK que nacen de la base y vuelven a
+  # cruzarse con ella en SQL (solo aplica con target sql):
+  #   session_sql → tabla temporal #tmp en la conexión de sesión del notebook
+  #                 (work_conn) — espejo de la sesión WORK de SAS.
+  #   dataframe   → pd.read_sql una vez y pandas de ahí en adelante; el SQL
+  #                 posterior inlinea la fuente.
+  # Este flag es la RECOMENDACIÓN de la tarjeta B4d:temp-tables; la decisión
+  # que manda es la de la entrevista (global + excepciones por nodo).
+  # temp_table_strategy: session_sql
+  #
   # Estrategia de un nodo cuyo libref quedó sin resolver en la entrevista
   # (placement ambiguous): pandas | hybrid | sql_pushdown. pandas siempre
   # ejecuta, pero con default_target: sql baja tablas de servidor a memoria.

@@ -170,6 +170,11 @@
           "title": "Placement Segments",
           "type": "array"
         },
+        "temp_table_strategy": {
+          "default": "",
+          "title": "Temp Table Strategy",
+          "type": "string"
+        },
         "notes": {
           "default": "",
           "title": "Notes",
@@ -220,6 +225,11 @@
       "default": false,
       "title": "Cell Logging",
       "type": "boolean"
+    },
+    "temp_table_strategy": {
+      "default": "session_sql",
+      "title": "Temp Table Strategy",
+      "type": "string"
     },
     "ignored_nodes": {
       "items": {

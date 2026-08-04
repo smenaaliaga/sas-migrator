@@ -705,6 +705,9 @@ class TranslationSetup:
     max_deps: int = MAX_DEPS_IN_CONTEXT  # translation.max_deps_in_context
     # alias de BD → tablas que existen, para el chequeo de tablas inventadas
     known_tables: dict[str, set[str]] = field(default_factory=dict)
+    # decisión B4d:temp-tables GLOBAL del plan — fallback del chequeo de
+    # temporales para nodos cuyo target no trae el campo (no tocan WORK)
+    temp_table_strategy: str = ""
 
 
 class _NodeBudget:
@@ -824,6 +827,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         max_retries=max(0, int(tcfg.max_retries)),
         max_deps=max(0, int(tcfg.max_deps_in_context)),
         known_tables=_known_tables(conns, plan),
+        temp_table_strategy=str(plan.get("temp_table_strategy") or ""),
     )
 
 
@@ -924,11 +928,26 @@ def _macro_params_by_id(plan: dict) -> dict[str, list[str]]:
     }
 
 
+def _temp_strategy_by_id(plan: dict) -> dict[str, str]:
+    """node_id → estrategia de temporales EFECTIVA (target o global del plan).
+
+    El global cubre también los nodos sin el campo (no tocan WORK): una
+    traducción que igual usa `#` con `engine` es el bug de conexión, tenga o
+    no datasets WORK declarados.
+    """
+    global_ = str(plan.get("temp_table_strategy") or "")
+    return {
+        str(t.get("node_id")): str(t.get("temp_table_strategy") or global_)
+        for t in plan.get("targets", [])
+    }
+
+
 def _load_valid_translations(
     trans_dir: Path,
     allowed_imports: list[str] | None = None,
     macro_params_by_id: dict[str, list[str]] | None = None,
     known_tables: dict[str, set[str]] | None = None,
+    temp_strategy_by_id: dict[str, str] | None = None,
 ) -> dict[str, NodeTranslation]:
     """Traducciones persistidas que HOY pasan el chequeo estático.
 
@@ -965,7 +984,11 @@ def _load_valid_translations(
             )
             continue
         macro = (macro_params_by_id or {}).get(nt.node_id)
-        if check_node_translation(nt, allowed_imports, macro, known_tables) is None:
+        estrategia = (temp_strategy_by_id or {}).get(nt.node_id)
+        if check_node_translation(
+            nt, allowed_imports, macro, known_tables,
+            temp_table_strategy=estrategia or None,
+        ) is None:
             translations[nt.node_id] = nt
     return translations
 
@@ -981,6 +1004,7 @@ def _translate_checked(
     max_retries: int = MAX_TRANSLATION_RETRIES,
     user_note: str | None = None,
     known_tables: dict[str, set[str]] | None = None,
+    temp_table_fallback: str = "",
     on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
@@ -1056,7 +1080,10 @@ def _translate_checked(
         motivos.extend(
             f"{f.reason}: {f.detail}"
             for f in check_node_translation_all(
-                nt, allowed_imports, target.get("macro_params"), known_tables
+                nt, allowed_imports, target.get("macro_params"), known_tables,
+                temp_table_strategy=(
+                    target.get("temp_table_strategy") or temp_table_fallback or None
+                ),
             )
         )
         if not motivos:
@@ -1228,6 +1255,7 @@ def _verify_and_revise(
             max_code_chars=setup.max_code_chars,
             max_retries=setup.max_retries,
             known_tables=setup.known_tables,
+            temp_table_fallback=setup.temp_table_strategy,
             on_reject=on_reject,
         )
     except NeedsHuman:
@@ -1340,6 +1368,7 @@ def _translate_pending(
                 max_retries=setup.max_retries,
                 user_note=_user_note(state_dir, nid),
                 known_tables=setup.known_tables,
+                temp_table_fallback=setup.temp_table_strategy,
                 on_reject=_guardar_rechazo(nid, "t"),
             )
         except NeedsHuman as exc:
@@ -1464,7 +1493,7 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
     ]
     translations = _load_valid_translations(
         state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
-        setup.known_tables,
+        setup.known_tables, _temp_strategy_by_id(plan),
     )
     pending = [
         str(t.get("node_id")) for t in del_lote if str(t.get("node_id")) not in translations
@@ -1508,7 +1537,7 @@ def retranslate_nodes(
     setup = _translation_context(state_dir, plan)
     translations = _load_valid_translations(
         state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
-        setup.known_tables,
+        setup.known_tables, _temp_strategy_by_id(plan),
     )
 
     translations, retranslated, assembly_failures = _translate_pending(

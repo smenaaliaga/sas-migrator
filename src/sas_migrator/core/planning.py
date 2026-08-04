@@ -275,6 +275,19 @@ def build(state: Path) -> dict:
         )
     )
 
+    # Estrategia de temporales: decisión B4d:temp-tables (o config). El plan
+    # la transporta —global y por target relevante— para que traductor y
+    # ensamblador no relean la entrevista.
+    from sas_migrator.core.config import effective_temp_table_strategy
+
+    temp_table_strategy = effective_temp_table_strategy(state.parent)
+    placement_doc = load_artifact(state / "placement_decisions.yaml") or {}
+    temp_overrides = {
+        str(o.get("node_id")): str(o.get("strategy"))
+        for o in placement_doc.get("temp_table_overrides", []) or []
+        if o.get("node_id") and o.get("strategy")
+    }
+
     # ── assemble targets, grouped by in-scope flow ──────────────────────────
     flows = as_list(flow_summary, "flows")
     targets: list[dict] = []
@@ -361,6 +374,19 @@ def build(state: Path) -> dict:
         segs = meta.get("placement_segments") or []
         if len({s.get("placement") for s in segs if s.get("placement") != "utility"}) > 1:
             target["placement_segments"] = segs
+        # Estrategia de temporales, solo donde aplica: nodo con datasets WORK
+        # y estrategia con lado SQL. Presente en todos cambiaría el header de
+        # TODOS los prompts de traducción (misma regla que file_imports).
+        toca_work = any(
+            str(d).upper().startswith("WORK.")
+            for d in [*input_datasets, *output_datasets]
+        )
+        if toca_work and target["strategy"] in (
+            "sql_pushdown", "sql_passthrough", "hybrid"
+        ):
+            target["temp_table_strategy"] = temp_overrides.get(
+                nid, temp_table_strategy
+            )
         return target
 
     # Consultas de inspección que sobrevivieron a la entrevista: van a un
@@ -444,6 +470,22 @@ def build(state: Path) -> dict:
         )
     if flow_graph is None:
         assumptions.append("flow_graph.json ausente: 'dependencies' quedó vacío (correr build_indexes/extractor).")
+    # De dónde salió la estrategia de temporales: decisión visible, no magia.
+    origen_tmp = (
+        "entrevista B4d"
+        if str(placement_doc.get("temp_table_strategy") or "")
+        else "default de config (translation.temp_table_strategy)"
+    )
+    assumptions.append(
+        f"temp_table_strategy={temp_table_strategy} ({origen_tmp}): los WORK "
+        "que nacen de la base "
+        + (
+            "se materializan como #tmp en la conexión de sesión del notebook"
+            if temp_table_strategy == "session_sql"
+            else "bajan a DataFrame y el SQL posterior inlinea la fuente"
+        )
+        + (f"; overrides por nodo: {len(temp_overrides)}" if temp_overrides else "")
+    )
 
     return {
         "project_name": (migration_state or {}).get("project_name", ""),
@@ -458,6 +500,9 @@ def build(state: Path) -> dict:
         # Decisión B5b: el plan la transporta para que traductor y ensamblador
         # no relean config ni la entrevista.
         "cell_logging": cell_logging,
+        # Decisión B4d:temp-tables (global; los targets relevantes llevan la
+        # suya, con override por nodo ya resuelto).
+        "temp_table_strategy": temp_table_strategy,
         "ignored_nodes": sorted(ignored),
         "global_improvements": global_improvements,
         "assumptions": assumptions,

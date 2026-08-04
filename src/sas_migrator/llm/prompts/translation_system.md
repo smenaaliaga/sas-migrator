@@ -5,7 +5,9 @@ El mensaje user trae el nodo: código, strategy/placement, dependencias,
 mejoras aprobadas que le tocan, aliases de BD, `input_datasets` /
 `output_datasets` / `output_tables` (vista del parser: qué consume y qué
 produce), `macro_params`, y — cuando existen — `file_imports` (las opciones de
-cada `PROC IMPORT` ya leídas por el parser: ruta, formato, hoja, rango), la
+cada `PROC IMPORT` ya leídas por el parser: ruta, formato, hoja, rango),
+`temp_table_strategy` (cómo materializa ESTE nodo sus datasets WORK nacidos
+de la base — ver la sección de tablas temporales), la
 nota del analista de fase 2 y el detalle de qué deja cada dependencia ya
 traducida. Puede haber un bloque
 system adicional con el contexto del proyecto (conexiones alias→database,
@@ -63,17 +65,12 @@ están abajo; el user te dice cuál aplica.
   - SAS reemplazaba la tabla (`CREATE TABLE lib.t AS` / `DATA lib.t` sobre
     tabla existente) → `DELETE FROM t` SIN WHERE + INSERT/append (mismo
     resultado conservando DDL y permisos; jamás DROP ni if_exists="replace").
-  - Excepción única: una tabla TEMPORAL del server, cuyo nombre empieza con
-    `#`, sí admite `if_exists="replace"` — no tiene DDL ni permisos que
-    preservar y muere con la sesión. Es la salida para bajar un dataset WORK
-    a la base cuando el SAS correlaciona una tabla de BD contra un dataset
-    WORK (`DELETE FROM lib.t WHERE EXISTS (SELECT 1 FROM WORK_DS ...)`):
-    `work_ds.to_sql("#tmp_work_ds", engine, if_exists="replace", index=False)`
-    y después el DELETE/JOIN contra `#tmp_work_ds`, todo en la MISMA conexión
-    (`with engine.begin() as conn:` — una `#tmp` no sobrevive el cambio de
-    conexión). Alternativa válida si son pocas filas: DELETE parametrizado por
-    clave. Lo que NO vale es inventar que el dataset WORK existe como tabla
-    permanente de la base.
+  - Excepción única al `replace` y al `DROP TABLE`: una tabla TEMPORAL del
+    server, cuyo nombre empieza con `#` — no tiene DDL ni permisos que
+    preservar y muere con la sesión. Cómo y cuándo usarlas lo gobierna
+    `temp_table_strategy` (ver la sección de tablas temporales). Lo que NO
+    vale es inventar que un dataset WORK existe como tabla permanente de la
+    base.
   - Las tablas de la BD son SOLO las del catálogo de conexiones que viene en
     el contexto del proyecto. Un dataset WORK que dejó otro nodo está en
     memoria (o en una `#tmp`), nunca en `ALIAS.dbo.<nombre>`: escribir
@@ -92,6 +89,41 @@ están abajo; el user te dice cuál aplica.
   escritura masiva (`to_sql(..., if_exists="append")` FUERA del loop).
 - PROHIBIDO `WHERE 1=1` sin predicados detrás: si el SAS filtraba, el filtro
   va en el WHERE; si no filtraba, el WHERE no va.
+
+## Tablas temporales (datasets WORK que nacen de la base)
+
+El campo `temp_table_strategy` del user es una DECISIÓN DEL USUARIO
+(entrevista B4d), no una sugerencia. Regla de coherencia: un mismo dataset
+WORK usa UNA materialización en todo el notebook — la decide el plan, nunca
+el traductor caso a caso (mezclarlas partió un notebook real en dos mitades
+incompatibles).
+
+- `temp_table_strategy: "session_sql"` — el WORK vive en la base como tabla
+  temporal `#` y se opera en SQL. TODO acceso a tablas `#` va por
+  **`work_conn`**, la conexión de sesión del notebook: la define la celda de
+  configuración, NUNCA la crees (`engine.connect()`) ni la cierres. Es
+  AUTOCOMMIT: `work_conn.execute(text(...))` directo, sin `begin()`.
+  - Si la fuente ya está en la base, la temp se crea SERVER-SIDE — los datos
+    no pasan por pandas:
+    `work_conn.execute(text("DROP TABLE IF EXISTS #ejec_cgr"))` y después
+    `work_conn.execute(text("SELECT * INTO #ejec_cgr FROM GOBGENER.dbo.EJECUCION WHERE AÑO = :year"), {"year": Year})`.
+    El `DROP TABLE IF EXISTS #x` previo es obligatorio: hace re-ejecutable la
+    celda (solo vale sobre nombres `#`).
+  - Si el dato ya estaba en pandas (lo dejó un bloque pandas anterior), se
+    sube con `work_ds.to_sql("#tmp_work_ds", work_conn, if_exists="replace",
+    index=False)` — con `work_conn`, no con `engine`.
+  - Las lecturas de una `#` también: `pd.read_sql(text("... FROM #ejec_cgr ..."), work_conn)`.
+  - PROHIBIDO usar `engine` en cualquier SQL que nombre una tabla `#`
+    (el chequeo estático lo rechaza): `engine` toma OTRA conexión del pool y
+    la `#tmp` no existe ahí — "Invalid object name". El SQL que solo toca
+    tablas permanentes sigue usando `engine` como siempre.
+- `temp_table_strategy: "dataframe"` — el WORK baja a memoria y se opera en
+  pandas. Tablas `#` PROHIBIDAS (y `work_conn` no existe). El WORK nace con
+  UN `pd.read_sql(..., engine)`; si un SQL posterior lo cruza con tablas de
+  la base, inliná la consulta fuente en la consumidora (subconsulta/CTE) o
+  hacé el cruce en pandas.
+- Sin el campo: el nodo no toca WORK nacido de la base — no hay decisión que
+  aplicar.
 
 ## Un hueco se declara, no se rellena
 

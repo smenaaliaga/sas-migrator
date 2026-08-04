@@ -374,6 +374,105 @@ def test_b4d_pandas_gana_sobre_el_config_y_recomputa_todo(ws: Path) -> None:
     assert by_id["CodeTask-1"]["placement"] == "sql_pushdown"
 
 
+def _tmp_policy_card() -> InterviewCard:
+    return InterviewCard(
+        card_id="B4d:temp-tables", interview_type="post_analysis", phase=4,
+        block_id="B4d-execution-target", title="Tablas temporales",
+        questions=[Question(
+            id="Q-B4d-2", text="¿?", question_type="single_choice",
+            options=list(post_analysis.TEMP_TABLE_POLICY_OPTIONS),
+            recommended_default=post_analysis.TEMP_TABLE_POLICY_OPTIONS[0],
+        )],
+    )
+
+
+def _tmp_node_card(nid: str) -> InterviewCard:
+    return InterviewCard(
+        card_id=f"B4d:tmp:{nid}", interview_type="post_analysis", phase=4,
+        block_id="B4d-execution-target", title=f"Temporales de: {nid}",
+        questions=[Question(
+            id=f"Q-B4d-T-{nid}", text="¿?", question_type="single_choice",
+            options=list(post_analysis.TEMP_TABLE_OPTIONS),
+            recommended_default=post_analysis.TEMP_TABLE_OPTIONS[0],
+        )],
+    )
+
+
+def test_temp_table_decision_global_overrides_y_arrastre(ws: Path) -> None:
+    """B4d:temp-tables → placement_decisions.yaml: el global se persiste, los
+    overrides por nodo solo si difieren, y un lote sin la tarjeta conserva lo
+    decidido (mismo contrato que execution_target)."""
+    from sas_migrator.core.config import effective_temp_table_strategy
+
+    state = ws / "state"
+
+    def _mejoras() -> list[tuple[InterviewCard, CardAnswers]]:
+        return [
+            (card, _answer(card, {card.questions[0].id: "Rechazar"}))
+            for card in post_analysis.build_improvement_cards(state)
+        ]
+
+    # Revisión nodo por nodo: el global queda en la recomendada (session_sql)
+    # y solo el nodo que difiere sobrevive como override.
+    politica = _tmp_policy_card()
+    n1, n2 = _tmp_node_card("CodeTask-1"), _tmp_node_card("CodeTask-2")
+    collected = [
+        (politica, _answer(politica, {"Q-B4d-2": post_analysis.TEMP_TABLE_POLICY_OPTIONS[2]})),
+        (n1, _answer(n1, {"Q-B4d-T-CodeTask-1": post_analysis.TEMP_TABLE_OPTIONS[0]})),
+        (n2, _answer(n2, {"Q-B4d-T-CodeTask-2": post_analysis.TEMP_TABLE_OPTIONS[1]})),
+        *_mejoras(),
+    ]
+    apply.apply_post_analysis(state, collected)
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["temp_table_strategy"] == "session_sql"
+    assert decisions["temp_table_overrides"] == [
+        {"node_id": "CodeTask-2", "strategy": "dataframe", "reason": ""}
+    ]
+    assert effective_temp_table_strategy(ws) == "session_sql"
+
+    # Lote posterior SIN tarjetas de temporales: la decisión se arrastra.
+    apply.apply_post_analysis(state, _mejoras())
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["temp_table_strategy"] == "session_sql"
+    assert [o["node_id"] for o in decisions["temp_table_overrides"]] == ["CodeTask-2"]
+
+    # El usuario se corrige: el global dataframe gana. Solo sobreviven como
+    # excepción los overrides VIGENTES que difieren del nuevo global — una
+    # respuesta por nodo que coincidía con el global anterior no era excepción
+    # (no está en el yaml) y cambiar el global la re-interpreta, igual que a
+    # todo nodo no exceptuado. CodeTask-2 re-respondido = dataframe coincide
+    # con el nuevo global → tampoco es override.
+    politica2 = _tmp_policy_card()
+    n2b = _tmp_node_card("CodeTask-2")
+    collected2 = [
+        (politica2, _answer(politica2, {"Q-B4d-2": post_analysis.TEMP_TABLE_POLICY_OPTIONS[1]})),
+        (n2b, _answer(n2b, {"Q-B4d-T-CodeTask-2": post_analysis.TEMP_TABLE_OPTIONS[1]})),
+        *_mejoras(),
+    ]
+    apply.apply_post_analysis(state, collected2)
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["temp_table_strategy"] == "dataframe"
+    assert effective_temp_table_strategy(ws) == "dataframe"
+    assert decisions["temp_table_overrides"] == []
+
+    # Volver al default para no ensuciar los tests siguientes del módulo.
+    politica3 = _tmp_policy_card()
+    n1b, n2c = _tmp_node_card("CodeTask-1"), _tmp_node_card("CodeTask-2")
+    apply.apply_post_analysis(state, [
+        (politica3, _answer(politica3, {"Q-B4d-2": post_analysis.TEMP_TABLE_POLICY_OPTIONS[0]})),
+        (n1b, _answer(n1b, {"Q-B4d-T-CodeTask-1": post_analysis.TEMP_TABLE_OPTIONS[0]})),
+        (n2c, _answer(n2c, {"Q-B4d-T-CodeTask-2": post_analysis.TEMP_TABLE_OPTIONS[0]})),
+        *_mejoras(),
+    ])
+    assert effective_temp_table_strategy(ws) == "session_sql"
+
+
 def test_plan_rejection_blocks_gate5(ws: Path) -> None:
     state = ws / "state"
     card = plan_approval.build_plan_card(state)

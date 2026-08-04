@@ -17,7 +17,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
-from sas_migrator.core.config import effective_default_target
+from sas_migrator.core.config import effective_default_target, effective_temp_table_strategy
 from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
 from sas_migrator.core.parser.segments import classify_segments, node_placement_from_segments
 from sas_migrator.core.parser.statements import (
@@ -43,6 +43,10 @@ def enrich_state(state_dir: Path) -> dict:
     # B4d del usuario (execution_target en placement_decisions.yaml).
     db_engines = resolve_db_engines(state_dir.parent)
     sql_first = effective_default_target(state_dir.parent) == "sql"
+    # Estrategia de temporales (B4d:temp-tables): dataframe devuelve WORK a
+    # memoria del proceso aunque el proyecto sea sql-first.
+    temp_strategy = effective_temp_table_strategy(state_dir.parent)
+    work_db_global = sql_first and temp_strategy == "session_sql"
 
     parses: dict[str, NodeParse] = {}
     codes: dict[str, str] = {}
@@ -73,6 +77,11 @@ def enrich_state(state_dir: Path) -> dict:
     db_libs |= {str(p).upper() for p in decisions.get("confirmed_prefixes", [])}
     local_librefs |= {str(p).upper() for p in decisions.get("noise_prefixes", [])}
     local_librefs |= {str(p).upper() for p in decisions.get("excel_prefixes", [])}
+    # Excepciones por nodo a la estrategia de temporales (B4d:tmp:<id>).
+    tmp_overrides = {
+        str(o.get("node_id")): str(o.get("strategy"))
+        for o in decisions.get("temp_table_overrides", []) or []
+    }
 
     placements: dict[str, int] = {}
     enriched = 0
@@ -85,9 +94,16 @@ def enrich_state(state_dir: Path) -> dict:
         # traducción consume es `placement_segments` — un nodo que ingesta un
         # archivo en su primer PROC SQL no tiene por qué traducir a pandas los
         # UPDATE que le siguen.
+        estrategia_nodo = tmp_overrides.get(entry["id"], "")
+        work_db_nodo = (
+            sql_first and estrategia_nodo == "session_sql"
+            if estrategia_nodo
+            else work_db_global
+        )
         segments = classify_segments(
             codes[entry["id"]], db_libs, db_engines,
             sql_first=sql_first, local_librefs=local_librefs,
+            work_as_db=work_db_nodo,
         )
         if segments:
             entry["placement"] = node_placement_from_segments(segments)
@@ -109,6 +125,7 @@ def enrich_state(state_dir: Path) -> dict:
             decision = classify_placement(
                 parse, db_libs, db_engines,
                 sql_first=sql_first, local_librefs=local_librefs,
+                work_as_db=work_db_nodo,
             )
             entry["placement"] = decision.placement
             entry["placement_reasons"] = decision.reasons
@@ -127,6 +144,7 @@ def enrich_state(state_dir: Path) -> dict:
         "nodes_total": enriched,
         "segments_total": bloques_total,
         "default_target": "sql" if sql_first else "pandas",
+        "temp_table_strategy": temp_strategy,
         "placements": dict(sorted(placements.items())),
         "db_librefs": sorted(db_libs),
     }

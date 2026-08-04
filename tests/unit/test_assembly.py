@@ -391,6 +391,120 @@ def test_replace_write_permitido_solo_en_tabla_temporal() -> None:
     assert check_node_translation(inocente) is None
 
 
+# ── Estrategia de tablas temporales (decisión B4d:temp-tables) ──────────────
+
+def test_temp_table_con_engine_se_rechaza_bajo_session_sql() -> None:
+    """El bug de 7 de 12 temporales de NB-02: `to_sql("#x", engine)` crea la
+    #tmp en una conexión del pool y el SQL siguiente corre en OTRA — 'Invalid
+    object name'. Con estrategia declarada, el chequeo lo ataja; todo acceso
+    a '#' va por work_conn."""
+    roto = _nt("A", ["df.to_sql('#tmp_x', engine, if_exists='replace')\n"])
+    failure = check_node_translation(roto, temp_table_strategy="session_sql")
+    assert failure.reason == "temp_table_wrong_conn"
+    assert "work_conn" in failure.detail
+
+    # La lectura con engine de una #tmp tiene el mismo problema.
+    lectura = _nt("A", [
+        'r = pd.read_sql(text("SELECT * FROM #tmp_x"), engine)\n'
+    ])
+    failure = check_node_translation(lectura, temp_table_strategy="session_sql")
+    assert failure is not None and failure.reason == "temp_table_wrong_conn"
+
+    # Por work_conn pasa — es la forma canónica.
+    bien = _nt("A", [
+        "df.to_sql('#tmp_x', work_conn, if_exists='replace', index=False)\n"
+        'r = pd.read_sql(text("SELECT * FROM #tmp_x"), work_conn)\n'
+    ])
+    assert check_node_translation(bien, temp_table_strategy="session_sql") is None
+
+    # SQL con engine que no nombra '#' no es asunto de este chequeo.
+    normal = _nt("A", ['r = pd.read_sql(text("SELECT * FROM GG.dbo.T"), engine)\n'])
+    assert check_node_translation(normal, temp_table_strategy="session_sql") is None
+
+    # Sin decisión (None: callers legados, stubs) el chequeo no corre.
+    assert check_node_translation(roto) is None
+
+
+def test_temporales_prohibidas_bajo_dataframe() -> None:
+    """El plan dijo DataFrames: ni `#` ni work_conn tienen lugar en el nodo."""
+    con_tmp = _nt("A", ["df.to_sql('#tmp_x', work_conn, index=False)\n"])
+    failure = check_node_translation(con_tmp, temp_table_strategy="dataframe")
+    assert failure.reason == "temp_table_forbidden"
+
+    con_sql = _nt("A", ['r = pd.read_sql(text("SELECT * FROM #tmp_x"), engine)\n'])
+    failure = check_node_translation(con_sql, temp_table_strategy="dataframe")
+    assert failure is not None and failure.reason == "temp_table_forbidden"
+
+    limpio = _nt("A", [
+        'ejec = pd.read_sql(text("SELECT * FROM GG.dbo.EJECUCION"), engine)\n'
+    ])
+    assert check_node_translation(limpio, temp_table_strategy="dataframe") is None
+
+
+def test_drop_table_permitido_solo_en_temporal() -> None:
+    """`DROP TABLE IF EXISTS #x` antes del SELECT INTO hace re-ejecutable la
+    celda; sobre una tabla de negocio sigue destruyendo DDL."""
+    idempotente = _nt("A", [
+        "work_conn.execute(text('DROP TABLE IF EXISTS #tmp_x'))\n"
+    ])
+    assert check_node_translation(
+        idempotente, temp_table_strategy="session_sql"
+    ) is None
+    directo = _nt("A", ["work_conn.execute(text('DROP TABLE #tmp_x'))\n"])
+    assert check_node_translation(directo, temp_table_strategy="session_sql") is None
+
+    permanente = _nt("A", ["conn.execute(text('DROP TABLE GG.dbo.ENTIDADES'))\n"])
+    failure = check_node_translation(permanente)
+    assert failure.reason == "forbidden_pattern" and "DROP TABLE" in failure.detail
+
+    # El backtracking no esquiva el lookahead: IF EXISTS sobre tabla real
+    # sigue prohibido.
+    con_if = _nt("A", ["conn.execute(text('DROP TABLE IF EXISTS GG.dbo.T'))\n"])
+    failure = check_node_translation(con_if)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+
+def test_bootstrap_emite_work_conn_solo_cuando_corresponde(tmp_path: Path) -> None:
+    """La conexión de sesión aparece si la estrategia lo permite Y algún nodo
+    la usa; nunca en notebooks que no tocan temporales, y jamás bajo
+    dataframe (ahí el uso es un nodo degradado, no una celda de bootstrap)."""
+    imports = ["from sqlalchemy import text"]
+    con_sesion = {
+        "A": _nt("A", [
+            "work_conn.execute(text('DROP TABLE IF EXISTS #t'))\n"
+            "work_conn.execute(text('SELECT x INTO #t FROM GG.dbo.ORIGEN'))\n"
+        ], imports=imports),
+    }
+    plan = _plan("A")
+    plan["temp_table_strategy"] = "session_sql"
+    plan["targets"][0]["temp_table_strategy"] = "session_sql"
+    mapping, failures = assemble_notebooks(plan, con_sesion, tmp_path / "s1")
+    assert failures == []
+    nb = _read_nb(tmp_path / "s1" / "NB-01_demo.ipynb")
+    config = "".join(nb["cells"][1]["source"])
+    assert 'work_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")' in config
+    assert "engine = sqlalchemy.create_engine" in config  # la sesión arrastra el engine
+
+    # Nodo sin temporales: cero costo — ni work_conn ni conexión viva.
+    sin_sesion = {"A": _nt("A", ["x = pd.DataFrame()\n"])}
+    plan2 = _plan("A")
+    plan2["temp_table_strategy"] = "session_sql"
+    mapping, failures = assemble_notebooks(plan2, sin_sesion, tmp_path / "s2")
+    assert failures == []
+    nb = _read_nb(tmp_path / "s2" / "NB-01_demo.ipynb")
+    assert "work_conn" not in "".join(nb["cells"][1]["source"])
+
+    # Bajo dataframe el uso de work_conn degrada al nodo y el bootstrap no
+    # define la conexión (definirla taparía la contradicción con el plan).
+    plan3 = _plan("A")
+    plan3["temp_table_strategy"] = "dataframe"
+    plan3["targets"][0]["temp_table_strategy"] = "dataframe"
+    mapping, failures = assemble_notebooks(plan3, con_sesion, tmp_path / "s3")
+    assert [f.reason for f in failures] == ["temp_table_forbidden"]
+    nb = _read_nb(tmp_path / "s3" / "NB-01_demo.ipynb")
+    assert "work_conn =" not in "".join(nb["cells"][1]["source"])
+
+
 # ── Tablas que el traductor inventa ─────────────────────────────────────────
 
 _CATALOGO = {"GOBGENER": {"ENTIDADES", "EJECUCION"}}

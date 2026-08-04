@@ -83,6 +83,7 @@ def classify_placement(
     *,
     sql_first: bool = False,
     local_librefs: set[str] | None = None,
+    work_as_db: bool | None = None,
 ) -> PlacementDecision:
     """Clasifica un nodo parseado.
 
@@ -109,6 +110,12 @@ def classify_placement(
 
     Sin el flag el comportamiento es idéntico al histórico (WORK ⇒ pandas,
     cualquier statement de DATA step ⇒ no-SQL).
+
+    ``work_as_db`` desacopla el supuesto 1 de ``sql_first``: es la decisión de
+    la entrevista B4d:temp-tables (``temp_table_strategy``). ``False``
+    (estrategia dataframe) devuelve WORK a memoria del proceso aunque el
+    proyecto sea sql-first; ``True`` lo fuerza a tabla temp; ``None`` (sin
+    decisión) conserva el acople histórico con ``sql_first``.
     """
     engines = db_engines if db_engines is not None else DEFAULT_DB_ENGINES
     db_libs = {lr.upper() for lr in (db_librefs or set())}
@@ -123,8 +130,9 @@ def classify_placement(
     # WORK es una tabla temporal DEL SERVER — pero solo si hay server. Un
     # proyecto sin ningún libref de BD confirmado no tiene dónde poner una tabla
     # temp, y pedirle una conexión a un flujo que solo usa WORK es inventarle
-    # infraestructura.
-    work_is_db = sql_first and bool(db_libs)
+    # infraestructura. El guard bool(db_libs) sobrevive a work_as_db por lo
+    # mismo: session_sql sin BD no tiene dónde poner la temp.
+    work_is_db = (sql_first if work_as_db is None else work_as_db) and bool(db_libs)
 
     in_origins = {_origin(r.libref, db_libs, work_is_db, local_libs) for r in parse.inputs}
     out_origins = {_origin(r.libref, db_libs, work_is_db, local_libs) for r in parse.outputs}

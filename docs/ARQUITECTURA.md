@@ -181,14 +181,14 @@ usan el MISMO ensamblador. El pipeline completo corre sin API key.
 
 | Archivo | Qué hace |
 |---|---|
-| `interview/*.py` | Builders de todas las tarjetas (B1 inicial; fase 4: mapping, alcance, preprocesamiento, B4 valores de las macro vars sin declarar, B4b con resolución de placement por causa raíz, B4c una tarjeta por host HTTP, fichas M-xxx una a la vez, cierre; aprobación del plan; fase 7: tarjeta de ejecución con evidencia y default NO ejecutar). `validate.py` (semántica de respuestas), `apply.py` (escritores atómicos: `approved_improvements.yaml`, `db_connections.yaml`, `api_connections.yaml`, `placement_decisions.yaml`, `ignored_nodes.yaml`, `macro_params.yaml`). |
+| `interview/*.py` | Builders de todas las tarjetas (B1 inicial; fase 4: mapping, alcance, preprocesamiento, B4 valores de las macro vars sin declarar, B4b con resolución de placement por causa raíz, B4d motor de ejecución + estrategia de temporales — global con excepciones por nodo, ADR-0011 —, B4c una tarjeta por host HTTP, fichas M-xxx una a la vez, cierre; aprobación del plan; fase 7: tarjeta de ejecución con evidencia y default NO ejecutar). `validate.py` (semántica de respuestas), `apply.py` (escritores atómicos: `approved_improvements.yaml`, `db_connections.yaml`, `api_connections.yaml`, `placement_decisions.yaml`, `ignored_nodes.yaml`, `macro_params.yaml`). |
 | `models/interview.py` | `InterviewCard` (payload de UN interrupt), `CardAnswers`, `Question` con `recommended_default` y `evidence`. |
 
 ### 6.4 Plan, ensamblado y auditoría
 
 | Archivo | Qué hace |
 |---|---|
-| `planning.py` | `build(state)`: join mecánico de los artefactos de fases 2-4 → `translation_plan.json`. Un `TranslationTarget` por nodo: strategy desde el placement efectivo (overrides B4b ganan), `input/output_datasets` (vista v2 del parser), `output_tables` (no-WORK calificadas — lo que valida la cascada), mejoras asignadas, dependencias del DAG, `macro_params` (credenciales filtradas — jamás a la celda de parámetros). Supuestos VISIBLES en `assumptions`, uno por macro var sin valor declarado. |
+| `planning.py` | `build(state)`: join mecánico de los artefactos de fases 2-4 → `translation_plan.json`. Un `TranslationTarget` por nodo: strategy desde el placement efectivo (overrides B4b ganan), `input/output_datasets` (vista v2 del parser), `output_tables` (no-WORK calificadas — lo que valida la cascada), mejoras asignadas, dependencias del DAG, `macro_params` (credenciales filtradas — jamás a la celda de parámetros), `temp_table_strategy` (global + por target relevante, override por nodo ya resuelto — ADR-0011). Supuestos VISIBLES en `assumptions`, uno por macro var sin valor declarado. |
 | `macro_params.py` | Qué macro vars necesitan valor del proyecto y de dónde sale: la regla la comparten la entrevista B4, `doctor` y el planner, y tres copias eran tres respuestas que podían divergir. `macro_params_of_code()` (fuera credenciales y `%LET` propias), `pending_macro_vars()` (las que quedarían en `None`, acotables por lote), `declared_values()` (`run.macro_params` + `state/macro_params.yaml`, la entrevista gana). |
 | `assembly/notebook.py` | **El ensamblador**: único escritor de notebooks. `check_node_translation_all()` = todos los chequeos estáticos (ver tabla abajo); `assemble_notebooks()` agrupa por notebook, dedupe imports en la celda de configuración, celda `parameters` (convención papermill) con las macro vars y fail-fast de faltantes, chequeo de nombres sin definir con acumulación en orden de ejecución, `cell_index/cell_count` calculados al ensamblar → `sas_python_mapping.json` correcto por construcción; emite `output/requirements.txt` (terceros realmente usados). |
 | `audit.py` | Auditoría semántica placement-aware post-ensamblado → `node_translation_audit.json` (+ `.md`). Coverage (nodo sin mapping = high), traceability, deriva de origen **inferida del propio SAS** (host del `URL=`, tabla destino de APPEND/INSERT/CREATE): detecta endpoint cambiado o llamada HTTP reemplazada por un SELECT de la tabla que debía poblar. Consciente de B4c: un host con `mode=sdk` no exige aparecer en el Python, pero el paquete ausente es medium. Refleja los `revise` del verificador LLM como `verification` medium (no bloquea). |
@@ -208,7 +208,10 @@ imprime/loguea/pasa) · `self_assignment` · `empty_frame_guard` · `sql_no_op`
 `# sas-migrator: permitir-loop-filas — <motivo>`) · `import_in_cell` ·
 `unresolvable_import` (stdlib ∪ `translation.allowed_imports`; NO valida
 contra el entorno del migrador) · `undefined_name` (al ensamblar, con el
-notebook entero) · `strategy_mismatch`.
+notebook entero) · `strategy_mismatch` · `temp_table_wrong_conn` (SQL sobre
+`#` con `engine` — la #tmp muere al cambiar de conexión del pool; va por
+`work_conn`) · `temp_table_forbidden` (`#`/`work_conn` bajo estrategia
+dataframe).
 
 ### 6.5 Ejecución y validación (fase 7)
 
@@ -398,6 +401,7 @@ ganan a `run.macro_params`: es lo último que dijo.
 | 0008 | Observabilidad y harness real |
 | 0009 | Fase 7 en sub-nodos (el interrupt vive solo) |
 | 0010 | Economía de la corrida (presupuesto, paralelismo, descartes) |
+| 0011 | Temporales de sesión (estrategia del usuario; `work_conn` AUTOCOMMIT por notebook) |
 
 ## 13. Deuda declarada
 

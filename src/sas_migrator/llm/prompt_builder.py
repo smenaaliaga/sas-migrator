@@ -21,7 +21,7 @@ def _read(name: str) -> str:
 # json_excerpt). El prompt_hash del trace cubre los bloques system y ESTA
 # revisión: sin ella, un cambio en la forma del user era invisible al diff de
 # trazas. Subirla en todo commit que cambie la forma de algún user prompt.
-USER_TEMPLATES_REV = "2026-08-03c"
+USER_TEMPLATES_REV = "2026-08-04a"
 
 
 # Llamadas `_log(...)` dentro de las cells de los fewshots (texto crudo: el
@@ -83,16 +83,20 @@ def build_verify_system() -> list[str]:
 
 def build_verify_user(target: dict, node_code: str, translation_json: str) -> str:
     """User del verificador: header + SAS original + traducción a revisar."""
-    head = header_line(
-        {
-            "node_id": target.get("node_id"),
-            "node_label": target.get("node_label", ""),
-            "strategy": target.get("strategy", "pandas"),
-            "input_datasets": target.get("input_datasets", []),
-            "output_datasets": target.get("output_datasets", []),
-            "output_tables": target.get("output_tables", []),
-        }
-    )
+    payload = {
+        "node_id": target.get("node_id"),
+        "node_label": target.get("node_label", ""),
+        "strategy": target.get("strategy", "pandas"),
+        "input_datasets": target.get("input_datasets", []),
+        "output_datasets": target.get("output_datasets", []),
+        "output_tables": target.get("output_tables", []),
+    }
+    # Mismo guard condicional que en build_translation_user: el verificador
+    # tiene que juzgar la materialización de los WORK con la misma decisión
+    # que recibió el traductor.
+    if target.get("temp_table_strategy"):
+        payload["temp_table_strategy"] = target["temp_table_strategy"]
+    head = header_line(payload)
     return (
         head
         + "\n\n## SAS original\n```sas\n"
@@ -339,6 +343,11 @@ def build_translation_user(
     # cambiaría el header de TODOS los nodos, incluidos los prompts grabados.
     if target.get("file_imports"):
         payload["file_imports"] = target["file_imports"]
+    # Solo en nodos con datasets WORK y lado SQL (el plan lo omite en el
+    # resto — misma regla condicional que file_imports). Es la decisión
+    # B4d:temp-tables con el override por nodo ya resuelto.
+    if target.get("temp_table_strategy"):
+        payload["temp_table_strategy"] = target["temp_table_strategy"]
     head = header_line(payload)
     user = head
     if dependencies_context:

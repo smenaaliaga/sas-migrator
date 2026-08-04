@@ -134,6 +134,90 @@ def test_b4d_pregunta_solo_si_hay_nodos_enteramente_en_bd(tmp_path: Path) -> Non
     assert post_analysis.build_execution_target_card(state, ["GG"]) is None
 
 
+def _node_io(state: Path, nid: str, inputs: list[str], outputs: list[str]) -> None:
+    (state / "nodes").mkdir(exist_ok=True)
+    (state / "nodes" / f"{nid}.json").write_text(
+        json.dumps({
+            "id": nid, "label": nid, "code": "",
+            "inputs": inputs, "outputs": outputs,
+        }),
+        encoding="utf-8",
+    )
+
+
+def _temp_table_state(tmp_path: Path) -> Path:
+    """Dos nodos con un WORK BD-born: uno lo crea y consume (caso EJEC_CGR),
+    otro solo lo consume (caso EJEC_CGR_I, cruza nodos)."""
+    state = _state(
+        tmp_path,
+        db_evidence={
+            "librefs": [{"libref": "GG", "source": "libname_statement"}],
+            "unverified_prefixes": [],
+            "connect_to_statements": [],
+        },
+        nodes_index={
+            "nodes": [
+                {"id": "CodeTask-4a", "placement": "sql_pushdown"},
+                {"id": "CodeTask-2b", "placement": "sql_pushdown"},
+            ]
+        },
+    )
+    _node_io(state, "CodeTask-4a",
+             inputs=["GG.EJECUCION", "WORK.EJEC"], outputs=["WORK.EJEC"])
+    _node_io(state, "CodeTask-2b",
+             inputs=["WORK.EJEC", "GG.CR18"], outputs=["GG.SALIDA"])
+    return state
+
+
+def test_temp_table_policy_card_solo_con_target_sql_y_candidatos(tmp_path: Path) -> None:
+    state = _temp_table_state(tmp_path)
+
+    # Con target pandas la pregunta sería decorativa: WORK ya es memoria.
+    assert post_analysis.build_temp_table_policy_card(
+        state, [], execution_target="pandas"
+    ) is None
+
+    card = post_analysis.build_temp_table_policy_card(
+        state, [], execution_target="sql"
+    )
+    assert card is not None
+    q = card.questions[0]
+    assert q.id == "Q-B4d-2"
+    assert q.options == post_analysis.TEMP_TABLE_POLICY_OPTIONS
+    # temp_table_strategy session_sql (default del config) → sesión recomendada.
+    assert q.recommended_default == post_analysis.TEMP_TABLE_POLICY_OPTIONS[0]
+    assert any("WORK.EJEC" in line for line in q.evidence), q.evidence
+    # El caso que cruza nodos se nombra: es donde la coherencia importa más.
+    assert any("CodeTask-4a → CodeTask-2b" in line for line in q.evidence), q.evidence
+
+    # Sin candidatos (el WORK no nace de la base) no se pregunta.
+    _node_io(state, "CodeTask-4a",
+             inputs=["WORK.OTRA", "WORK.EJEC"], outputs=["WORK.EJEC"])
+    assert post_analysis.build_temp_table_policy_card(
+        state, [], execution_target="sql"
+    ) is None
+
+
+def test_temp_table_node_cards_evidencia_y_scope(tmp_path: Path) -> None:
+    state = _temp_table_state(tmp_path)
+
+    cards = post_analysis.build_temp_table_node_cards(state, [])
+    assert [c.card_id for c in cards] == ["B4d:tmp:CodeTask-2b", "B4d:tmp:CodeTask-4a"]
+    por_id = {c.card_id: c for c in cards}
+    q4a = por_id["B4d:tmp:CodeTask-4a"].questions[0]
+    assert q4a.id == "Q-B4d-T-CodeTask-4a"
+    assert q4a.options == post_analysis.TEMP_TABLE_OPTIONS
+    assert any("crea WORK.EJEC desde GG.EJECUCION" in line for line in q4a.evidence)
+    q2b = por_id["B4d:tmp:CodeTask-2b"].questions[0]
+    assert any("creado en otro nodo" in line for line in q2b.evidence), q2b.evidence
+
+    # El lote acota: fuera de scope no se pregunta.
+    solo_4a = post_analysis.build_temp_table_node_cards(
+        state, [], scope={"CodeTask-4a"}
+    )
+    assert [c.card_id for c in solo_4a] == ["B4d:tmp:CodeTask-4a"]
+
+
 def test_no_db_evidence_no_b4b_block(tmp_path: Path) -> None:
     state = _state(
         tmp_path,

@@ -62,6 +62,13 @@ EXECUTION_TARGET_OPTIONS = [
     "En la base de datos (SQL)",
     "En pandas (extraer con el filtro en el WHERE y procesar en Python)",
 ]
+# B4d:temp-tables — cómo se materializan los WORK que nacen de la base. El
+# orden importa: apply mapea [0]→session_sql, [1]→dataframe.
+TEMP_TABLE_OPTIONS = [
+    "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+    "DataFrames en pandas (bajar con pd.read_sql y operar en memoria)",
+]
+TEMP_TABLE_POLICY_OPTIONS = [*TEMP_TABLE_OPTIONS, "Decidir nodo por nodo"]
 DB_ROLE_OPTIONS = ["Solo lectura (fuente)", "Solo escritura (destino)", "Lectura y escritura"]
 DB_MAPPING_OPTIONS = ["Mantener todos los nombres", "Renombrar alguna base"]
 # El rename NO es una opción de la lista: se escribe. El formato se muestra en
@@ -1049,6 +1056,227 @@ def build_execution_target_card(
             )
         ],
     )
+
+
+def _db_work_datasets(state_dir: Path, db_libs: set[str]) -> list[dict]:
+    """Datasets WORK que nacen de la base y vuelven a cruzarse con ella en SQL.
+
+    Candidato = algún nodo lo produce teniendo entradas de librefs BD
+    (BD-born) y algún nodo —el mismo u otro— lo consume con placement SQL.
+    Solo señales que ya existen: ``inputs``/``outputs`` calificados de
+    ``nodes/<id>.json`` y el ``placement`` de ``nodes_index.json``.
+    """
+    state_dir = Path(state_dir)
+    index = load_json(state_dir / "nodes_index.json") or {}
+    placements = {
+        str(n.get("id")): str(n.get("placement") or "")
+        for n in index.get("nodes", [])
+    }
+    sql_like = {"sql_pushdown", "sql_passthrough", "hybrid"}
+
+    producers: dict[str, list[str]] = {}
+    consumers: dict[str, list[str]] = {}
+    fuentes: dict[str, set[str]] = {}
+    for node_file in sorted((state_dir / "nodes").glob("*.json")):
+        node = load_node(node_file) or {}
+        nid = str(node.get("id") or "")
+        if not nid:
+            continue
+        entradas = [str(i).upper() for i in (node.get("inputs") or [])]
+        salidas = [str(o).upper() for o in (node.get("outputs") or [])]
+        entradas_bd = sorted(
+            e for e in entradas if e.split(".", 1)[0] in db_libs
+        )
+        for ds in salidas:
+            if ds.startswith("WORK.") and entradas_bd:
+                producers.setdefault(ds, []).append(nid)
+                fuentes.setdefault(ds, set()).update(entradas_bd)
+        if placements.get(nid) in sql_like:
+            for ds in entradas:
+                if ds.startswith("WORK."):
+                    consumers.setdefault(ds, []).append(nid)
+
+    candidatos = []
+    for ds in sorted(set(producers) & set(consumers)):
+        candidatos.append(
+            {
+                "dataset": ds,
+                "producers": sorted(set(producers[ds])),
+                "consumers": sorted(set(consumers[ds])),
+                "sources": sorted(fuentes.get(ds, set())),
+                "cross_node": bool(
+                    set(consumers[ds]) - set(producers[ds])
+                ),
+            }
+        )
+    return candidatos
+
+
+def _temp_table_db_libs(state_dir: Path, confirmed: list[str]) -> set[str]:
+    """Librefs BD del proyecto: LIBNAME + confirmaciones B4b (mismo cómputo
+    que ``build_execution_target_card``)."""
+    from sas_migrator.core.parser.placement import project_db_librefs
+    from sas_migrator.core.parser.statements import parse_sas_code, resolve_db_engines
+
+    state_dir = Path(state_dir)
+    engines = resolve_db_engines(state_dir.parent)
+    parses = {}
+    for node_file in sorted((state_dir / "nodes").glob("*.json")):
+        node = load_node(node_file) or {}
+        if node.get("id"):
+            parses[node["id"]] = parse_sas_code(node.get("code") or "")
+    db_libs = project_db_librefs(parses, engines)
+    for lr in _db_evidence(state_dir).get("librefs", []):
+        if lr.get("source") == "libname_statement":
+            db_libs.add(str(lr.get("libref", "")).upper())
+    return db_libs | {str(p).upper() for p in confirmed}
+
+
+def build_temp_table_policy_card(
+    state_dir: Path,
+    confirmed: list[str],
+    noise: list[str] | None = None,
+    excel: list[str] | None = None,
+    execution_target: str = "",
+) -> InterviewCard | None:
+    """B4d:temp-tables — cómo se materializan los WORK que nacen de la base.
+
+    Refinación de Q-B4d-1: solo tiene sentido con target sql (con pandas,
+    WORK ya es memoria y la pregunta sería decorativa). ``execution_target``
+    es la respuesta B4d de ESTA corrida (viaja en memoria — ADR-0002); vacío
+    → vale el efectivo del proyecto.
+
+    La causa raíz de esta tarjeta es real: sin decisión, el traductor
+    materializó el mismo dataset (EJEC_CGR) de dos maneras distintas en el
+    mismo notebook, y 7 de 12 temporales quedaron creadas en una conexión del
+    pool y consultadas en otra (una ``#tmp`` no sobrevive ese cambio).
+    """
+    from sas_migrator.core.config import effective_default_target, load_project_config
+
+    state_dir = Path(state_dir)
+    objetivo = execution_target or effective_default_target(state_dir.parent)
+    if objetivo != "sql":
+        return None
+    db_libs = _temp_table_db_libs(state_dir, confirmed)
+    if not db_libs:
+        return None
+    candidatos = _db_work_datasets(state_dir, db_libs)
+    if not candidatos:
+        return None
+
+    default_cfg = load_project_config(state_dir.parent).translation.temp_table_strategy
+    recomendada = (
+        TEMP_TABLE_POLICY_OPTIONS[0]
+        if default_cfg == "session_sql"
+        else TEMP_TABLE_POLICY_OPTIONS[1]
+    )
+    cruzan = [c for c in candidatos if c["cross_node"]]
+    nombres = ", ".join(c["dataset"] for c in candidatos[:6])
+    evidence = [
+        f"{len(candidatos)} dataset(s) WORK nacen de tablas de "
+        f"{', '.join(sorted(db_libs))} y se vuelven a cruzar en SQL: {nombres}",
+        f"project_config.yaml: translation.temp_table_strategy = {default_cfg}",
+        "DataFrames: cada cruce posterior baja la tabla a memoria o cruza en "
+        "pandas; algunos nodos contados como enteros en la pregunta anterior "
+        "pueden volverse mixtos",
+    ]
+    if cruzan:
+        ej = cruzan[0]
+        evidence.insert(
+            1,
+            f"{len(cruzan)} cruzan de un nodo a otro (p. ej. {ej['dataset']}: "
+            f"{ej['producers'][0]} → {ej['consumers'][0]})",
+        )
+    return _card(
+        "B4d:temp-tables",
+        "B4d-execution-target",
+        "Tablas temporales (datasets WORK)",
+        questions=[
+            Question(
+                id="Q-B4d-2",
+                text=(
+                    "Los datasets WORK de este flujo nacen de tablas de la base "
+                    "y vuelven a cruzarse con ellas en SQL. ¿Cómo se "
+                    "materializan en los notebooks?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(TEMP_TABLE_POLICY_OPTIONS),
+                recommended_default=recomendada,
+                evidence=evidence,
+            )
+        ],
+    )
+
+
+def build_temp_table_node_cards(
+    state_dir: Path,
+    confirmed: list[str],
+    noise: list[str] | None = None,
+    excel: list[str] | None = None,
+    scope: set[str] | None = None,
+) -> list[InterviewCard]:
+    """Tarjetas por nodo para «Decidir nodo por nodo» (B4d:tmp:<id>).
+
+    Una por nodo candidato (produce o consume un WORK BD-born en SQL), con la
+    evidencia de qué datasets toca y desde qué tablas nacen.
+    """
+    state_dir = Path(state_dir)
+    db_libs = _temp_table_db_libs(state_dir, confirmed)
+    if not db_libs:
+        return []
+    candidatos = _db_work_datasets(state_dir, db_libs)
+    por_nodo: dict[str, dict[str, list]] = {}
+    for c in candidatos:
+        for nid in c["producers"]:
+            por_nodo.setdefault(nid, {"crea": [], "consume": []})["crea"].append(c)
+        for nid in c["consumers"]:
+            por_nodo.setdefault(nid, {"crea": [], "consume": []})["consume"].append(c)
+
+    index = load_json(state_dir / "nodes_index.json") or {}
+    placements = {
+        str(n.get("id")): str(n.get("placement") or "")
+        for n in index.get("nodes", [])
+    }
+    nodos = sorted(nid for nid in por_nodo if _en_scope(nid, scope))
+    cards: list[InterviewCard] = []
+    for i, nid in enumerate(nodos, start=1):
+        node = load_node(state_dir / "nodes" / f"{nid}.json") or {}
+        label = str(node.get("label") or nid)
+        partes = []
+        for c in por_nodo[nid]["crea"]:
+            desde = ", ".join(c["sources"][:3]) or "tablas de la base"
+            partes.append(f"crea {c['dataset']} desde {desde}")
+        for c in por_nodo[nid]["consume"]:
+            if nid not in c["producers"]:
+                partes.append(f"consume {c['dataset']} (creado en otro nodo)")
+            elif not por_nodo[nid]["crea"]:
+                partes.append(f"consume {c['dataset']}")
+        evidence = [
+            "; ".join(partes) or "toca datasets WORK nacidos de la base",
+            f"placement: {placements.get(nid) or 'sin clasificar'}",
+        ]
+        cards.append(
+            _card(
+                f"B4d:tmp:{nid}",
+                "B4d-execution-target",
+                f"Temporales de: {label}",
+                questions=[
+                    Question(
+                        id=f"Q-B4d-T-{nid}",
+                        text=(
+                            f"¿Cómo materializa '{label}' sus datasets WORK "
+                            "nacidos de la base?"
+                        ),
+                        question_type=QuestionType.SINGLE_CHOICE,
+                        options=list(TEMP_TABLE_OPTIONS),
+                        recommended_default=TEMP_TABLE_OPTIONS[0],
+                        evidence=evidence,
+                    )
+                ],
+                progress=CardProgress(index=i, total=len(nodos)),
+            )
+        )
+    return cards
 
 
 def build_db_connection_card(state_dir: Path) -> InterviewCard:

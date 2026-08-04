@@ -357,6 +357,68 @@ def _placement_issues(
     return []
 
 
+# Referencia a una tabla temporal del server dentro del texto mapeado, y el
+# patrón exacto del bug de NB-02 (to_sql('#...', engine)). Texto, no AST: la
+# auditoría corre sobre celdas ya emitidas — incluso degradadas — y es la
+# segunda red detrás del chequeo estático del ensamblador.
+_TMP_SQL_REF = re.compile(r"(?i)\b(?:from|join|into|update|table|exists)\s+#")
+_TMP_TO_SQL_ENGINE = re.compile(r"to_sql\(\s*['\"]#[^'\"]*['\"]\s*,\s*engine\b")
+
+
+def _temp_table_issues(
+    strategy: str, nid: str, node_label: str, nb_rel: str, mapped_text: str
+) -> list[Issue]:
+    """La traducción debe respetar la estrategia de temporales del plan
+    (decisión B4d:temp-tables, override por nodo ya resuelto en el target).
+
+    - dataframe: cualquier `#`/work_conn = high (el plan dijo memoria);
+    - session_sql: `to_sql('#...', engine)` = high (la #tmp muere al devolver
+      la conexión al pool); `#` sin work_conn a la vista = medium (puede ser
+      un `with engine.begin()` autocontenido — funciona, pero el scope no se
+      puede verificar por texto);
+    - siempre: el código generado no gestiona conexiones (engine.connect() o
+      re-asignar work_conn dentro de un nodo) = medium.
+    """
+    text = mapped_text or ""
+    if not strategy or not text:
+        return []
+
+    def issue(severity: str, detail: str) -> Issue:
+        return Issue(severity, Cat.PLACEMENT, nid, node_label, nb_rel, detail)
+
+    issues: list[Issue] = []
+    usa_tmp = bool(_TMP_SQL_REF.search(text)) or "to_sql('#" in text or 'to_sql("#' in text
+    if strategy == "dataframe":
+        if usa_tmp or "work_conn" in text:
+            return [issue(
+                "high",
+                "temp_table_strategy=dataframe: el nodo usa temporales del "
+                "server ('#' o work_conn) — el plan dijo DataFrames en memoria",
+            )]
+        return []
+    if _TMP_TO_SQL_ENGINE.search(text):
+        issues.append(issue(
+            "high",
+            "session_sql: to_sql('#...', engine) — la #tmp muere al devolver "
+            "la conexión al pool y el SELECT siguiente da 'Invalid object "
+            "name'; va por work_conn",
+        ))
+    elif usa_tmp and "work_conn" not in text:
+        issues.append(issue(
+            "medium",
+            "session_sql: el nodo toca tablas '#' sin work_conn a la vista — "
+            "revisar el scope de conexión (una #tmp no sobrevive el cambio "
+            "de conexión del pool)",
+        ))
+    if "engine.connect(" in text or re.search(r"\bwork_conn\s*=[^=]", text):
+        issues.append(issue(
+            "medium",
+            "el código generado no gestiona conexiones: engine y work_conn "
+            "los define la celda de configuración del notebook",
+        ))
+    return issues
+
+
 def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     """Corre la auditoría in-process (invocable desde check_gate sin subprocess)."""
     state_dir = Path(state_dir).resolve()
@@ -379,6 +441,19 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     from sas_migrator.core.planning import load_placement_overrides
 
     placement_overrides = load_placement_overrides(state_dir)
+
+    # Estrategia de temporales por nodo, desde el plan (decisión B4d con el
+    # override ya resuelto en cada target relevante; "" = no aplica al nodo).
+    temp_by_node: dict[str, str] = {}
+    plan_path = state_dir / "translation_plan.json"
+    if plan_path.exists():
+        try:
+            for t in load_json(plan_path).get("targets", []):
+                estrategia = str(t.get("temp_table_strategy") or "")
+                if estrategia:
+                    temp_by_node[str(t.get("node_id"))] = estrategia
+        except Exception:
+            pass  # sin plan legible no hay estrategia que auditar
 
     nodes = nodes_index.get("nodes", [])
     mappings = mapping_doc.get("mappings", mapping_doc if isinstance(mapping_doc, list) else [])
@@ -605,6 +680,9 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             node.get("placement") if node else None
         )
         issues.extend(_placement_issues(placement, nid, node_label, nb_rel, mapped_text))
+        issues.extend(_temp_table_issues(
+            temp_by_node.get(nid, ""), nid, node_label, nb_rel, mapped_text
+        ))
 
         node_file = state_dir / "nodes" / f"{nid}.json"
         if not node_file.exists():

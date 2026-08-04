@@ -11,7 +11,8 @@ from sas_migrator.core.audit import run_audit
 
 
 def _state(tmp_path: Path, *, placement: str | None, cell: str,
-           decisions: list[dict] | None = None) -> tuple[Path, Path]:
+           decisions: list[dict] | None = None,
+           temp_table_strategy: str = "") -> tuple[Path, Path]:
     state = tmp_path / "state"
     (state / "nodes").mkdir(parents=True)
     output = tmp_path / "output"
@@ -44,6 +45,13 @@ def _state(tmp_path: Path, *, placement: str | None, cell: str,
     if decisions is not None:
         (state / "placement_decisions.yaml").write_text(
             yaml.safe_dump({"decisions": decisions}), encoding="utf-8"
+        )
+    if temp_table_strategy:
+        (state / "translation_plan.json").write_text(
+            json.dumps({"targets": [{
+                "node_id": "CT-1", "temp_table_strategy": temp_table_strategy,
+            }]}),
+            encoding="utf-8",
         )
     return state, output
 
@@ -125,3 +133,61 @@ def test_node_without_placement_has_no_placement_issues(tmp_path: Path) -> None:
     )
     run_audit(state, out)
     assert _placement_issues(state) == []
+
+
+def test_temp_table_con_engine_bajo_session_sql_es_high(tmp_path: Path) -> None:
+    """El patrón exacto del bug de NB-02, como segunda red detrás del chequeo
+    estático del ensamblador (la auditoría también ve nodos degradados)."""
+    state, out = _state(
+        tmp_path, placement="hybrid",
+        cell="df.to_sql('#tmp_x', engine, if_exists='replace')\n"
+             "r = pd.read_sql(text('SELECT a FROM #tmp_x WHERE a > 0'), engine)\n",
+        temp_table_strategy="session_sql",
+    )
+    run_audit(state, out)
+    issues = _placement_issues(state)
+    assert any(
+        i["severity"] == "high" and "work_conn" in i["detail"] for i in issues
+    ), issues
+
+
+def test_temp_table_sin_work_conn_es_medium(tmp_path: Path) -> None:
+    """`#` sin work_conn a la vista puede ser un with autocontenido (funciona)
+    — se marca para revisión, no se condena."""
+    state, out = _state(
+        tmp_path, placement="hybrid",
+        cell="with engine.begin() as conn:\n"
+             "    df.to_sql('#tmp_x', conn, index=False)\n"
+             "    r = pd.read_sql(text('SELECT a FROM #tmp_x WHERE a > 0'), conn)\n",
+        temp_table_strategy="session_sql",
+    )
+    run_audit(state, out)
+    issues = _placement_issues(state)
+    assert any(
+        i["severity"] == "medium" and "scope de conexión" in i["detail"]
+        for i in issues
+    ), issues
+
+
+def test_temp_table_bajo_dataframe_es_high(tmp_path: Path) -> None:
+    state, out = _state(
+        tmp_path, placement="hybrid",
+        cell="df.to_sql('#tmp_x', work_conn, index=False)\n",
+        temp_table_strategy="dataframe",
+    )
+    run_audit(state, out)
+    issues = _placement_issues(state)
+    assert any(
+        i["severity"] == "high" and "dataframe" in i["detail"] for i in issues
+    ), issues
+
+
+def test_sin_estrategia_no_hay_issues_de_temporales(tmp_path: Path) -> None:
+    """Nodo sin el campo en el plan (no toca WORK) o plan legado: silencio."""
+    state, out = _state(
+        tmp_path, placement="hybrid",
+        cell="df.to_sql('#tmp_x', engine, if_exists='replace')\n"
+             "r = pd.read_sql(text('SELECT a FROM #tmp_x WHERE a > 0'), engine)\n",
+    )
+    run_audit(state, out)
+    assert all("work_conn" not in i["detail"] for i in _placement_issues(state))

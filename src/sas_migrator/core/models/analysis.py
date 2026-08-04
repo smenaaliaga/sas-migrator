@@ -119,6 +119,15 @@ class PlacementResolution(BaseModel):
     reason: str = ""  # causa raíz que lo resolvió (p. ej. "prefijo SRC = BD")
 
 
+class TempTableOverride(BaseModel):
+    """Excepción por nodo a la estrategia global de tablas temporales,
+    decidida por el usuario en la tarjeta B4d:tmp:<node_id>."""
+
+    node_id: str
+    strategy: str  # session_sql | dataframe
+    reason: str = ""
+
+
 class PlacementDecisions(BaseModel):
     """Artefacto ``state/placement_decisions.yaml`` — lo escribe código tras
     B4b; el traductor (Etapa 4) lo consume como override del clasificador."""
@@ -132,6 +141,14 @@ class PlacementDecisions(BaseModel):
     # La lee config.effective_default_target; ningún clasificador debe leer
     # el config directo.
     execution_target: str = ""
+    # Respuesta de la tarjeta B4d:temp-tables: cómo se materializan los WORK
+    # que nacen de la base ("session_sql" | "dataframe"). Vacío = sin decisión
+    # → vale translation.temp_table_strategy del config, vía
+    # config.effective_temp_table_strategy (mismo contrato que arriba).
+    temp_table_strategy: str = ""
+    # Excepciones por nodo (tarjetas B4d:tmp:<id>); solo las que difieren del
+    # global — rellenar N entradas idénticas duplicaría la decisión.
+    temp_table_overrides: list[TempTableOverride] = Field(default_factory=list)
     # Librefs que el usuario identificó como libros Excel. Para el placement son
     # como los anteriores (no son BD); se separan porque el traductor tiene que
     # saber que esas tablas se leen con pd.read_excel y no con una conexión.

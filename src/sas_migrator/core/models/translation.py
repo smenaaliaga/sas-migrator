@@ -53,6 +53,10 @@ class TranslationTarget(BaseModel):
     # presente SOLO en nodos mixtos. Mismo criterio pass-through que
     # file_imports: el prompt lo consume tal cual.
     placement_segments: list[dict] = Field(default_factory=list)
+    # Estrategia de temporales del nodo (decisión B4d:temp-tables, con el
+    # override por nodo ya resuelto). Presente SOLO en nodos con datasets
+    # WORK y lado SQL; "" = no aplica.
+    temp_table_strategy: str = ""
     notes: str = ""
 
 
@@ -70,6 +74,9 @@ class TranslationPlan(BaseModel):
     # Decisión B5b de la entrevista: logging liviano por celda (`_log` +
     # output/log/<notebook>.log). Traductor y ensamblador la leen de acá.
     cell_logging: bool = False
+    # Decisión B4d:temp-tables (global): cómo se materializan los WORK que
+    # nacen de la base ("session_sql" | "dataframe").
+    temp_table_strategy: str = "session_sql"
     ignored_nodes: list[str] = Field(default_factory=list)
     global_improvements: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)

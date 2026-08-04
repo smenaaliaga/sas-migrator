@@ -76,6 +76,43 @@ def test_work_solo_es_tabla_temporal_si_el_proyecto_tiene_bd() -> None:
     assert d.evidence["work_as_temp_table"] is False
 
 
+def test_work_as_db_desacopla_la_estrategia_de_temporales_de_sql_first() -> None:
+    """La decisión B4d:temp-tables (dataframe) devuelve WORK a memoria del
+    proceso aunque el proyecto sea sql-first: BD+WORK vuelve a hybrid y
+    WORK-solo a pandas. None conserva el acople histórico con sql_first."""
+    mezcla = parse_sas_code(
+        "libname gob odbc; proc sql; create table work.stage as "
+        "select * from gob.ventas; quit; "
+        "data gob.destino; set work.stage; nuevo = monto * 2; run;"
+    )
+    # None → histórico (WORK = tabla temp del server con sql_first).
+    assert classify_placement(mezcla, sql_first=True).placement == "sql_pushdown"
+    assert (
+        classify_placement(mezcla, sql_first=True, work_as_db=None).placement
+        == "sql_pushdown"
+    )
+    # dataframe → WORK es memoria: mezclar BD con WORK baja los datos.
+    d = classify_placement(mezcla, sql_first=True, work_as_db=False)
+    assert d.placement == "hybrid"
+    assert d.evidence["work_as_temp_table"] is False
+
+    solo_work = parse_sas_code(
+        "libname gob odbc; proc sql; create table work.b as "
+        "select * from work.a; quit;"
+    )
+    assert (
+        classify_placement(solo_work, sql_first=True, work_as_db=False).placement
+        == "pandas"
+    )
+
+    # El guard sin BD sobrevive: work_as_db=True sin librefs BD no inventa
+    # infraestructura.
+    sin_bd = parse_sas_code("data work.b; set work.a; neto = monto * 2; run;")
+    d = classify_placement(sin_bd, sql_first=True, work_as_db=True)
+    assert d.placement == "pandas"
+    assert d.evidence["work_as_temp_table"] is False
+
+
 def test_proc_que_dependen_del_orden_se_quedan_en_pandas() -> None:
     """Una tabla SQL no tiene orden: un PROC SORT materializado como ORDER BY no
     garantiza que el consumidor lea en ese orden, y el DATA step siguiente

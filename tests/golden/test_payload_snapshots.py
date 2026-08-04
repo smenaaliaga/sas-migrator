@@ -176,6 +176,65 @@ def test_snapshot_phase4_db_connection(synthetic_state, snapshot) -> None:
     snapshot("phase4_db_connection", _dump(card))
 
 
+@pytest.fixture(scope="module")
+def temp_table_state(tmp_path_factory):
+    """State con un WORK BD-born consumido en SQL: un nodo lo crea y consume
+    (caso EJEC_CGR) y otro solo lo consume (caso EJEC_CGR_I, cruza nodos)."""
+    state = tmp_path_factory.mktemp("temp_tables") / "state"
+    (state / "nodes").mkdir(parents=True)
+    (state / "db_evidence.json").write_text(
+        json.dumps({
+            "librefs": [{"libref": "GG", "source": "libname_statement"}],
+            "unverified_prefixes": [],
+            "connect_to_statements": [],
+        }),
+        encoding="utf-8",
+    )
+    (state / "nodes_index.json").write_text(
+        json.dumps({"nodes": [
+            {"id": "CodeTask-4a", "placement": "sql_pushdown"},
+            {"id": "CodeTask-2b", "placement": "sql_pushdown"},
+        ]}),
+        encoding="utf-8",
+    )
+    for nid, label, inputs, outputs in (
+        ("CodeTask-4a", "4a-Check Analiticos",
+         ["GG.EJECUCION", "WORK.EJEC_CGR"], ["WORK.EJEC_CGR"]),
+        ("CodeTask-2b", "2b-Salida EJEC",
+         ["WORK.EJEC_CGR", "GG.CR18"], ["GG.SALIDA"]),
+    ):
+        (state / "nodes" / f"{nid}.json").write_text(
+            json.dumps({
+                "id": nid, "label": label, "code": "",
+                "inputs": inputs, "outputs": outputs,
+            }),
+            encoding="utf-8",
+        )
+    return state
+
+
+def test_snapshot_phase4_temp_tables(temp_table_state, snapshot) -> None:
+    """B4d:temp-tables (política) + la rama «Decidir nodo por nodo»."""
+    card = post_analysis.build_temp_table_policy_card(
+        temp_table_state, [], execution_target="sql"
+    )
+    assert card is not None
+    assert card.questions[0].options == post_analysis.TEMP_TABLE_POLICY_OPTIONS
+    per_node = post_analysis.build_temp_table_node_cards(temp_table_state, [])
+    assert [c.card_id for c in per_node] == [
+        "B4d:tmp:CodeTask-2b", "B4d:tmp:CodeTask-4a"
+    ]
+    snapshot("phase4_temp_tables", [_dump(card), *(_dump(c) for c in per_node)])
+
+
+def test_temp_tables_sin_target_sql_no_pregunta(temp_table_state) -> None:
+    """UX lean: con target pandas WORK ya es memoria — preguntar sería
+    decorativo."""
+    assert post_analysis.build_temp_table_policy_card(
+        temp_table_state, [], execution_target="pandas"
+    ) is None
+
+
 def test_api_block_without_evidence_does_not_ask(synthetic_state) -> None:
     """UX lean: el .egp sintético no tiene PROC HTTP → B4c no aparece."""
     assert post_analysis.build_api_connection_cards(synthetic_state) == []
