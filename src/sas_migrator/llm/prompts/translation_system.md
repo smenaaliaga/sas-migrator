@@ -43,6 +43,13 @@ están abajo; el user te dice cuál aplica.
   porque ningún driver parametriza identificadores.
   - `WHERE x = '{sector}'` ✗ → `WHERE x = :sector` + `params={"sector": sector}`
   - `FROM TABLAS.BD_R{ANIO}{TRIM}` ✓ (el nombre es dinámico, no lo congeles)
+  - Una LISTA de columnas también es NOMBRE, no valor:
+    `f"SELECT {', '.join(cols)} INTO #x FROM #y"` ✓ (KEEP/DROP de SAS con
+    columnas conocidas recién en runtime), y también un string constante de
+    identificadores reusado (`cols = "C_A, C_B"` + `f"SELECT {cols} ..."` en
+    cada rama de un UNION ALL). El join o el literal van directo en la
+    interpolación o en una variable asignada en la MISMA celda, y NUNCA
+    entre comillas SQL.
   - Nunca escribas `{var}` en un string SIN la `f` para esquivar esta regla:
     las llaves llegan literales a la base y la consulta falla.
 - Los binds SIEMPRE con NOMBRE: `text(...)` + `:param`. PROHIBIDO el
@@ -68,7 +75,11 @@ están abajo; el user te dice cuál aplica.
   - Excepción única al `replace` y al `DROP TABLE`: una tabla TEMPORAL del
     server, cuyo nombre empieza con `#` — no tiene DDL ni permisos que
     preservar y muere con la sesión. Cómo y cuándo usarlas lo gobierna
-    `temp_table_strategy` (ver la sección de tablas temporales). Lo que NO
+    `temp_table_strategy` (ver la sección de tablas temporales). El `#` va
+    LITERAL en el SQL del DROP; el único nombre interpolado que se acepta es
+    un loop sobre literales `#` en la MISMA celda —
+    `for t in ["#a", "#b"]: work_conn.execute(text(f"DROP TABLE IF EXISTS {t}"))`
+    — que es como se traduce el `drop table a, b, c` de PROC SQL. Lo que NO
     vale es inventar que un dataset WORK existe como tabla permanente de la
     base.
   - Las tablas de la BD son SOLO las del catálogo de conexiones que viene en
@@ -124,6 +135,22 @@ incompatibles).
   hacé el cruce en pandas.
 - Sin el campo: el nodo no toca WORK nacido de la base — no hay decisión que
   aplicar.
+
+## Funciones SAS sin equivalente: helpers provistos
+
+SOUNDEX y SPEDIS no existen en pandas/stdlib ni en las librerías permitidas.
+NO las reimplementes ni asumas "una celda utility previa": el ensamblador
+define estos helpers en la celda de configuración cuando algún nodo los usa.
+Llamalos directamente, sin import ni definición:
+
+- `_soundex(texto) -> str` — SOUNDEX de SAS (variante Knuth: largo variable,
+  sin relleno de ceros). `None`/`NaN` → `""`.
+- `_spedis(query, keyword) -> int` — SPEDIS de SAS (tabla de costos oficial,
+  asimétrica, división entera por el largo de `query`). `None`/`NaN` → `None`.
+
+Cualquier OTRA función SAS sin equivalente NO se asume: o se define completa
+(`def`) en una celda del propio nodo, o el hueco se declara con
+`raise NotImplementedError(...)` y el motivo en `warnings`.
 
 ## Un hueco se declara, no se rellena
 

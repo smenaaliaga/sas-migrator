@@ -47,6 +47,7 @@ from pathlib import Path
 
 import nbformat
 
+from sas_migrator.core.assembly.sas_helpers import SAS_HELPERS, helpers_usados
 from sas_migrator.core.models.translation import (
     MappingEntry,
     NodeTranslation,
@@ -80,9 +81,12 @@ DEFAULT_ALLOWED_IMPORTS = frozenset({
 # `DROP TABLE IF EXISTS #x` previo al `SELECT ... INTO #x` es lo que hace
 # re-ejecutable la celda — sin él, la segunda corrida muere con "there is
 # already an object named #x". El lookahead cubre ambas formas (`#x` directo
-# y `IF EXISTS #x`) para que el backtracking no lo esquive.
+# y `IF EXISTS #x`) para que el backtracking no lo esquive. La llave (`{`)
+# también se exime ACÁ pero no queda impune: el nombre interpolado lo juzga
+# `_drop_interpolado_no_temporal` por AST, que sí puede ver si la variable
+# recorre literales `#...`.
 FORBIDDEN_SUBSTRINGS = ("to_parquet", "duckdb")
-_DROP_TABLE = re.compile(r"(?i)\bdrop\s+table\b(?!\s+(?:if\s+exists\s+)?#)")
+_DROP_TABLE = re.compile(r"(?i)\bdrop\s+table\b(?!\s+(?:if\s+exists\s+)?[#{])")
 # Referencia a una tabla temporal del server dentro de un literal SQL. Se usa
 # para los chequeos de estrategia de temporales: una `#tmp` vive en UNA sesión
 # DBAPI, así que todo SQL que la nombre debe correr por la conexión de sesión
@@ -147,8 +151,59 @@ def _import_root_names(tree: ast.AST) -> set[str]:
 # en el nombre de tabla — y el modelo, acorralado, terminó escribiendo un
 # string SIN la `f` (ver `_sql_with_dead_placeholder`), que pasa el chequeo y
 # manda las llaves literales a la base.
+#
+# Tercera posición legítima: una LISTA de columnas — `", ".join(...)` cuando
+# las columnas se conocen recién en runtime (el KEEP/DROP de SAS), o un string
+# constante de identificadores escrito una vez y reusado en cada rama de un
+# UNION ALL (`SELECT {cols_check}, ... UNION ALL SELECT {cols_check}, ...`).
+# Una lista de identificadores no se puede bind-parametrizar, igual que el
+# nombre de una tabla; prohibirla acorraló a un nodo real (5a-Check Analiticos
+# Var_mod) durante 3 intentos. Lleva su propio centinela: posición de nombre,
+# salvo entre comillas — ahí un join de valores sigue siendo inyección.
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_.]")
 _PLACEHOLDER = "\x00"
+_JOIN_PLACEHOLDER = "\x01"
+
+
+# Lista de identificadores separados por coma ("COL_A, alias.COL_B"): lo único
+# que un string constante puede aportar a una interpolación sin ser un valor.
+# La coma es obligatoria — DOS identificadores como mínimo: un string de uno
+# solo (`sector = "GORE"`) es indistinguible de un valor y sigue prohibido.
+_LISTA_DE_IDENTIFICADORES = re.compile(
+    r"^[A-Za-z_][\w.]*(?:\s*,\s*[A-Za-z_][\w.]*)+$"
+)
+
+
+def _es_lista_de_columnas(value: ast.expr, tree: ast.AST | None = None) -> bool:
+    """¿La expresión interpolada es una lista de columnas y no un valor?
+
+    Dos formas, ambas vistas en producción: un ``"...".join(...)`` (columnas
+    calculadas en runtime — el KEEP/DROP de SAS), o un string CONSTANTE que
+    parsea como lista de identificadores (la lista escrita una vez y reusada
+    en cada rama de un UNION ALL). Con ``tree`` se sigue UN nivel de
+    indirección: un ``Name`` cuenta si la misma celda lo asigna desde una de
+    esas dos formas (``cols_sql = ", ".join(...)`` y después
+    ``f"SELECT {cols_sql} ..."``).
+    """
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return bool(_LISTA_DE_IDENTIFICADORES.match(value.value.strip()))
+    if isinstance(value, ast.Name) and tree is not None:
+        return any(
+            isinstance(sub, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == value.id
+                for t in sub.targets
+            )
+            and _es_lista_de_columnas(sub.value)
+            for sub in ast.walk(tree)
+        )
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "join"
+        and isinstance(value.func.value, ast.Constant)
+        and isinstance(value.func.value.value, str)
+    )
 
 
 def _interpolates_a_value(flat: str) -> bool:
@@ -158,19 +213,22 @@ def _interpolates_a_value(flat: str) -> bool:
     identificador solo continúa a otro carácter de identificador, a un punto o
     a otra interpolación. Comilla, `=`, `(`, `,` o espacio son posición de
     valor. Sesga a rechazar — `FROM {schema}.{tabla}` queda prohibido, y está
-    bien: el esquema se escribe literal.
+    bien: el esquema se escribe literal. La excepción es el centinela de
+    ``join`` (lista de columnas): posición de nombre salvo entre comillas.
     """
     for i, ch in enumerate(flat):
-        if ch != _PLACEHOLDER:
+        if ch not in (_PLACEHOLDER, _JOIN_PLACEHOLDER):
+            continue
+        # Dentro de un literal SQL ('...{x}...') es valor aunque el carácter
+        # previo sea alfanumérico — join incluido.
+        if flat.count("'", 0, i) % 2 == 1:
+            return True
+        if ch == _JOIN_PLACEHOLDER:
             continue
         if i == 0:
             return True
         prev = flat[i - 1]
-        if prev != _PLACEHOLDER and not _IDENT_CHAR.match(prev):
-            return True
-        # Dentro de un literal SQL ('...{x}...') es valor aunque el carácter
-        # previo sea alfanumérico.
-        if flat.count("'", 0, i) % 2 == 1:
+        if prev not in (_PLACEHOLDER, _JOIN_PLACEHOLDER) and not _IDENT_CHAR.match(prev):
             return True
     return False
 
@@ -181,17 +239,21 @@ def _fstring_sql(tree: ast.AST) -> str | None:
             continue
         # Aplanado con centinela: conserva la POSICIÓN de cada interpolación,
         # que es justo lo que la versión anterior tiraba al concatenar solo las
-        # partes constantes.
-        flat = "".join(
-            v.value
-            if isinstance(v, ast.Constant) and isinstance(v.value, str)
-            else _PLACEHOLDER
-            for v in node.values
-        )
+        # partes constantes. El join de literal lleva centinela propio.
+        partes: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                partes.append(v.value)
+            elif isinstance(v, ast.FormattedValue) and _es_lista_de_columnas(v.value, tree):
+                partes.append(_JOIN_PLACEHOLDER)
+            else:
+                partes.append(_PLACEHOLDER)
+        flat = "".join(partes)
         if not _SQL_STATEMENT.search(flat):
             continue
         if _interpolates_a_value(flat):
-            return " ".join(flat.replace(_PLACEHOLDER, "{…}").split())[:120]
+            legible = flat.replace(_PLACEHOLDER, "{…}").replace(_JOIN_PLACEHOLDER, "{…}")
+            return " ".join(legible.split())[:120]
     return None
 
 
@@ -213,6 +275,92 @@ def _sql_with_dead_placeholder(tree: ast.AST) -> str | None:
         match = _DEAD_PLACEHOLDER.search(node.value)
         if match:
             return match.group(0)
+    return None
+
+
+# DROP con el nombre interpolado. El SAS dropea WORK de a listas
+# (`drop table a, b, c`) y la traducción natural es un loop sobre los nombres
+# — que la regex `_DROP_TABLE` no puede juzgar porque el `#` queda escondido
+# en la variable (3 intentos de un nodo real murieron así). Acá se resuelve
+# por AST: el loop es legítimo si TODOS los literales que la variable recorre
+# son temporales `#...`. Cualquier otra forma (variable libre, lista
+# computada, un literal sin `#`) se rechaza: la piedad dejaría pasar un DROP
+# de tabla permanente escondido detrás de una variable.
+_DROP_ANTES_DE_INTERPOLACION = re.compile(r"(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?$")
+_DROP_CON_LLAVES_MUERTAS = re.compile(r"(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?\{")
+
+
+def _literales_iterados(nombre: str, tree: ast.AST) -> list[str] | None:
+    """Literales string que recorre ``for <nombre> in [...]`` dentro de ``tree``.
+
+    Sigue UN nivel de indirección (``tmps = [...]`` y después ``for t in
+    tmps:``). Devuelve None si el iterable no se resuelve a literales.
+    """
+    def _elementos(expr: ast.expr) -> list[str] | None:
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str)
+            for e in expr.elts
+        ):
+            return [e.value for e in expr.elts]
+        return None
+
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == nombre
+        ):
+            continue
+        elems = _elementos(node.iter)
+        if elems is None and isinstance(node.iter, ast.Name):
+            for sub in ast.walk(tree):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == node.iter.id
+                    for t in sub.targets
+                ):
+                    elems = _elementos(sub.value)
+        return elems
+    return None
+
+
+def _drop_interpolado_no_temporal(tree: ast.AST) -> str | None:
+    """DROP TABLE cuyo nombre interpolado no se prueba temporal, o None."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # `"DROP TABLE {t}"` sin la `f`: la regex lo eximió por la llave,
+            # pero nadie sustituye nada y las llaves viajan a la base.
+            if _DROP_CON_LLAVES_MUERTAS.search(node.value):
+                return (
+                    "DROP TABLE con '{...}' en un string SIN la f: las llaves "
+                    "viajan literales a la base. Si el nombre es dinámico va "
+                    "la `f`; si es fijo, se escribe literal"
+                )
+            continue
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        for parte, siguiente in zip(node.values, node.values[1:]):
+            if not (
+                isinstance(parte, ast.Constant)
+                and isinstance(parte.value, str)
+                and _DROP_ANTES_DE_INTERPOLACION.search(parte.value)
+                and isinstance(siguiente, ast.FormattedValue)
+            ):
+                continue
+            expr = siguiente.value
+            literales = (
+                _literales_iterados(expr.id, tree)
+                if isinstance(expr, ast.Name)
+                else None
+            )
+            if not literales or not all(t.startswith("#") for t in literales):
+                return (
+                    "DROP TABLE con el nombre interpolado por f-string: solo se "
+                    "acepta un loop sobre literales de temporales, en la MISMA "
+                    "celda — for t in [\"#a\", \"#b\"]: "
+                    "work_conn.execute(text(f\"DROP TABLE IF EXISTS {t}\")). "
+                    "Para un solo temporal el nombre va literal (#x); una tabla "
+                    "permanente jamás se dropea: DELETE FROM sin WHERE + append"
+                )
     return None
 
 
@@ -801,9 +949,11 @@ def check_node_translation_all(
                 "forbidden_pattern",
                 "DROP TABLE destruye DDL (permisos, índices) — el reemplazo "
                 "estilo SAS es DELETE FROM sin WHERE + append. La única "
-                "excepción es una tabla TEMPORAL del server (DROP TABLE IF "
-                "EXISTS #x antes del SELECT INTO #x, que hace re-ejecutable "
-                "la celda)",
+                "excepción es una tabla TEMPORAL del server, con el # LITERAL "
+                "en el SQL (DROP TABLE IF EXISTS #x antes del SELECT INTO #x, "
+                "que hace re-ejecutable la celda); para varios temporales vale "
+                "un loop sobre literales #: for t in [\"#a\", \"#b\"]: "
+                "...execute(text(f\"DROP TABLE IF EXISTS {t}\"))",
             )
         for pattern in _SECRET_PATTERNS:
             m = pattern.search(src)
@@ -874,6 +1024,9 @@ def check_node_translation_all(
                 "literales a la base. Si el nombre es dinámico, poné la `f`; si "
                 "es un valor, va como bind param",
             )
+        detalle = _drop_interpolado_no_temporal(tree)
+        if detalle is not None:
+            add("forbidden_pattern", detalle)
         path = _absolute_path_literal(tree)
         if path is not None:
             add(
@@ -1571,6 +1724,10 @@ def assemble_notebooks(
             known.add("work_conn")  # la define la celda de configuración
         if cell_logging:
             known.add("_log")  # lo define la celda de configuración
+        # Helpers SAS (SOUNDEX, SPEDIS): si algún nodo los usa, la celda de
+        # configuración los define — el chequeo de nombres debe saberlo.
+        helpers = helpers_usados(c for nt in nodes for c in nt.cells)
+        known |= set(helpers)
         for nid, failure in _flag_undefined_names(nodes, known).items():
             # Un nodo reporta UN motivo: el primero que encontró. Encadenarle
             # undefined_name a un nodo que ya falló otra cosa sería ruido.
@@ -1590,6 +1747,9 @@ def assemble_notebooks(
             # El notebook corre con cwd=output/ (nbclient y run_all.py), así
             # que Path("log") resuelve a output/log/.
             config_source += _CELL_LOGGING_SNIPPET.replace("__LOG_FILE__", f"{title}.log")
+        # Helpers SAS usados por algún nodo: la definición viaja en la celda
+        # de configuración, no se asume ninguna "celda utility previa".
+        config_source += "".join(SAS_HELPERS[h] for h in helpers)
 
         nb = nbformat.v4.new_notebook()
         cells = [nbformat.v4.new_markdown_cell(_title_cell_source(title, nb_targets))]

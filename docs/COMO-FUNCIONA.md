@@ -221,13 +221,27 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   la sesión WORK de SAS: las `#tmp` viven ahí y mueren con el kernel).
   `pyodbc` solo existe dentro del migrador y no está en la allowlist de
   imports de las traducciones.
+- Las funciones SAS **sin equivalente** en pandas/stdlib (SOUNDEX, SPEDIS)
+  tienen helpers de catálogo (`_soundex`, `_spedis`, fieles a la doc oficial
+  y validados contra sus ejemplos numéricos): el traductor los llama por
+  nombre, el ensamblador inyecta la definición en la celda de configuración
+  solo si algún nodo la usa, y el chequeo de nombres los reconoce. Nada de
+  "celdas utility previas" asumidas: cualquier otra función se define en el
+  propio nodo o se declara con `NotImplementedError`.
 - La semántica de escritura replica al SAS: reemplazo = `DELETE FROM` sin
   WHERE + append (nunca `DROP TABLE` ni `if_exists="replace"`); acumulación =
   append con su warning. Hacerlo idempotente es una mejora M-xxx que aprueba
   el usuario, jamás decisión del traductor. La única excepción a `replace` —
   y al `DROP TABLE`, en su forma `DROP TABLE IF EXISTS #x` que hace
   re-ejecutable la celda — es una tabla **temporal** del servidor (nombre con
-  `#`): no tiene DDL ni permisos que preservar. Todo SQL que nombra una `#`
+  `#`): no tiene DDL ni permisos que preservar. El `#` va literal en el SQL;
+  el único nombre interpolado que el chequeo acepta es un loop sobre
+  literales `#` en la misma celda (la traducción del `drop table a, b, c` de
+  PROC SQL). En la misma línea, una **lista de columnas** interpolada —
+  `", ".join(...)` o un string constante de identificadores — cuenta como
+  nombre y no como valor: es la traducción del KEEP/DROP de SAS con columnas
+  conocidas recién en runtime, y prohibirla dejaba nodos sin traducción
+  posible. Todo SQL que nombra una `#`
   corre por `work_conn`; usar `engine` ahí es el chequeo
   `temp_table_wrong_conn` (una `#tmp` no sobrevive el cambio de conexión del
   pool).

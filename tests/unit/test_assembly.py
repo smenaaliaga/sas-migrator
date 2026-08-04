@@ -464,6 +464,129 @@ def test_drop_table_permitido_solo_en_temporal() -> None:
     assert failure is not None and failure.reason == "forbidden_pattern"
 
 
+def test_drop_interpolado_en_loop_de_temporales_es_valido() -> None:
+    """El `drop table a, b, c` de PROC SQL se traduce natural como loop sobre
+    literales `#`; la regex no ve el `#` dentro de la variable y 3 intentos de
+    un nodo real (5a-Check Analiticos Var_mod) murieron por eso."""
+    loop = _nt("A", [
+        'for t in ["#cruce_var", "#cruce_var_max", "#analit_var_clas"]:\n'
+        '    work_conn.execute(text(f"DROP TABLE IF EXISTS {t}"))\n'
+    ])
+    assert check_node_translation(loop, temp_table_strategy="session_sql") is None
+
+    # Un nivel de indirección: la lista vive en una variable de la misma celda.
+    indirecto = _nt("A", [
+        'tmps = ["#a", "#b"]\n'
+        'for t in tmps:\n'
+        '    work_conn.execute(text(f"DROP TABLE IF EXISTS {t}"))\n'
+    ])
+    assert check_node_translation(indirecto, temp_table_strategy="session_sql") is None
+
+
+def test_drop_interpolado_sin_prueba_de_temporal_sigue_prohibido() -> None:
+    """La excepción del loop no puede volverse el túnel para dropear tablas
+    reales detrás de una variable."""
+    permanente = _nt("A", [
+        'for t in ["dbo.ENTIDADES"]:\n'
+        '    conn.execute(text(f"DROP TABLE IF EXISTS {t}"))\n'
+    ])
+    failure = check_node_translation(permanente)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    mezclada = _nt("A", [
+        'for t in ["#tmp_ok", "dbo.REAL"]:\n'
+        '    conn.execute(text(f"DROP TABLE IF EXISTS {t}"))\n'
+    ])
+    failure = check_node_translation(mezclada)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    variable_libre = _nt("A", [
+        'conn.execute(text(f"DROP TABLE IF EXISTS {tabla}"))\n'
+    ])
+    failure = check_node_translation(variable_libre)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    # `{t}` sin la `f`: las llaves viajarían literales a la base.
+    sin_f = _nt("A", ['conn.execute(text("DROP TABLE IF EXISTS {t}"))\n'])
+    failure = check_node_translation(sin_f)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+
+def test_lista_de_columnas_interpolada_es_nombre_no_valor() -> None:
+    """`SELECT {cols} INTO #x`: la única traducción del KEEP/DROP de SAS con
+    columnas conocidas recién en runtime. Prohibirla dejaba la regla
+    insatisfacible (mismo nodo real que el loop de DROPs)."""
+    join_directo = _nt("A", [
+        "q = f\"SELECT {', '.join(cols)} INTO #x FROM #y\"\n"
+        "work_conn.execute(text(q))\n"
+    ])
+    assert check_node_translation(join_directo, temp_table_strategy="session_sql") is None
+
+    via_variable = _nt("A", [
+        'cols_sql = ", ".join(c for c in cols if c != "C_ENTIDAD")\n'
+        'work_conn.execute(text(f"SELECT {cols_sql} INTO #x FROM #y"))\n'
+    ])
+    assert check_node_translation(via_variable, temp_table_strategy="session_sql") is None
+
+    # Lista CONSTANTE de identificadores reusada en cada rama de un UNION ALL.
+    constante = _nt("A", [
+        'cols_check = "C_PARTIDA, C_CAPITULO, C_PROGRAMA"\n'
+        "work_conn.execute(text(f\"SELECT {cols_check}, 'X' AS OBS INTO #t "
+        "FROM #a UNION ALL SELECT {cols_check}, 'X' AS OBS FROM #b\"))\n"
+    ])
+    assert check_node_translation(constante, temp_table_strategy="session_sql") is None
+
+
+def test_join_o_constante_en_posicion_de_valor_sigue_prohibido() -> None:
+    # Un join DENTRO de comillas SQL es un IN de valores: inyección igual.
+    join_entre_comillas = _nt("A", [
+        "q = f\"SELECT * FROM T WHERE x IN ('{','.join(vals)}')\"\n"
+    ])
+    failure = check_node_translation(join_entre_comillas)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    # Una constante que NO es lista de identificadores sigue siendo un valor.
+    constante_valor = _nt("A", [
+        'sector = "GORE 2024"\n'
+        'q = f"SELECT * FROM T WHERE sector = {sector}"\n'
+    ])
+    failure = check_node_translation(constante_valor)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    # Un solo identificador es indistinguible de un valor: la lista exige coma.
+    un_identificador = _nt("A", [
+        'sector = "GORE"\n'
+        'q = f"SELECT * FROM T WHERE sector = {sector}"\n'
+    ])
+    failure = check_node_translation(un_identificador)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+
+def test_helpers_sas_se_inyectan_solo_si_un_nodo_los_usa(tmp_path: Path) -> None:
+    """SOUNDEX/SPEDIS de SAS no existen en pandas: el helper lo define la
+    celda de configuración y el chequeo de nombres lo reconoce — antes el
+    traductor 'asumía una celda utility previa' y el nodo caía degradado
+    por undefined_name (OPC 1a-Check Name Partida)."""
+    con_helper = {
+        "A": _nt("A", [
+            'df = pd.DataFrame({"N": ["Paul", "Pual"]})\n'
+            'df["snd"] = df["N"].apply(_soundex)\n'
+        ]),
+    }
+    mapping, failures = assemble_notebooks(_plan("A"), con_helper, tmp_path / "h1")
+    assert failures == []
+    nb = _read_nb(tmp_path / "h1" / "NB-01_demo.ipynb")
+    config = "".join(nb["cells"][1]["source"])
+    assert "def _soundex" in config
+    assert "def _spedis" not in config  # solo lo que se usa
+
+    sin_helper = {"A": _nt("A", ["x = 1\n"])}
+    _, failures = assemble_notebooks(_plan("A"), sin_helper, tmp_path / "h2")
+    assert failures == []
+    nb = _read_nb(tmp_path / "h2" / "NB-01_demo.ipynb")
+    assert "_soundex" not in "".join(nb["cells"][1]["source"])
+
+
 def test_bootstrap_emite_work_conn_solo_cuando_corresponde(tmp_path: Path) -> None:
     """La conexión de sesión aparece si la estrategia lo permite Y algún nodo
     la usa; nunca en notebooks que no tocan temporales, y jamás bajo
