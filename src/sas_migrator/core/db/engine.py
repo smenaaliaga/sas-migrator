@@ -30,15 +30,19 @@ def connection_string(conn_cfg: dict, config: ProjectConfig | None = None) -> st
     driver = conn_cfg.get("driver", cfg.db.default_driver)
     database = conn_cfg.get("database", "")
     trust = "yes" if cfg.db.trust_server_certificate else "no"
+    # MARS: la conexión de sesión del notebook (work_conn) intercala lecturas
+    # pandas con statements sobre #tmp en la MISMA conexión — sin MARS, SQL
+    # Server corta con "Connection is busy with results for another command".
     return (
         "mssql+pyodbc:///?"
         "odbc_connect="
         f"DRIVER={{{driver}}};"
-        f"SERVER=tcp:{server},{port};"
+        f"SERVER={server},{port};"
         f"DATABASE={database};"
         "Authentication=ActiveDirectoryIntegrated;"
         "Encrypt=yes;"
-        f"TrustServerCertificate={trust}"
+        f"TrustServerCertificate={trust};"
+        "MARS_Connection=Yes"
     )
 
 
@@ -49,8 +53,10 @@ def build_engine(conn_cfg: dict, config: ProjectConfig | None = None):
     # db.connection_url reemplaza la construcción mssql+pyodbc por completo
     # (BD de prueba para CI/DoD, otros dialectos). No requiere server.
     if cfg.db.connection_url:
-        return create_engine(cfg.db.connection_url)
-    return create_engine(connection_string(conn_cfg, cfg), fast_executemany=True)
+        return create_engine(cfg.db.connection_url, pool_pre_ping=True)
+    return create_engine(
+        connection_string(conn_cfg, cfg), pool_pre_ping=True, fast_executemany=True
+    )
 
 
 def qualified_table(engine, conn_cfg: dict, table: str) -> str:

@@ -81,6 +81,7 @@ def test_fewshot_off_no_contiene_log_y_conserva_la_forma_original() -> None:
     off = prompt_builder._read_fewshot(False)
     assert "_log" not in off
     assert "res = conn.execute" not in off
+    assert "res = work_conn.execute" not in off
     assert "conn.execute" in off  # la llamada sigue, sin binding
     assert prompt_builder._read_fewshot() == off, "default = OFF"
 

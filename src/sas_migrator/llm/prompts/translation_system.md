@@ -54,6 +54,16 @@ están abajo; el user te dice cuál aplica.
   porque ningún driver parametriza identificadores.
   - `WHERE x = '{sector}'` ✗ → `WHERE x = :sector` + `params={"sector": sector}`
   - `FROM TABLAS.BD_R{ANIO}{TRIM}` ✓ (el nombre es dinámico, no lo congeles)
+  - EXCEPCIÓN obligatoria: el statement que CREA una temporal de sesión
+    (`SELECT ... INTO #x`) NO admite binds — pyodbc lo ejecuta vía
+    sp_prepexec y la `#tmp` muere con ese scope: la celda "funciona" y la
+    siguiente revienta con "Invalid object name #x". Ahí los macro params van
+    interpolados como literales CONTROLADOS: números con `{int(Year)}`,
+    strings de `macro_params` como `'{Analista}'` (vienen de la celda
+    `parameters`, no de input externo), con el comentario
+    `# año interpolado como entero (no :param) para que la #tmp sobreviva`.
+    Los statements que solo LEEN/UPDATEan/BORRAN sobre una `#tmp` ya creada
+    siguen usando `:param` como siempre.
   - Una LISTA de columnas también es NOMBRE, no valor:
     `f"SELECT {', '.join(cols)} INTO #x FROM #y"` ✓ (KEEP/DROP de SAS con
     columnas conocidas recién en runtime), y también un string constante de
@@ -100,7 +110,10 @@ están abajo; el user te dice cuál aplica.
     revienta contra la base con "invalid object name", y el chequeo estático
     lo rechaza.
   - SAS acumulaba (`PROC APPEND` / `INSERT INTO`) → append tal cual, con
-    warning "re-ejecutar duplica, igual que el SAS original".
+    warning "re-ejecutar duplica, igual que el SAS original". Si la fuente ya
+    vive en la sesión (una `#tmp`) el append es server-side:
+    `INSERT INTO ... SELECT ... FROM #tmp` por `work_conn` (ver la sección de
+    tablas temporales) — no un round-trip por pandas.
   - `UPDATE`/`DELETE` de SAS → los mismos statements.
   - Hacer un flujo idempotente por periodo es una mejora M-xxx que aprueba
     el usuario — NUNCA decisión del traductor.
@@ -144,9 +157,21 @@ incompatibles).
   - Si la fuente ya está en la base, la temp se crea SERVER-SIDE — los datos
     no pasan por pandas:
     `work_conn.execute(text("DROP TABLE IF EXISTS #ejec_cgr"))` y después
-    `work_conn.execute(text("SELECT * INTO #ejec_cgr FROM GOBGENER.dbo.EJECUCION WHERE AÑO = :year"), {"year": Year})`.
+    `work_conn.execute(text(f"SELECT * INTO #ejec_cgr FROM GOBGENER.dbo.EJECUCION WHERE AÑO = {int(Year)}"))`
+    — el valor va interpolado como literal controlado, NUNCA `:param` (ver la
+    excepción de binds: sp_prepexec mataría la `#tmp`).
     El `DROP TABLE IF EXISTS #x` previo es obligatorio: hace re-ejecutable la
     celda (solo vale sobre nombres `#`).
+  - El APPEND hacia una tabla permanente cuando la fuente es una `#tmp` va
+    SERVER-SIDE, nunca por pandas:
+    `INSERT INTO BASE.dbo.T (<cols>) SELECT <cols> FROM #tmp` por `work_conn`,
+    con la lista de columnas explícita (es el FORCE de PROC APPEND: alinea por
+    nombre y descarta las columnas de apoyo que la tabla base no tiene) y el
+    resultado capturado: `res = work_conn.execute(text(sql_append))`.
+    PROHIBIDO bajar la `#tmp` con `pd.read_sql` solo para subirla con
+    `to_sql(if_exists="append")` — ese round-trip por pandas es lento y no
+    aporta nada. `to_sql(..., if_exists="append")` queda para datos que SOLO
+    existen en pandas.
   - Si el dato ya estaba en pandas (lo dejó un bloque pandas anterior), se
     sube con `work_ds.to_sql("#tmp_work_ds", work_conn, if_exists="replace",
     index=False)` — con `work_conn`, no con `engine`.

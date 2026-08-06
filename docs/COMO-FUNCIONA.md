@@ -237,7 +237,21 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   usan temporales — una conexión de sesión `work_conn` (AUTOCOMMIT, espejo de
   la sesión WORK de SAS: las `#tmp` viven ahí y mueren con el kernel).
   `pyodbc` solo existe dentro del migrador y no está en la allowlist de
-  imports de las traducciones.
+  imports de las traducciones. La cadena pyodbc canónica se emite como un
+  bloque `config_db` legible (un atributo ODBC por línea, editable a mano) y
+  el `engine` lleva `pool_pre_ping=True` + `fast_executemany=True`; el
+  connection string incluye `MARS_Connection=Yes` porque `work_conn` intercala
+  lecturas pandas con statements sobre `#tmp` en la misma conexión, y sin MARS
+  SQL Server corta con "Connection is busy with results for another command".
+- **El `SELECT ... INTO #x` que crea una temporal de sesión nunca lleva bind
+  `:param`.** pyodbc ejecuta un statement con binds vía `sp_prepexec`, y la
+  `#tmp` creada ahí muere con ese scope — la celda "funciona" y la siguiente
+  revienta con "Invalid object name #x". Los macro params de ESE statement
+  van interpolados como literal controlado (`{int(Year)}`, `'{Analista}'`,
+  con comentario); el resto del SQL sobre la `#tmp` (lecturas, UPDATE,
+  DELETE) sigue usando `:param` como siempre. El chequeo estático exime ese
+  statement del rechazo por f-string y, en espejo, rechaza un bind ahí
+  dentro.
 - Las funciones SAS **sin equivalente** en pandas/stdlib (SOUNDEX, SPEDIS)
   tienen helpers de catálogo (`_soundex`, `_spedis`, fieles a la doc oficial
   y validados contra sus ejemplos numéricos): el traductor los llama por
@@ -261,7 +275,11 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   posible. Todo SQL que nombra una `#`
   corre por `work_conn`; usar `engine` ahí es el chequeo
   `temp_table_wrong_conn` (una `#tmp` no sobrevive el cambio de conexión del
-  pool).
+  pool). El acumulado (append) con la fuente en una `#tmp` es server-side —
+  `INSERT INTO base (cols) SELECT cols FROM #tmp` por `work_conn`, con la
+  lista de columnas explícita — nunca un round-trip por pandas
+  (`pd.read_sql` + `to_sql(append)`) solo para reinyectar lo que ya está en
+  la base.
 - Las tablas de la base son las del catálogo de `db_connections.yaml` más las
   que el plan declara como salida. Nombrar `ALIAS.OTRA_COSA` es `unknown_table`
   y vuelve al modelo: un dataset WORK que dejó otro nodo está en memoria o en

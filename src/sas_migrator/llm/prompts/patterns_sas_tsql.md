@@ -8,11 +8,12 @@ jamás f-strings.
 | SAS | T-SQL |
 |---|---|
 | `CREATE TABLE lib.t AS SELECT ...` | `SELECT ... INTO base.dbo.t` (tabla nueva) o DELETE+INSERT (tabla existente) |
-| `CREATE TABLE work.t AS SELECT ... FROM lib.x` (session_sql) | `DROP TABLE IF EXISTS #t; SELECT ... INTO #t FROM BASE.dbo.X ...` por `work_conn` — server-side, sin pasar por pandas |
+| `CREATE TABLE work.t AS SELECT ... FROM lib.x` (session_sql) | `DROP TABLE IF EXISTS #t; SELECT ... INTO #t FROM BASE.dbo.X ...` por `work_conn` — server-side, sin pasar por pandas; los macro params van interpolados como literal (`{int(Year)}`), no `:param` — un bind pasa por sp_prepexec y la `#t` no sobrevive |
 | `CREATE TABLE work.t AS SELECT ... FROM lib.x` (dataframe) | `t = pd.read_sql(text("SELECT ... FROM BASE.dbo.X ..."), engine, params=...)` y pandas de ahí en adelante |
 | SQL posterior que consume `work.t` | (session_sql) el mismo SQL contra `#t`, por `work_conn` · (dataframe) inline de la consulta fuente o merge en pandas |
 | `LIBREF.TABLA` | `BASE.dbo.TABLA` según el mapeo de db_connections.yaml (alias = libref) |
-| `&periodo` en WHERE | parámetro `:periodo` (sqlalchemy `text()` + params) |
+| `&periodo` en WHERE | parámetro `:periodo` (sqlalchemy `text()` + params) — salvo dentro de un `SELECT ... INTO #x`, donde va interpolado como literal controlado (`{int(periodo)}`) |
+| `PROC APPEND BASE=lib.t DATA=work.x` (session_sql) | `INSERT INTO BASE.dbo.T (<cols>) SELECT <cols> FROM #x` por `work_conn`, columnas explícitas (el FORCE alinea por nombre) + `res = ...execute(...)` para el rowcount — nunca bajar la `#x` a pandas para un `to_sql(append)` |
 | `CONNECT TO x; EXECUTE (...) BY x;` (passthrough) | el SQL interno se conserva casi literal — ya era SQL nativo |
 | `SELECT ... FROM connection to x (...)` | `pd.read_sql(text(sql_interno), engine)` |
 | `%SYSFUNC(TODAY())` / `DATE()` | `CAST(GETDATE() AS date)` |
@@ -35,6 +36,9 @@ DELETE FROM BASE.dbo.T;
 INSERT INTO BASE.dbo.T (...) SELECT ...;
 
 -- SAS acumulaba (PROC APPEND / INSERT INTO): append tal cual + warning.
+-- Fuente en la sesión (una #tmp): el append es server-side, por work_conn:
+--   res = work_conn.execute(text("INSERT INTO BASE.dbo.T (<cols>) SELECT <cols> FROM #tmp"))
+-- Fuente solo en pandas: to_sql(..., if_exists="append").
 ```
 
 - `sql_pushdown`: TODO el cómputo va en el SQL (joins, agregaciones, CASE) —

@@ -130,7 +130,10 @@ def test_resolve_server_without_any_source_raises() -> None:
 def test_connection_string_does_not_trust_certificate_by_default() -> None:
     cs = connection_string({"server": "s.local", "database": "DB1"})
     assert "TrustServerCertificate=no" in cs
-    assert "SERVER=tcp:s.local,1433" in cs
+    assert "SERVER=s.local,1433" in cs
+    # work_conn intercala lecturas pandas con statements #tmp en la misma
+    # conexión: sin MARS, SQL Server corta con "Connection is busy".
+    assert "MARS_Connection=Yes" in cs
 
 
 def test_connection_string_trusts_certificate_only_on_optin() -> None:

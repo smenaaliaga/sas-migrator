@@ -16,9 +16,11 @@ Los chequeos:
 - imports resolubles vía ``importlib.util.find_spec`` (sin importar);
 - patrones prohibidos: ``to_parquet``, ``duckdb``, SQL con un VALOR interpolado
   por f-string (el NOMBRE de tabla sí se permite: el SAS lo arma con macro
-  vars y no es parametrizable), ``{var}`` en un string SQL sin la ``f``, y
-  ``DROP TABLE`` / ``to_sql(if_exists="replace")`` sobre una tabla que no sea
-  temporal (``#tmp``);
+  vars y no es parametrizable; y un ``SELECT ... INTO #tmp`` queda exento —
+  ahí el bind es el bug: sp_prepexec mata la #tmp, y el chequeo espejo
+  rechaza ``:param`` en ese statement), ``{var}`` en un string SQL sin la
+  ``f``, y ``DROP TABLE`` / ``to_sql(if_exists="replace")`` sobre una tabla
+  que no sea temporal (``#tmp``);
 - tablas inventadas: una referencia ``ALIAS.TABLA`` cuyo alias está declarado
   en ``db_connections.yaml`` pero cuya tabla no está en su catálogo;
 - strategy del NodeTranslation debe coincidir con la del target del plan;
@@ -97,6 +99,19 @@ _SQL_TEMP_TABLE_REF = re.compile(r"(?i)\b(?:from|join|into|update|table|exists)\
 _SQL_STATEMENT = re.compile(
     r"(?is)\b(select\b.*?\bfrom\b|insert\s+into\b|update\b.*?\bset\b|delete\s+from\b)"
 )
+# `SELECT ... INTO #x`: el statement que CREA una temporal de sesión. pyodbc
+# ejecuta todo statement con binds vía sp_prepexec, y una #tmp creada dentro
+# de ese scope muere al salir — la celda corre "bien" y la siguiente revienta
+# con "Invalid object name #x" (pasó en producción: NB-02 de
+# Proc_Salidas_Gob_REV, corregido a mano por el revisor). Ahí los binds están
+# PROHIBIDOS y los macro params van interpolados como literales controlados
+# (`{int(Year)}`, `'{Analista}'`), así que este statement queda EXENTO del
+# chequeo de valores por f-string — y con el chequeo espejo: un bind dentro
+# de un SELECT INTO # es fallo.
+_SELECT_INTO_TEMP = re.compile(r"(?is)\bselect\b.*?\binto\s+#")
+# Bind :nombre en posición de parámetro (el lookbehind descarta 'HH:mm',
+# 'https:' y '::' — ahí el char previo es alfanumérico o ':').
+_BIND_PARAM = re.compile(r"(?<![:\w]):[A-Za-z_]\w*")
 
 # Scanner de secretos (hardening Etapa 6): antes era una regla de prompt —
 # ahora es código. Un secreto literal en una celda es fallo de ensamblado.
@@ -251,9 +266,41 @@ def _fstring_sql(tree: ast.AST) -> str | None:
         flat = "".join(partes)
         if not _SQL_STATEMENT.search(flat):
             continue
+        # La creación de una #tmp no admite binds (ver _SELECT_INTO_TEMP):
+        # ahí el valor interpolado como literal controlado es EL patrón
+        # correcto, no una inyección — lo vigila _select_into_temp_con_binds.
+        if _SELECT_INTO_TEMP.search(flat):
+            continue
         if _interpolates_a_value(flat):
             legible = flat.replace(_PLACEHOLDER, "{…}").replace(_JOIN_PLACEHOLDER, "{…}")
             return " ".join(legible.split())[:120]
+    return None
+
+
+def _select_into_temp_con_binds(tree: ast.AST) -> str | None:
+    """Bind ``:param`` dentro del statement que crea una ``#tmp``, o None.
+
+    Es el espejo de la exención de ``_fstring_sql``: con binds, pyodbc pasa
+    por sp_prepexec y la ``#tmp`` muere con ese scope — la celda "funciona" y
+    la siguiente muere con "Invalid object name". El valor va interpolado como
+    literal controlado (``{int(Year)}``, ``'{Analista}'``) con su comentario.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            flat = node.value
+        elif isinstance(node, ast.JoinedStr):
+            flat = "".join(
+                v.value
+                for v in node.values
+                if isinstance(v, ast.Constant) and isinstance(v.value, str)
+            )
+        else:
+            continue
+        if not _SELECT_INTO_TEMP.search(flat):
+            continue
+        m = _BIND_PARAM.search(flat)
+        if m:
+            return m.group(0)
     return None
 
 
@@ -1016,6 +1063,20 @@ def check_node_translation_all(
                 "(`f\"... FROM TABLAS.BD_R{ANIO}{TRIM}\"`): el SAS lo arma con la "
                 "macro var y ningún driver parametriza identificadores",
             )
+        bind = _select_into_temp_con_binds(tree)
+        if bind is not None:
+            add(
+                "forbidden_pattern",
+                f"bind '{bind}' dentro de un SELECT ... INTO #tmp: pyodbc ejecuta "
+                "el statement con binds vía sp_prepexec y la #tmp muere con ese "
+                "scope — la celda siguiente revienta con 'Invalid object name'. "
+                "En el statement que CREA la #tmp el valor va interpolado como "
+                "literal controlado (f-string con `{int(Year)}` para números, "
+                "`'{Analista}'` para macro params string) más el comentario "
+                "`# interpolado como literal (no :param) para que la #tmp "
+                "sobreviva`. Los statements que solo LEEN o modifican una #tmp "
+                "ya creada siguen usando binds",
+            )
         sql = _sql_with_dead_placeholder(tree)
         if sql is not None:
             add(
@@ -1487,6 +1548,15 @@ def _db_bootstrap_source(db_url_default: str, *, session_conn: bool = False) -> 
     credenciales en el código. Si el proyecto tampoco define un servidor, el
     caller manda cadena vacía y se conserva el error explícito de antes.
 
+    Para la cadena mssql+pyodbc canónica, la parte ODBC se emite como un
+    bloque ``config_db`` multilínea (un atributo por línea): es lo primero que
+    un analista edita a mano cuando cambia el servidor o la base, y enterrada
+    en una URL de una línea se volvía ilegible (patrón del notebook revisado
+    de Proc_Salidas_Gob_REV). ``pool_pre_ping`` evita conexiones muertas del
+    pool en notebooks de sesión larga; ``fast_executemany`` acelera los
+    ``to_sql`` masivos y solo se emite en la rama pyodbc (otros dialectos —
+    ``db.connection_url`` de prueba— no aceptan el kwarg).
+
     ``session_conn`` (estrategia session_sql con nodos que usan temporales):
     agrega la conexión de sesión ``work_conn`` — espejo de la sesión WORK de
     SAS: las tablas ``#tmp`` viven en ESA conexión y mueren con el kernel. El
@@ -1498,10 +1568,29 @@ def _db_bootstrap_source(db_url_default: str, *, session_conn: bool = False) -> 
     ``with work_conn.begin():`` reventaría con ``InvalidRequestError``); una
     ``#tmp`` es de sesión, no de transacción — no se pierde nada.
     """
+    prefijo_odbc = "mssql+pyodbc:///?odbc_connect="
     if not db_url_default:
         fuente = (
             "\n# Conexión a BD — la define el orquestador al ejecutar\n"
-            'engine = sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"])\n'
+            'engine = sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"], pool_pre_ping=True)\n'
+        )
+    elif db_url_default.startswith(prefijo_odbc):
+        segmentos = [
+            s for s in db_url_default[len(prefijo_odbc):].split(";") if s
+        ]
+        lineas_odbc = "".join(f'    "{seg};"\n' for seg in segmentos)
+        fuente = (
+            "\n# Conexión a BD — editable acá; SASMIG_DB_URL (orquestador) tiene\n"
+            "# prioridad si está definida (SUPUESTO: verificar servidor y base\n"
+            "# antes de correr contra datos reales).\n"
+            "config_db = (\n"
+            + lineas_odbc
+            + ")\n"
+            "engine = sqlalchemy.create_engine(\n"
+            '    os.environ.get("SASMIG_DB_URL", f"mssql+pyodbc:///?odbc_connect={config_db}"),\n'
+            "    pool_pre_ping=True,\n"
+            "    fast_executemany=True,\n"
+            ")\n"
         )
     else:
         fuente = (
@@ -1509,7 +1598,8 @@ def _db_bootstrap_source(db_url_default: str, *, session_conn: bool = False) -> 
             "# se usa la conexión por defecto del proyecto (SUPUESTO: verificar servidor\n"
             "# y base antes de correr contra datos reales).\n"
             "engine = sqlalchemy.create_engine(\n"
-            f"    os.environ.get(\"SASMIG_DB_URL\", {db_url_default!r})\n"
+            f"    os.environ.get(\"SASMIG_DB_URL\", {db_url_default!r}),\n"
+            "    pool_pre_ping=True,\n"
             ")\n"
         )
     if session_conn:

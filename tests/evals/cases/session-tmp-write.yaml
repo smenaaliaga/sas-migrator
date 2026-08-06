@@ -25,7 +25,9 @@ expect:
     - '(?i)INTO #'
     - '(?i)DROP TABLE IF EXISTS #'
     - 'text\('
-  forbid: ["to_parquet", "duckdb"]
+  # ':year' prohibido: un bind en el SELECT INTO # pasa por sp_prepexec y la
+  # #tmp muere con el scope — el macro param va interpolado ({int(Year)})
+  forbid: ["to_parquet", "duckdb", ":year"]
   # jamás una '#' por engine: es el bug de conexión que motivó la estrategia
   cells_regex_none:
     - 'to_sql\(\s*["'']#[^"'']*["'']\s*,\s*engine'

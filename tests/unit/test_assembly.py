@@ -562,6 +562,59 @@ def test_join_o_constante_en_posicion_de_valor_sigue_prohibido() -> None:
     assert failure is not None and failure.reason == "forbidden_pattern"
 
 
+def test_select_into_temp_admite_valores_interpolados() -> None:
+    """La creación de una #tmp NO admite binds (sp_prepexec la mata): ahí el
+    literal controlado `{int(Year)}` / `'{Analista}'` es EL patrón correcto —
+    corregido a mano por el revisor en NB-02 de Proc_Salidas_Gob_REV."""
+    creacion = _nt("A", [
+        'work_conn.execute(text("DROP TABLE IF EXISTS #ejec_cgr"))\n'
+        '# año interpolado como entero (no :param) para que la #tmp sobreviva\n'
+        'sql_ejec_cgr = f"""\n'
+        "SELECT *\n"
+        "INTO #ejec_cgr\n"
+        "FROM GOB.dbo.EJECUCION\n"
+        "WHERE AÑO = {int(Year)}\n"
+        '"""\n'
+        "work_conn.execute(text(sql_ejec_cgr))\n"
+    ])
+    assert check_node_translation(creacion, temp_table_strategy="session_sql") is None
+
+    literal_string = _nt("A", [
+        "work_conn.execute(text(\"DROP TABLE IF EXISTS #clas\"))\n"
+        "work_conn.execute(text(f\"SELECT *, '{Analista}' AS ANALISTA "
+        "INTO #clas FROM #faltante\"))\n"
+    ])
+    assert check_node_translation(literal_string, temp_table_strategy="session_sql") is None
+
+    # Fuera del SELECT INTO # la regla de siempre sigue viva.
+    fuera = _nt("A", [
+        'q = f"SELECT * FROM GOB.dbo.T WHERE anio = {int(Year)}"\n'
+    ])
+    failure = check_node_translation(fuera)
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+
+def test_select_into_temp_con_bind_es_fallo() -> None:
+    """El espejo de la exención: un bind :param en la creación de la #tmp
+    "funciona" y la celda siguiente muere con Invalid object name."""
+    con_bind = _nt("A", [
+        'sql_ejec = """\n'
+        "SELECT * INTO #ejec FROM GOB.dbo.EJECUCION WHERE AÑO = :year\n"
+        '"""\n'
+        'work_conn.execute(text(sql_ejec), {"year": Year})\n'
+    ])
+    failure = check_node_translation(con_bind, temp_table_strategy="session_sql")
+    assert failure is not None and failure.reason == "forbidden_pattern"
+    assert "sp_prepexec" in failure.detail
+
+    # Un bind sobre una #tmp YA creada (DELETE/UPDATE/SELECT) sigue siendo lo
+    # correcto y no dispara el chequeo.
+    sobre_existente = _nt("A", [
+        'work_conn.execute(text("DELETE FROM #clas WHERE ANALITICO = :sd"), {"sd": "SIN DENOMINACION"})\n'
+    ])
+    assert check_node_translation(sobre_existente, temp_table_strategy="session_sql") is None
+
+
 def test_helpers_sas_se_inyectan_solo_si_un_nodo_los_usa(tmp_path: Path) -> None:
     """SOUNDEX/SPEDIS de SAS no existen en pandas: el helper lo define la
     celda de configuración y el chequeo de nombres lo reconoce — antes el
@@ -1201,10 +1254,15 @@ def test_import_que_no_resuelve_no_tumba_el_notebook_entero(tmp_path: Path) -> N
 
 
 def test_engine_cae_al_default_del_proyecto_si_nadie_exporta_la_env(tmp_path: Path) -> None:
-    """Sin ``SASMIG_DB_URL`` la celda 1 hacía ``KeyError`` y moría el notebook."""
+    """Sin ``SASMIG_DB_URL`` la celda 1 hacía ``KeyError`` y moría el notebook.
+
+    La cadena pyodbc canónica se emite como bloque ``config_db`` multilínea
+    (un atributo por línea, editable a mano) + kwargs de engine
+    (``pool_pre_ping``, ``fast_executemany``) — patrón del notebook revisado
+    de Proc_Salidas_Gob_REV."""
     plan = _plan("A")
     translations = {"A": _nt("A", ["df = pd.read_sql('SELECT 1', engine)\n"])}
-    url = "mssql+pyodbc:///?odbc_connect=DRIVER={x};SERVER=tcp:PLATDAT,1433"
+    url = "mssql+pyodbc:///?odbc_connect=DRIVER={x};SERVER=PLATDAT,1433"
     _, failures = assemble_notebooks(
         plan, translations, tmp_path / "output",
         db_bootstrap=True, db_url_default=url,
@@ -1212,8 +1270,31 @@ def test_engine_cae_al_default_del_proyecto_si_nadie_exporta_la_env(tmp_path: Pa
     assert failures == []
     config = "".join(_read_nb(tmp_path / "output" / "NB-01_demo.ipynb")["cells"][1]["source"])
     assert 'os.environ.get("SASMIG_DB_URL"' in config
-    assert url in config
+    assert "config_db = (" in config
+    assert '"DRIVER={x};"' in config
+    assert '"SERVER=PLATDAT,1433;"' in config
+    assert 'f"mssql+pyodbc:///?odbc_connect={config_db}"' in config
+    assert "pool_pre_ping=True" in config
+    assert "fast_executemany=True" in config
     assert "SUPUESTO" in config, "la conexión asumida queda anotada, no silenciosa"
+
+
+def test_engine_con_connection_url_no_pyodbc_no_emite_fast_executemany(tmp_path: Path) -> None:
+    """``db.connection_url`` (BD de prueba, otro dialecto) no acepta el kwarg
+    pyodbc: la celda cae a la forma de una línea, solo con pool_pre_ping."""
+    plan = _plan("A")
+    translations = {"A": _nt("A", ["df = pd.read_sql('SELECT 1', engine)\n"])}
+    url = "sqlite:///testdb.sqlite"
+    _, failures = assemble_notebooks(
+        plan, translations, tmp_path / "output",
+        db_bootstrap=True, db_url_default=url,
+    )
+    assert failures == []
+    config = "".join(_read_nb(tmp_path / "output" / "NB-01_demo.ipynb")["cells"][1]["source"])
+    assert url in config
+    assert "pool_pre_ping=True" in config
+    assert "fast_executemany" not in config
+    assert "config_db" not in config
 
 
 def test_un_plan_con_pushdown_define_engine_aunque_no_haya_conexiones() -> None:

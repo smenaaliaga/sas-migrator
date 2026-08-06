@@ -52,8 +52,9 @@ def _read_fewshot(cell_logging: bool = False) -> str:
     text = "# Ejemplos de traducción (formato exacto del output)\n\n" + "\n\n".join(parts)
     if not cell_logging:
         text = _LOG_CALL_RE.sub("", text)
-        # El binding `res = ` del ejemplo pushdown existe solo por el log.
+        # Los bindings `res = ` de los ejemplos existen solo por el log.
         text = text.replace("res = conn.execute", "conn.execute")
+        text = text.replace("res = work_conn.execute", "work_conn.execute")
     return text
 
 
@@ -227,9 +228,12 @@ def build_project_context(
             " — ya existe: NO lo definas ni lo importes. Al FINAL de cada celda que"
             " produce un resultado importante agrega UNA sola línea:\n"
             '- DataFrame de salida (pandas/hybrid): `_log("cruce", cruce)`.\n'
-            "- Escritura SQL (pushdown/passthrough): captura el resultado del"
-            " execute y loguea su rowcount: `res = conn.execute(text(...), params)` →"
-            ' `_log("DELETE GOB.dbo.RESUMEN", res.rowcount)`. PROHIBIDO un query'
+            "- Escritura SQL (INSERT/UPDATE/DELETE, por `engine` o por"
+            " `work_conn`): captura el resultado del execute y loguea su"
+            " rowcount: `res = work_conn.execute(text(...))` →"
+            ' `_log("APPEND GOB.dbo.RESUMEN", res.rowcount)`. Vale también para'
+            " escrituras sobre una `#tmp` cuando el conteo dice algo (filas"
+            " descartadas, clasificadas, actualizadas). PROHIBIDO un query"
             " extra (SELECT COUNT) solo para loguear.\n"
             "- Máximo una llamada por celda; solo resultados que importan (no"
             " variables intermedias). Nodos strategy `python` (utility) NO se"
