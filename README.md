@@ -465,8 +465,6 @@ summarize(Path("mi_migracion/state"))
   observabilidad, sub-nodos de la fase 7, economía de la corrida, temporales de
   sesión).
 - `CHANGELOG.md` — lo visible para quien usa el CLI, versión por versión.
-- `PROGRESS.md` — bitácora por etapa.
-- `PREGUNTAS.md` — decisiones abiertas/resueltas.
 
 Los dos primeros no envejecen en silencio: `tests/unit/test_docs_drift.py`
 verifica que las claves de config, los prompts y los ADRs que citan sigan

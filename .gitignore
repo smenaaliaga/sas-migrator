@@ -14,3 +14,8 @@ output/
 *.sqlite
 .coverage
 .pytest_tmp*/
+
+# Bitácora y notas de trabajo del mantenedor: existen en la máquina, no en el
+# repo. Quien clona no las necesita — para eso están README, docs/ y CHANGELOG.
+PROGRESS.md
+PREGUNTAS.md
