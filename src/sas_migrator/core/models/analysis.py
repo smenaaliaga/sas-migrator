@@ -128,6 +128,17 @@ class TempTableOverride(BaseModel):
     reason: str = ""
 
 
+class DatasetFileTable(BaseModel):
+    """Un ``.sas7bdat`` citado por ruta que el usuario declaró tabla de la base
+    (tarjeta B4e). El nombre se resuelve UNA vez —al aplicar la entrevista— y
+    queda escrito: enrich, el plan y el prompt lo leen, no lo re-derivan."""
+
+    path: str          # la ruta tal cual la cita el SAS
+    table: str         # ALIAS.TABLA (el alias es el de db_connections.yaml)
+    access: str = "read"  # read | write | both
+    node_ids: list[str] = Field(default_factory=list)
+
+
 class PlacementDecisions(BaseModel):
     """Artefacto ``state/placement_decisions.yaml`` — lo escribe código tras
     B4b; el traductor (Etapa 4) lo consume como override del clasificador."""
@@ -153,3 +164,11 @@ class PlacementDecisions(BaseModel):
     # como los anteriores (no son BD); se separan porque el traductor tiene que
     # saber que esas tablas se leen con pd.read_excel y no con una conexión.
     excel_prefixes: list[str] = Field(default_factory=list)
+    # Respuesta de la tarjeta B4e: qué son los ``.sas7bdat`` citados por ruta
+    # ("db_table" = ya existen como tabla en la base | "file" = se leen de
+    # disco). Vacío = nunca se preguntó → se comportan como archivos, que es
+    # lo que hacía el migrador antes de que la tarjeta existiera.
+    dataset_file_strategy: str = ""
+    # La resolución archivo → tabla, con qué nodos lo tocan y si lo leen o lo
+    # escriben. Solo se escribe con estrategia db_table.
+    dataset_file_tables: list[DatasetFileTable] = Field(default_factory=list)

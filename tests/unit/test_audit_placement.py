@@ -84,15 +84,17 @@ def test_pushdown_with_where_is_clean(tmp_path: Path) -> None:
     assert _placement_issues(state) == []
 
 
-def test_pandas_with_dynamic_sql_is_high(tmp_path: Path) -> None:
+def test_el_sql_con_valor_interpolado_ya_no_es_un_smell(tmp_path: Path) -> None:
+    """El f-string en un `read_sql` era el smell "SQL dinámico" mientras los
+    valores viajaban como binds. Ahora el valor VA interpolado (regla única del
+    proyecto) y la heurística marcaba a todo nodo pandas que lee con un
+    parámetro."""
     state, out = _state(
         tmp_path, placement="pandas",
-        cell='df = pd.read_sql(f"SELECT * FROM {tabla}", eng)\n',
+        cell='df = pd.read_sql(f"SELECT * FROM T WHERE A = {int(ANIO)}", eng)\n',
     )
     run_audit(state, out)
-    issues = _placement_issues(state)
-    assert issues and issues[0]["severity"] == "high"
-    assert "SQL dinámico" in issues[0]["detail"]
+    assert _placement_issues(state) == []
 
 
 def test_hybrid_without_where_is_medium(tmp_path: Path) -> None:

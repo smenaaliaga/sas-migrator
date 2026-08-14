@@ -17,6 +17,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
+from sas_migrator.core import dataset_files
 from sas_migrator.core.config import effective_default_target, effective_temp_table_strategy
 from sas_migrator.core.parser.placement import classify_placement, project_db_librefs
 from sas_migrator.core.parser.segments import classify_segments, node_placement_from_segments
@@ -47,13 +48,17 @@ def enrich_state(state_dir: Path) -> dict:
     # memoria del proceso aunque el proyecto sea sql-first.
     temp_strategy = effective_temp_table_strategy(state_dir.parent)
     work_db_global = sql_first and temp_strategy == "session_sql"
+    # Decisión B4e: los `.sas7bdat` citados por ruta que el usuario declaró
+    # tablas de la base. Vacío mientras nadie responda — un archivo sigue
+    # siendo un archivo hasta que alguien diga lo contrario.
+    ds_tables = dataset_files.effective_tables(state_dir)
 
     parses: dict[str, NodeParse] = {}
     codes: dict[str, str] = {}
     for node_file in sorted(nodes_dir.glob("*.json")):
         node = load_node(node_file, required=True)
         codes[node["id"]] = node.get("code") or ""
-        parses[node["id"]] = parse_sas_code(codes[node["id"]])
+        parses[node["id"]] = parse_sas_code(codes[node["id"]], ds_tables)
 
     db_libs = project_db_librefs(parses, db_engines)
     # Sumar librefs ya detectados como BD por db_evidence (LIBNAME en metadata,
@@ -103,7 +108,7 @@ def enrich_state(state_dir: Path) -> dict:
         segments = classify_segments(
             codes[entry["id"]], db_libs, db_engines,
             sql_first=sql_first, local_librefs=local_librefs,
-            work_as_db=work_db_nodo,
+            work_as_db=work_db_nodo, dataset_tables=ds_tables,
         )
         if segments:
             entry["placement"] = node_placement_from_segments(segments)
@@ -145,6 +150,7 @@ def enrich_state(state_dir: Path) -> dict:
         "segments_total": bloques_total,
         "default_target": "sql" if sql_first else "pandas",
         "temp_table_strategy": temp_strategy,
+        "dataset_file_tables": len(ds_tables),
         "placements": dict(sorted(placements.items())),
         "db_librefs": sorted(db_libs),
     }

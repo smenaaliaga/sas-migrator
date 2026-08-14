@@ -130,7 +130,8 @@ Siete tareas, cada una con su contrato Pydantic de salida:
 | `docs` | 8 | UN documento por llamada | `doc_writer.md` |
 
 Los few-shots (`fewshot/01-pandas-merge.md`, `02-pushdown-idempotente.md`,
-`03-utility-macro.md`, `04-proc-http-api.md`, `05-session-tmp.md`) enseñan el
+`03-utility-macro.md`, `04-proc-http-api.md`, `05-session-tmp.md`,
+`06-tabla-creada.md`) enseñan el
 formato exacto y engordan el prefijo cacheable. El system de traducción son tres bloques con
 breakpoint de cache cada uno (contrato+patrones / few-shots / contexto del
 proyecto): cambiar el contexto no invalida el prefijo compartido.
@@ -146,15 +147,34 @@ Mecánica de una traducción:
    de aplicar el tope `translation.max_deps_in_context`, y trae el nombre real
    de la variable que cada una dejó en el notebook: recortar por el orden del
    plan dejaba afuera al único productor y el modelo adivinaba el nombre.
-3. La salida pasa el **chequeo estático** (sintaxis, imports contra la
+3. Los tics que se deducen del AST se **reparan** antes de juzgar, no se
+   reintentan: la autoasignación `X = X`, el módulo de la allowlist que el
+   código usa (`pyreadstat.read_sas7bdat(...)`) sin declararlo en `imports`, el
+   `import` escrito dentro de una celda —que se mueve a `imports`— y la ruta
+   absoluta copiada del SAS. Reintentar la
+   traducción entera por una línea deducible cuesta lo mismo que la traducción
+   entera — y en un nodo grande cuesta más: el reintento re-emite todas las
+   celdas y puede volver cubriendo menos que el intento que se tiró. Los
+   autofixes corren también sobre lo ya guardado en `state/translations/`, así
+   que endurecer una regla no re-traduce lo que puede repararse.
+4. La salida pasa el **chequeo estático** (sintaxis, imports contra la
    allowlist, patrones prohibidos, secretos, parámetros pisados, cobertura de
    salidas, paramstyle SQL, tablas inventadas…); los motivos de rechazo vuelven
    **todos juntos** como instrucción del reintento, y cada intento rechazado
-   queda con su código en `state/translations/rejected/`.
-4. El **verificador independiente** compara SAS contra traducción (por
+   queda con su código en `state/translations/rejected/`. El chequeo de
+   **nombres sin definir** no corre acá sino en el ensamblado, que ve el
+   notebook entero — y esa etapa no reintenta, así que lo que llega ahí roto
+   se queda roto.
+5. El **verificador independiente** compara SAS contra traducción (por
    tramos si el nodo se partió); `revise` dispara una re-traducción con los
    issues como nota. Nunca bloquea: si él falla, la traducción queda
    `unverified` a la vista de la auditoría.
+
+Los dos topes que gobiernan un nodo grande van **acoplados**:
+`translation.max_code_chars` decide en cuántos tramos se parte, y
+`llm.max_calls_per_node` cuenta TODA llamada del nodo — una por tramo. Bajar el
+primero sin subir el segundo hace que el nodo agote su presupuesto en la
+primera pasada y caiga en `node_budget_exhausted` sin haber reintentado nada.
 
 Lo que el traductor recibe incluye los **comentarios del SAS original** —el
 código va verbatim al prompt— y el contrato le pide devolverlos como comentario
@@ -211,6 +231,25 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   decisión, el traductor materializó el mismo dataset de dos maneras en el
   mismo notebook, y 7 de 12 temporales quedaron creadas en una conexión del
   pool y consultadas en otra.
+- **Un `.sas7bdat` citado por ruta también se pregunta.** `FROM
+  '/sasdata/.../BD_CTSI_CIERRE.sas7bdat'` puede ser un archivo que hay que
+  ingestar con pandas o una tabla que la migración de datos ya subió, y el
+  código no lo dice. La tarjeta B4e (solo si el flujo cita alguno) pregunta
+  cuál de las dos, y con «ya son tablas» pide la base —una para todos, con
+  excepciones `archivo -> BASE` en texto libre—. La resolución
+  (`dataset_file_strategy` + `dataset_file_tables` en
+  `placement_decisions.yaml`) hace tres cosas: el parser deja de contar esas
+  rutas como archivos (el nodo puede correr entero en la base), las tablas
+  entran al catálogo de su alias en `db_connections.yaml`, y el plan las
+  declara en `input_datasets`/`output_datasets` y se las pasa al prompt. El
+  chequeo estático cierra el círculo: leer de disco una ruta declarada tabla
+  es `dataset_file_is_table`. Sin respuesta, todo se comporta como antes
+  (archivo) — una corrida vieja no cambia de significado. Como el nombre de la
+  tabla sale del archivo, la tarjeta avisa cuando dos archivos distintos
+  caerían en el mismo nombre y muestra la cola de ruta que los separa
+  (`PreSintesis/holding_c -> TABLAS.HOLDING_C_PRE`); los que solo difieren en
+  mayúsculas se avisan aparte, porque para la base son un solo nombre y
+  ninguna excepción los separa.
 - Un nodo MIXTO (bloques SQL y bloques pandas) viaja al traductor con su
   veredicto por bloque (`## Reparto por bloque (parser v2)` en el user): el
   corte SQL/pandas no se adivina — un bloque `sql_pushdown` corre en la BD
@@ -218,10 +257,12 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
 - Un libref que la entrevista no resolvió (`ambiguous`) cae a la estrategia
   de `translation.ambiguous_strategy` (default pandas — siempre ejecuta) y el
   plan declara el costo nodo por nodo en `assumptions`.
-- El SQL generado usa **un solo estilo de parámetros**: `sqlalchemy.text()`
-  con binds `:nombre`. El `?` posicional y `exec_driver_sql` están prohibidos
-  y el chequeo `sql_paramstyle` los rechaza — mezclar estilos compila y
-  revienta recién contra la base.
+- El SQL generado usa **un solo estilo de parámetros**: el valor va
+  INTERPOLADO en el string como literal controlado (`{int(ANIO)}` para
+  números, `'{fuente}'` para strings) y el statement corre con
+  `conn.execute(text(sql))`. Los binds `:nombre`, el `?` posicional y
+  `exec_driver_sql` están prohibidos y los rechazan `forbidden_pattern` /
+  `sql_paramstyle` — mezclar estilos compila y revienta recién contra la base.
 - **Los valores faltantes no se traducen literales.** Un carácter faltante de
   SAS es blanco, así que `WHERE T2.COL=""` tras un OUTER JOIN captura la fila
   sin match; en SQL Server esa fila es NULL y `NULL = ''` es UNKNOWN, con lo
@@ -243,15 +284,15 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   connection string incluye `MARS_Connection=Yes` porque `work_conn` intercala
   lecturas pandas con statements sobre `#tmp` en la misma conexión, y sin MARS
   SQL Server corta con "Connection is busy with results for another command".
-- **El `SELECT ... INTO #x` que crea una temporal de sesión nunca lleva bind
-  `:param`.** pyodbc ejecuta un statement con binds vía `sp_prepexec`, y la
+- **Ningún SQL lleva bind `:param`, y el `SELECT ... INTO #x` es el motivo
+  original.** pyodbc ejecuta un statement con binds vía `sp_prepexec`, y la
   `#tmp` creada ahí muere con ese scope — la celda "funciona" y la siguiente
-  revienta con "Invalid object name #x". Los macro params de ESE statement
-  van interpolados como literal controlado (`{int(Year)}`, `'{Analista}'`,
-  con comentario); el resto del SQL sobre la `#tmp` (lecturas, UPDATE,
-  DELETE) sigue usando `:param` como siempre. El chequeo estático exime ese
-  statement del rechazo por f-string y, en espejo, rechaza un bind ahí
-  dentro.
+  revienta con "Invalid object name #x". La excepción nació para ese
+  statement y terminó siendo la regla: dos formas de pasar parámetros en el
+  mismo notebook ERAN el bug, y con el valor puesto en el string el revisor
+  lee la consulta que de verdad corrió. Los valores son macro vars del SAS
+  (celda `parameters`), no input externo, así que no hay inyección que un
+  bind estuviera tapando.
 - Las funciones SAS **sin equivalente** en pandas/stdlib (SOUNDEX, SPEDIS)
   tienen helpers de catálogo (`_soundex`, `_spedis`, fieles a la doc oficial
   y validados contra sus ejemplos numéricos): el traductor los llama por
@@ -262,17 +303,25 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
 - La semántica de escritura replica al SAS: reemplazo = `DELETE FROM` sin
   WHERE + append (nunca `DROP TABLE` ni `if_exists="replace"`); acumulación =
   append con su warning. Hacerlo idempotente es una mejora M-xxx que aprueba
-  el usuario, jamás decisión del traductor. La única excepción a `replace` —
-  y al `DROP TABLE`, en su forma `DROP TABLE IF EXISTS #x` que hace
-  re-ejecutable la celda — es una tabla **temporal** del servidor (nombre con
-  `#`): no tiene DDL ni permisos que preservar. El `#` va literal en el SQL;
-  el único nombre interpolado que el chequeo acepta es un loop sobre
-  literales `#` en la misma celda (la traducción del `drop table a, b, c` de
-  PROC SQL). En la misma línea, una **lista de columnas** interpolada —
-  `", ".join(...)` o un string constante de identificadores — cuenta como
-  nombre y no como valor: es la traducción del KEEP/DROP de SAS con columnas
-  conocidas recién en runtime, y prohibirla dejaba nodos sin traducción
-  posible. Todo SQL que nombra una `#`
+  el usuario, jamás decisión del traductor. Las excepciones a `replace` —y al
+  `DROP TABLE`— son las tablas **sin DDL previo que preservar**: una
+  **temporal** del servidor (nombre con `#`, que además usa `DROP TABLE IF
+  EXISTS #x` para hacer re-ejecutable la celda) y una tabla que **el propio
+  flujo crea**. Estas últimas las resuelve el plan en `created_tables`: una
+  tabla de librería que ningún nodo leyó antes del que la produce con
+  `CREATE TABLE lib.t AS` / `DATA lib.t` no es un insumo de la base — la arma
+  el proceso en cada corrida (el caso real: `TABLAS.SIFMI`, que sale de una
+  planilla de controles). Ahí `DELETE FROM` no tiene qué vaciar y revienta la
+  primera corrida, así que la tabla se CREA (`if_exists="replace"`, o
+  `DROP TABLE IF EXISTS` + `SELECT ... INTO` si el dato ya está en la base) y
+  el SQL que el SAS corre después va contra la tabla creada, en el mismo
+  orden. El veredicto no sale del catálogo de `db_connections.yaml`: ese se
+  arma con los librefs que el código nombra, así que una tabla creada por el
+  flujo figura ahí igual que una que existe de verdad.
+- El `#` va literal en el SQL; el único nombre de tabla interpolado que el
+  chequeo de `DROP TABLE` acepta es una variable que un loop de la misma
+  celda recorre sobre literales `#` — la traducción del `drop table a, b, c`
+  de PROC SQL. Todo SQL que nombra una `#`
   corre por `work_conn`; usar `engine` ahí es el chequeo
   `temp_table_wrong_conn` (una `#tmp` no sobrevive el cambio de conexión del
   pool). El acumulado (append) con la fuente en una `#tmp` es server-side —
@@ -280,11 +329,23 @@ estrategia recibida; si devuelve otra, `strategy_mismatch` la rechaza.
   lista de columnas explícita — nunca un round-trip por pandas
   (`pd.read_sql` + `to_sql(append)`) solo para reinyectar lo que ya está en
   la base.
+- El SQL con parámetros corre por el `execute` de una conexión que la celda
+  abre — nunca por `params=` de `pd.read_sql`, que además de reintroducir los
+  binds toma otra conexión del pool y saca la lectura de la sesión del SQL de
+  alrededor (el mismo agujero por el que una `#tmp` creada con `engine` no
+  sobrevive). La forma es `sql = f"... WHERE AÑO = {int(ANIO)}"` + `with
+  engine.connect() as conn:` + `res = conn.execute(text(sql))` +
+  `pd.DataFrame(res.fetchall(), columns=list(res.keys()))`; una lectura SIN
+  parámetros sigue siendo `pd.read_sql(text(sql), engine)`. Mezclar estilos
+  —`:param`, `?` posicional, `exec_driver_sql`, `params=`— es
+  `forbidden_pattern` / `sql_paramstyle`.
 - Las tablas de la base son las del catálogo de `db_connections.yaml` más las
   que el plan declara como salida. Nombrar `ALIAS.OTRA_COSA` es `unknown_table`
   y vuelve al modelo: un dataset WORK que dejó otro nodo está en memoria o en
   una `#tmp`, y el SQL que lo trata como tabla permanente falla recién contra
-  la base.
+  la base. El chequeo se calla cuando el nombre lo arma una macro var, tanto
+  pegada al literal (`ALIAS.dbo.BD_R{ANIO}`) como en lugar del nombre entero
+  (`ALIAS.dbo.{tabla}`): no hay con qué validarlo de antemano.
 
 ## 7. Ejecución y validación numérica
 
@@ -367,8 +428,11 @@ cargar, nunca un default silencioso.
 **`translation:`** — `allowed_imports` (lista blanca del chequeo estático),
 `verify` (off | low | all), `cell_logging`, `default_target` (sql | pandas),
 `temp_table_strategy` (session_sql | dataframe; la entrevista B4d gana),
+`dataset_file_strategy` (db_table | file: qué es un `.sas7bdat` citado por
+ruta; es la recomendación que ofrece la tarjeta B4e, y la respuesta manda),
 `max_code_chars`, `max_retries`, `max_deps_in_context`, `ambiguous_strategy`
-(pandas | hybrid | sql_pushdown).
+(pandas | hybrid | sql_pushdown), `data_root` (carpeta del workspace a la que
+se reescriben las rutas absolutas del SAS; default `data`).
 
 **`db:`** — `default_server`, `default_port`, `default_driver`,
 `trust_server_certificate`, `connection_url`.

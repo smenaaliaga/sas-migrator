@@ -173,11 +173,175 @@ def test_dataset_sas_referenciado_por_ruta_citada() -> None:
     )
     assert parse.dataset_files == ["/sasdata/pre/BD_CIERRE.sas7bdat"]
     assert "/sasdata/pre/BD_CIERRE.sas7bdat" in parse.file_reads
-    # Es una INGESTA: hay que leer el archivo con pandas y subirlo, porque
-    # ningún servidor SQL sabe leer .sas7bdat.
+    # Sin decisión del usuario es una INGESTA: hay que leer el archivo con
+    # pandas y subirlo, porque ningún servidor SQL sabe leer .sas7bdat.
     d = classify_placement(parse, sql_first=True)
     assert d.placement == "hybrid"
     assert any("archivos" in r for r in d.reasons)
+
+
+def test_dataset_declarado_tabla_deja_de_ser_archivo() -> None:
+    """B4e: el usuario dice que ese `.sas7bdat` ya está en la base. Entonces no
+    hay ingesta — es una tabla más y el bloque corre entero del lado del
+    server."""
+    ruta = "/sasdata/pre/BD_CIERRE.sas7bdat"
+    parse = parse_sas_code(
+        "libname gob odbc; proc sql; create table gob.t as "
+        f"select * from '{ruta}'; quit;",
+        {ruta: "GOB.BD_CIERRE"},
+    )
+    # La ruta sigue siendo evidencia de dónde salió la tabla…
+    assert parse.dataset_files == [ruta]
+    # …pero no es un archivo que leer.
+    assert parse.file_reads == []
+    assert {f"{r.libref}.{r.table}" for r in parse.inputs} == {"GOB.BD_CIERRE"}
+    assert classify_placement(parse, sql_first=True).placement == "sql_pushdown"
+
+
+def test_dataset_declarado_tabla_del_lado_de_la_escritura() -> None:
+    """`DATA '/x/salida.sas7bdat'` escribe: como tabla, es un output."""
+    ruta = "/sasdata/res/SALIDA.sas7bdat"
+    parse = parse_sas_code(
+        f"libname gob odbc; data '{ruta}'; set gob.a; run;",
+        {ruta: "GOB.SALIDA"},
+    )
+    assert parse.file_writes == []
+    assert {f"{r.libref}.{r.table}" for r in parse.outputs} == {"GOB.SALIDA"}
+
+
+def test_la_decision_b4e_se_resuelve_una_vez_y_queda_escrita(tmp_path) -> None:
+    """El nombre de la tabla se deriva UNA vez —al aplicar la entrevista— y
+    queda en el yaml: quien lo lee después (enrich, plan, prompt) no re-deriva
+    ni vuelve a interpretar el texto libre del usuario."""
+    import json
+
+    from sas_migrator.core import dataset_files
+
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    for nid, code in (
+        ("A", "proc sql; create table gob.t as select * from "
+              "'/sasdata/pre/BD_CIERRE.sas7bdat'; quit;"),
+        ("B", "data '/sasdata/pre/BD_CIERRE.sas7bdat'; set gob.t; run;"),
+        ("C", "proc sql; create table gob.u as select * from "
+              "'/otra/carpeta/bd_mdt_511.sas7bdat'; quit;"),
+    ):
+        (state / "nodes" / f"{nid}.json").write_text(
+            json.dumps({"id": nid, "code": code}), encoding="utf-8"
+        )
+
+    refs = dataset_files.scan(state)
+    assert [r.stem for r in refs] == ["bd_mdt_511", "BD_CIERRE"]
+    # Un archivo que un nodo lee y otro escribe es "both": el plan tiene que
+    # declararlo de los dos lados.
+    por_stem = {r.stem: r for r in refs}
+    assert por_stem["BD_CIERRE"].access == "both"
+    assert por_stem["BD_CIERRE"].node_ids == ["A", "B"]
+    assert por_stem["bd_mdt_511"].access == "read"
+    assert por_stem["bd_mdt_511"].folder == "carpeta"
+
+    # El override por archivo admite las dos formas: solo la base (la tabla
+    # conserva el nombre del archivo) o BASE.TABLA completo.
+    entries = dataset_files.resolve(refs, "TABLAS", {"BD_MDT_511": "GOBGENER"})
+    assert [(e["table"], e["access"]) for e in entries] == [
+        ("GOBGENER.BD_MDT_511", "read"),
+        ("TABLAS.BD_CIERRE", "both"),
+    ]
+
+    # El lector solo entrega las entradas si la estrategia las respalda: sin
+    # respuesta escrita, todo se comporta como siempre (archivo).
+    import yaml
+
+    (state / "placement_decisions.yaml").write_text(
+        yaml.safe_dump({"dataset_file_tables": entries}), encoding="utf-8"
+    )
+    assert dataset_files.effective_tables(state) == {}
+    (state / "placement_decisions.yaml").write_text(
+        yaml.safe_dump({"dataset_file_strategy": "db_table",
+                        "dataset_file_tables": entries}),
+        encoding="utf-8",
+    )
+    assert dataset_files.effective_tables(state) == {
+        "/otra/carpeta/bd_mdt_511.sas7bdat": "GOBGENER.BD_MDT_511",
+        "/sasdata/pre/BD_CIERRE.sas7bdat": "TABLAS.BD_CIERRE",
+    }
+
+
+def test_dos_archivos_homonimos_caen_en_la_misma_tabla_y_se_pueden_separar(
+    tmp_path,
+) -> None:
+    """El nombre de la tabla sale del archivo: la misma base en dos carpetas se
+    fusiona en silencio. Puede ser correcto o pueden ser dos datasets
+    distintos — y calificar con la carpeta es lo ÚNICO que los separa, porque
+    el nombre pelado los mueve a los dos."""
+    import json
+
+    from sas_migrator.core import dataset_files
+
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    (state / "nodes" / "A.json").write_text(
+        json.dumps({"id": "A", "code":
+            "proc sql; create table gob.x as select * from "
+            "'/sas/SINTESIS/PreSintesis/holding_c.sas7bdat'; "
+            "create table gob.y as select * from "
+            "'/sas/02_CNSI/02_PRE_SINTESIS/holding_c.sas7bdat'; quit;"}),
+        encoding="utf-8",
+    )
+    refs = dataset_files.scan(state)
+    assert len(refs) == 2
+    assert dataset_files.collisions(refs) == {
+        "HOLDING_C": [
+            "/sas/02_CNSI/02_PRE_SINTESIS/holding_c.sas7bdat",
+            "/sas/SINTESIS/PreSintesis/holding_c.sas7bdat",
+        ]
+    }
+
+    # Sin excepción, las dos rutas apuntan a la misma tabla.
+    assert {e["table"] for e in dataset_files.resolve(refs, "TABLAS")} == {
+        "TABLAS.HOLDING_C"
+    }
+
+    # El nombre pelado mueve a LOS DOS: es lo que hace, y por eso no alcanza.
+    pelado = dataset_files.resolve(refs, "TABLAS", {"HOLDING_C": "GOBGENER"})
+    assert {e["table"] for e in pelado} == {"GOBGENER.HOLDING_C"}
+
+    # Calificado con la carpeta, solo uno.
+    separados = dataset_files.resolve(
+        refs, "TABLAS", {"PRESINTESIS/HOLDING_C": "TABLAS.HOLDING_C_PRE"}
+    )
+    assert {e["path"].split("/")[-2]: e["table"] for e in separados} == {
+        "PreSintesis": "TABLAS.HOLDING_C_PRE",
+        "02_PRE_SINTESIS": "TABLAS.HOLDING_C",
+    }
+
+
+def test_la_clave_del_override_admite_toda_la_cola_de_la_ruta() -> None:
+    """Dos homónimos pueden compartir hasta la carpeta contenedora
+    (`Carga_CI/511_HOGARES` y `15_SI_HOG/511_HOGARES`, caso real): ahí un solo
+    segmento no separa nada y hace falta la cola más larga. Gana la clave más
+    específica que el usuario haya escrito."""
+    from sas_migrator.core.dataset_files import DatasetFileRef, override_keys, qualified_table
+
+    ref = DatasetFileRef(path="/sas/GEM/Carga_CI/511_HOGARES/bd_mdt_511.sas7bdat")
+    assert override_keys(ref) == [
+        "SAS/GEM/CARGA_CI/511_HOGARES/BD_MDT_511",
+        "GEM/CARGA_CI/511_HOGARES/BD_MDT_511",
+        "CARGA_CI/511_HOGARES/BD_MDT_511",
+        "511_HOGARES/BD_MDT_511",
+        "BD_MDT_511",
+    ]
+    otro = DatasetFileRef(path="/sas/GEM/15_SI_HOG/511_HOGARES/bd_mdt_511.sas7bdat")
+
+    # El nombre pelado alcanza a los dos: es su función.
+    pelado = {"BD_MDT_511": "GOBGENER"}
+    assert qualified_table(ref, "TABLAS", pelado) == "GOBGENER.BD_MDT_511"
+    assert qualified_table(otro, "TABLAS", pelado) == "GOBGENER.BD_MDT_511"
+
+    # La cola larga separa, y le gana al pelado escrito en la misma frase.
+    mixto = {"BD_MDT_511": "GOBGENER", "CARGA_CI/511_HOGARES/BD_MDT_511": "TABLAS.MDT_CARGA"}
+    assert qualified_table(ref, "TABLAS", mixto) == "TABLAS.MDT_CARGA"
+    assert qualified_table(otro, "TABLAS", mixto) == "GOBGENER.BD_MDT_511"
 
 
 def test_proc_datasets_append_declara_origen_y_destino() -> None:
@@ -243,6 +407,28 @@ def test_una_ingesta_de_archivo_no_arrastra_los_update_a_pandas() -> None:
     # El nodo se resume como hybrid — pero ahora eso significa "tiene bloques de
     # los dos tipos", no "algo tocó un archivo, mandá todo a memoria".
     assert node_placement_from_segments(segs) == "hybrid"
+
+
+def test_con_la_decision_b4e_no_queda_bloque_de_ingesta() -> None:
+    """El mismo nodo, con el `.sas7bdat` declarado tabla: el bloque 1 deja de
+    ser una ingesta y el nodo entero corre en la base."""
+    ruta = "/sasdata/pre/BD_CIERRE.sas7bdat"
+    code = (
+        "libname tablas odbc;\n"
+        "proc sql;\n"
+        f"create table tablas.bd as select * from '{ruta}';\n"
+        "quit;\n"
+        "proc sql; delete from tablas.bd where anio = 2002; quit;\n"
+    )
+    segs = classify_segments(
+        code, sql_first=True, dataset_tables={ruta: "TABLAS.BD_CIERRE"}
+    )
+    assert [s.placement for s in segs if s.kind != "preambulo"] == [
+        "sql_pushdown",
+        "sql_pushdown",
+    ]
+    assert node_placement_from_segments(segs) == "sql_pushdown"
+    assert not any("archivos" in r for s in segs for r in s.reasons)
 
 
 def test_libname_del_preambulo_vale_para_todos_los_bloques() -> None:

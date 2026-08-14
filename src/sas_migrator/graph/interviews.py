@@ -279,11 +279,27 @@ def _ask_db_block(
         # no queda nada a lo que conectarse — preguntar sería ruido.
         return
 
+    # B4e: los `.sas7bdat` citados por ruta, ¿archivo o tabla? Va antes de B4d
+    # porque cambia el universo que B4d cuenta: los nodos que hoy son hybrid
+    # SOLO por la ingesta del archivo pasan a poder correr enteros en la base
+    # si el usuario dice que esas tablas ya existen. La respuesta viaja en
+    # memoria (ADR-0002: el yaml se escribe recién al aplicar).
+    ds_tables: dict[str, str] = {}
+    b4e = post_analysis.build_dataset_files_card(state_dir, confirmed, scope)
+    if b4e is not None:
+        b4e = _con_lote(b4e, lote)
+        eans = ask(b4e)
+        collected.append((b4e, eans))
+        _, entradas = apply.dataset_file_resolution(state_dir, collected, confirmed, scope)
+        ds_tables = {str(e["path"]): str(e["table"]) for e in entradas}
+
     # B4d: con el universo ya definido (qué es BD y qué no), ¿dónde corre lo
     # que trabaja enteramente sobre tablas? Va ANTES de la conexión: es una
     # decisión de traducción, no de infraestructura — «no conectar» sigue
     # generando SQL, solo que sin verificarlo contra la base.
-    b4d = post_analysis.build_execution_target_card(state_dir, confirmed, noise, excel)
+    b4d = post_analysis.build_execution_target_card(
+        state_dir, confirmed, noise, excel, ds_tables
+    )
     objetivo = ""
     if b4d is not None:
         bans = ask(b4d)

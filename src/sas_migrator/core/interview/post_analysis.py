@@ -69,6 +69,12 @@ TEMP_TABLE_OPTIONS = [
     "DataFrames en pandas (bajar con pd.read_sql y operar en memoria)",
 ]
 TEMP_TABLE_POLICY_OPTIONS = [*TEMP_TABLE_OPTIONS, "Decidir nodo por nodo"]
+# B4e:dataset-files — qué es un `.sas7bdat` citado por ruta. El orden importa:
+# apply mapea [0]→db_table, [1]→file.
+DATASET_FILE_OPTIONS = [
+    "Ya existen como tabla en la base (usar la tabla, no el archivo)",
+    "Son archivos de disco: leerlos con pandas (ingesta)",
+]
 DB_ROLE_OPTIONS = ["Solo lectura (fuente)", "Solo escritura (destino)", "Lectura y escritura"]
 DB_MAPPING_OPTIONS = ["Mantener todos los nombres", "Renombrar alguna base"]
 # El rename NO es una opción de la lista: se escribe. El formato se muestra en
@@ -941,11 +947,195 @@ def build_placement_resolution_cards(
     return cards
 
 
+def project_db_aliases(state_dir: Path, confirmed: list[str] | None = None) -> list[str]:
+    """Librefs de BD del proyecto, la más grande primero.
+
+    "La más grande" = la que más tablas aporta: es la librería de trabajo del
+    flujo y el default sensato cuando hay que elegir UNA base (B4e). El orden
+    alfabético dejaba de default a la que tenía dos tablas sueltas.
+    """
+    ev = _db_evidence(state_dir)
+    tamaño: dict[str, int] = {}
+    for lr in ev.get("librefs", []):
+        nombre = str(lr.get("libref") or "").upper()
+        if nombre:
+            tamaño[nombre] = max(tamaño.get(nombre, 0), len(lr.get("tables", [])))
+    for p in confirmed or []:
+        tamaño.setdefault(str(p).upper(), 0)
+    return sorted(tamaño, key=lambda a: (-tamaño[a], a))
+
+
+def _distinguishing_tails(rutas: list[str]) -> list[str]:
+    """La cola MÁS CORTA de cada ruta que ya las distingue entre sí.
+
+    Mostrar la carpeta contenedora no alcanza cuando las dos se llaman igual
+    (`Carga_CI/511_HOGARES` y `15_SI_HOG/511_HOGARES`): el aviso decía
+    «511_HOGARES, 511_HOGARES» y no desambiguaba nada. Y la cola que se
+    muestra es, exactamente, una clave válida de override — el usuario copia
+    lo que ve.
+    """
+    partes = [
+        [p for p in r.replace("\\", "/").split("/") if p][-6:] for r in rutas
+    ]
+    partes = [[*p[:-1], Path(p[-1]).stem] for p in partes]
+    for n in range(1, max(len(p) for p in partes) + 1):
+        colas = ["/".join(p[-n:]) for p in partes]
+        if len(set(colas)) == len(colas):
+            return colas
+    return ["/".join(p) for p in partes]
+
+
+def build_dataset_files_card(
+    state_dir: Path, confirmed: list[str] | None = None, scope: set[str] | None = None
+) -> InterviewCard | None:
+    """B4e — ¿los ``.sas7bdat`` citados por ruta son archivos o ya son tablas?
+
+    El SAS los leía de disco porque él mismo era el motor. En la migración eso
+    tiene dos lecturas y ninguna se deduce del código: o hay que ingestarlos
+    con pandas, o la migración de datos ya los subió y hoy son tablas. Hasta
+    que esta tarjeta existió no se preguntaba nunca — se asumía archivo, el
+    nodo caía a ``hybrid`` y el traductor escribía
+    ``pyreadstat.read_sas7bdat(Path("data") / …)`` contra un archivo que nadie
+    había copiado al workspace.
+
+    ``None`` si el flujo no cita ninguno: la tarjeta sin evidencia no se abre.
+    """
+    from sas_migrator.core import dataset_files
+    from sas_migrator.core.config import load_project_config
+
+    state_dir = Path(state_dir)
+    refs = dataset_files.scan(state_dir, scope)
+    if not refs:
+        return None
+
+    aliases = project_db_aliases(state_dir, confirmed)
+    # Sin ningún libref de BD no hay base a la que mandarlos: la opción "ya son
+    # tablas" sería un nombre calificado contra una conexión que no existe.
+    if not aliases:
+        return None
+    alias = aliases[0]
+
+    nodos = sorted({n for r in refs for n in r.node_ids})
+    index = load_json(state_dir / "nodes_index.json") or {}
+    placements = {str(n.get("id")): str(n.get("placement") or "") for n in index.get("nodes", [])}
+    afectados = [n for n in nodos if placements.get(n) in ("hybrid", "pandas", "ambiguous")]
+    por_carpeta: dict[str, int] = {}
+    for r in refs:
+        por_carpeta[r.folder] = por_carpeta.get(r.folder, 0) + 1
+    reparto = " · ".join(
+        f"{carpeta} {n}"
+        for carpeta, n in sorted(por_carpeta.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    )
+    escritos = [r for r in refs if r.writes]
+    ejemplo = refs[0]
+
+    evidence = [
+        f"{len(refs)} archivo(s) .sas7bdat citados por ruta en {len(nodos)} nodo(s): "
+        + ", ".join(r.stem for r in refs[:6])
+        + (f" y {len(refs) - 6} más" if len(refs) > 6 else ""),
+        f"carpetas de origen: {reparto}",
+        f"si son tablas, el nombre sale del archivo: {ejemplo.stem}.sas7bdat → "
+        f"{alias}.{ejemplo.stem.upper()}",
+    ]
+    if afectados:
+        evidence.append(
+            f"{len(afectados)} de esos nodos hoy NO corren en la base por esta "
+            "evidencia de archivo (la ingesta obliga a pandas)"
+        )
+    if escritos:
+        evidence.append(
+            f"{len(escritos)} se ESCRIBEN ({', '.join(r.stem for r in escritos[:4])}): "
+            "como tabla, la escritura va a la base con la semántica del SAS"
+        )
+    # El nombre sale del archivo, así que dos archivos homónimos se fusionan en
+    # una sola tabla sin avisar. Puede ser correcto (el mismo dato citado desde
+    # dos carpetas) o dos datasets distintos volviéndose uno: lo sabe el
+    # usuario, y sin decírselo acá se entera recién con los datos mezclados.
+    separables, solo_grafia = [], []
+    for tabla, rutas in sorted(dataset_files.collisions(refs).items()):
+        colas = _distinguishing_tails(rutas)
+        # Si las colas solo difieren en mayúsculas, ninguna clave de override
+        # las separa (se comparan sin distinguir case, como los nombres en la
+        # base): prometer el remedio ahí sería mandar a escribir algo que no
+        # hace nada.
+        destino = solo_grafia if len({c.upper() for c in colas}) == 1 else separables
+        destino.append(f"{tabla} ← {' | '.join(colas)}")
+    if separables:
+        evidence.append(
+            f"OJO: {len(separables)} nombre(s) que comparten archivos distintos "
+            f"y caerían en la MISMA tabla — {' · '.join(separables[:4])}. Si es "
+            "el mismo dato, no hay nada que hacer; si no, separalos calificando "
+            "con esa cola de la ruta (`PreSintesis/holding_c -> "
+            "TABLAS.HOLDING_C_PRE`)"
+        )
+    if solo_grafia:
+        evidence.append(
+            f"OJO: {len(solo_grafia)} nombre(s) escritos con dos grafías en el "
+            f"mismo lugar — {' · '.join(solo_grafia[:4])}. Para la base es UN "
+            "nombre, así que se fusionan; si en el SAS eran datasets distintos, "
+            "hay que darle otro nombre a uno en la base antes de traducir"
+        )
+    evidence.append(
+        "como archivo, la ruta absoluta se relativiza a data/<carpeta>/<archivo> "
+        "y el archivo tiene que existir en el workspace"
+    )
+
+    default_cfg = load_project_config(state_dir.parent).translation.dataset_file_strategy
+    recomendada = (
+        DATASET_FILE_OPTIONS[0]
+        if default_cfg == dataset_files.DB_TABLE
+        else DATASET_FILE_OPTIONS[1]
+    )
+    return _card(
+        "B4e:dataset-files",
+        "B4e-dataset-files",
+        f"Datasets SAS citados por ruta ({len(refs)} .sas7bdat)",
+        transition=(
+            "El SAS los leía de disco porque él mismo era el motor; en SQL Server "
+            "eso solo se puede si el archivo existe."
+        ),
+        questions=[
+            Question(
+                id="Q-B4e-1",
+                text=(
+                    f"El flujo referencia {len(refs)} dataset(s) SAS por ruta "
+                    "(.sas7bdat). ¿Ya existen como tabla en la base, o son "
+                    "archivos que hay que leer de disco?"
+                ),
+                question_type=QuestionType.SINGLE_CHOICE,
+                options=list(DATASET_FILE_OPTIONS),
+                recommended_default=recomendada,
+                evidence=evidence,
+            ),
+            Question(
+                id="Q-B4e-2",
+                text=(
+                    f"¿En qué base viven esas tablas? Enter deja `{alias}`. "
+                    "Excepciones: `bd_mdt_511 -> GOBGENER` (o "
+                    "`bd_mdt_511 -> GOBGENER.BD_MDT` si además cambió de nombre), "
+                    "varias separadas por coma. Para uno de dos homónimos, "
+                    "nombrá la carpeta: `PreSintesis/holding_c -> ...`."
+                ),
+                question_type=QuestionType.FREE_TEXT,
+                required=False,
+                recommended_default=alias,
+                evidence=[
+                    "bases declaradas: " + ", ".join(aliases),
+                    "las tablas se agregan al catálogo de su alias en "
+                    "db_connections.yaml (si no, el chequeo estático las "
+                    "rechazaría como tabla desconocida)",
+                ],
+            ),
+        ],
+    )
+
+
 def build_execution_target_card(
     state_dir: Path,
     confirmed: list[str],
     noise: list[str] | None = None,
     excel: list[str] | None = None,
+    dataset_tables: dict[str, str] | None = None,
 ) -> InterviewCard | None:
     """B4d: ¿dónde corre el procesamiento de lo que es enteramente tablas?
 
@@ -959,6 +1149,10 @@ def build_execution_target_card(
 
     ``None`` si ningún nodo puede correr entero en la base: preguntar sería
     decorativo.
+
+    ``dataset_tables`` es la respuesta B4e de ESTA corrida (viaja en memoria —
+    ADR-0002): sin ella, el conteo de nodos elegibles diría "3" donde la
+    decisión que el usuario acaba de tomar deja 17.
     """
     from sas_migrator.core.parser.placement import project_db_librefs
     from sas_migrator.core.parser.segments import (
@@ -977,7 +1171,7 @@ def build_execution_target_card(
         if not node.get("id"):
             continue
         codes[node["id"]] = node.get("code") or ""
-        parses[node["id"]] = parse_sas_code(codes[node["id"]])
+        parses[node["id"]] = parse_sas_code(codes[node["id"]], dataset_tables)
 
     db_libs = project_db_librefs(parses, engines)
     for lr in _db_evidence(state_dir).get("librefs", []):
@@ -992,7 +1186,8 @@ def build_execution_target_card(
     enteros = mixtos = quedan_pandas = passthrough = sin_resolver = 0
     for nid, code in codes.items():
         segments = classify_segments(
-            code, db_libs, engines, sql_first=True, local_librefs=local
+            code, db_libs, engines, sql_first=True, local_librefs=local,
+            dataset_tables=dataset_tables,
         )
         placement = (
             node_placement_from_segments(segments) if segments else "utility"

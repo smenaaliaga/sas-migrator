@@ -13,7 +13,7 @@ import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 
-from sas_migrator.core import batches, macro_params
+from sas_migrator.core import batches, dataset_files, macro_params
 from sas_migrator.core.interview import post_analysis
 from sas_migrator.core.interview._io import (
     atomic_write_json,
@@ -22,6 +22,7 @@ from sas_migrator.core.interview._io import (
     load_yaml,
 )
 from sas_migrator.core.models.analysis import (
+    DatasetFileTable,
     PlacementDecisions,
     PlacementResolution,
     TempTableOverride,
@@ -438,6 +439,92 @@ def _db_decisions(
     return connect, sorted(confirmed), sorted(noise), sorted(excel)
 
 
+# Lado izquierdo: el NOMBRE del archivo (`bd_mdt_511`), opcionalmente
+# calificado con su carpeta (`PreSintesis/holding_c`) para desempatar dos
+# homónimos, y con o sin la extensión — quien mira su código escribe
+# `holding_c.sas7bdat`. Derecho: la base, o `BASE.TABLA` cuando además cambió
+# de nombre al migrar.
+_DS_TARGET = re.compile(
+    r"([A-Za-z_][\w.-]*(?:[/\\][\w.-]+)*)\s*(?:→|->)\s*([A-Za-z_][\w.]*)"
+)
+
+
+def _ds_key(izquierda: str) -> str:
+    """Normaliza el lado izquierdo: sin extensión, en mayúsculas."""
+    clave = izquierda.replace("\\", "/").strip().upper()
+    return clave[: -len(".SAS7BDAT")] if clave.endswith(".SAS7BDAT") else clave
+
+
+def parse_dataset_file_target(
+    free_text: str, aliases: Iterable[str], default_alias: str
+) -> tuple[str, dict[str, str]]:
+    """Q-B4e-2 → (base para todos, excepciones por archivo).
+
+    Una pregunta sola para las dos cosas porque son la misma frase: «TABLAS» es
+    la base de todos, «bd_mdt_511 -> GOBGENER» es la excepción, y quien escribe
+    las dos escribe «TABLAS, bd_mdt_511 -> GOBGENER». Los pares se leen con
+    flecha (igual que el rename de bases en B4b); del resto, un único nombre
+    suelto que no sea palabra de la frase es la base global. Enter (texto
+    vacío) deja el default que la tarjeta ya mostraba.
+
+    El archivo se puede nombrar con su carpeta (`PreSintesis/holding_c`), que
+    es lo único que separa dos homónimos: el nombre pelado los mueve a los dos.
+    """
+    overrides = {
+        _ds_key(m.group(1)): m.group(2).upper()
+        for m in _DS_TARGET.finditer(free_text or "")
+    }
+    resto = _DS_TARGET.sub(" ", free_text or "")
+    candidatos = [
+        t
+        for t in (m.group(0).upper() for m in _TOKEN.finditer(resto))
+        if len(t) > 1 and _sin_tildes(t.lower()) not in _PALABRAS_DE_FRASE
+    ]
+    conocidas = {str(a).upper() for a in aliases}
+    nombradas = [c for c in candidatos if c in conocidas]
+    if len(nombradas) == 1:
+        return nombradas[0], overrides
+    # Un nombre que no está en el catálogo igual vale: la base destino puede
+    # ser una que el .egp nunca nombró (los datos se migraron a otra).
+    if not nombradas and len(candidatos) == 1:
+        return candidatos[0], overrides
+    return default_alias.upper(), overrides
+
+
+def dataset_file_resolution(
+    state_dir: Path,
+    collected: Collected,
+    confirmed: list[str] | None = None,
+    scope: set[str] | None = None,
+) -> tuple[str, list[dict]]:
+    """Tarjeta B4e → ``(estrategia, [{path, table, access, node_ids}])``.
+
+    ``("", [])`` si la tarjeta no se presentó (flujo sin ``.sas7bdat`` citados
+    por ruta, o lote que no los toca). La entrevista la llama en memoria para
+    contar bien los nodos elegibles de B4d, y ``apply`` la vuelve a llamar para
+    escribir: una sola implementación, un solo resultado.
+    """
+    for card, ans in collected:
+        if card.card_id != "B4e:dataset-files":
+            continue
+        eleccion = _value_of(ans, "Q-B4e-1")
+        if eleccion == post_analysis.DATASET_FILE_OPTIONS[1]:
+            return dataset_files.AS_FILE, []
+        if eleccion != post_analysis.DATASET_FILE_OPTIONS[0]:
+            return "", []
+        refs = dataset_files.scan(state_dir, scope)
+        if not refs:
+            return dataset_files.DB_TABLE, []
+        aliases = post_analysis.project_db_aliases(state_dir, confirmed or [])
+        alias, overrides = parse_dataset_file_target(
+            " ".join(t for t in (_value_of(ans, "Q-B4e-2"), ans.free_text) if t),
+            aliases,
+            aliases[0] if aliases else "",
+        )
+        return dataset_files.DB_TABLE, dataset_files.resolve(refs, alias, overrides)
+    return "", []
+
+
 def _execution_target_decision(collected: Collected) -> str:
     """Respuesta de B4d ("sql" | "pandas"); '' si la tarjeta no se presentó."""
     for card, ans in collected:
@@ -559,7 +646,12 @@ def _cell_logging_decision(collected: Collected) -> bool:
 
 
 def _write_db_connections(
-    state_dir: Path, collected: Collected, confirmed: list[str], *, assumed: bool = False
+    state_dir: Path,
+    collected: Collected,
+    confirmed: list[str],
+    *,
+    assumed: bool = False,
+    dataset_tables: list[dict] | None = None,
 ) -> None:
     ev = load_json(state_dir / "db_evidence.json") or {}
     # Las librerías se arman ANTES de leer las respuestas: `todas -> NUEVA`
@@ -573,6 +665,16 @@ def _write_db_connections(
     for cause in post_analysis.unconfirmed_prefixes(state_dir):
         if cause["prefix"] in confirmed:
             tables_by_libref[str(cause["prefix"])] = sorted(map(str, cause["tables"]))
+    # B4e: los `.sas7bdat` que el usuario declaró tablas entran al catálogo de
+    # su alias. Sin esto el chequeo estático las rechazaría por `unknown_table`
+    # —el alias existe, la tabla no figura— y el nodo saldría degradado por
+    # cumplir con la decisión que el propio usuario tomó.
+    for entrada in dataset_tables or []:
+        alias, _, tabla = str(entrada.get("table", "")).partition(".")
+        if alias and tabla:
+            tablas = tables_by_libref.setdefault(alias, [])
+            if tabla not in tablas:
+                tables_by_libref[alias] = sorted([*tablas, tabla])
 
     role = ConnectionRole.SOURCE
     renames: dict[str, str] = {}
@@ -635,6 +737,22 @@ def _local_reason(unknown: set[str], noise: list[str], excel: list[str]) -> str:
     return "; ".join(partes)
 
 
+def _merge_dataset_file_tables(previo: dict, nuevas: list[dict]) -> list[dict]:
+    """Resolución de este lote + la de los anteriores, por ruta.
+
+    B4e pregunta solo por los archivos del lote: reescribir la lista de cero
+    borraría las tablas que el lote 1 ya había declarado, y los notebooks
+    entregados quedarían leyendo de disco un archivo que no existe.
+    """
+    por_ruta = {
+        str(e["path"]): dict(e)
+        for e in (previo.get("dataset_file_tables") or [])
+        if isinstance(e, dict) and e.get("path")
+    }
+    por_ruta.update({str(e["path"]): dict(e) for e in nuevas})
+    return [por_ruta[p] for p in sorted(por_ruta)]
+
+
 def _write_placement_decisions(
     state_dir: Path,
     confirmed: list[str],
@@ -643,6 +761,8 @@ def _write_placement_decisions(
     execution_target: str = "",
     temp_table_strategy: str = "",
     temp_table_overrides: list[tuple[str, str]] | None = None,
+    dataset_file_strategy: str = "",
+    dataset_file_tables: list[dict] | None = None,
 ) -> int:
     """Re-clasifica los nodos ambiguos con los prefijos resueltos por B4b."""
     excel = excel or []
@@ -676,6 +796,17 @@ def _write_placement_decisions(
         if isinstance(o, dict) and o.get("node_id")
     }
     overrides_map = {**overrides_previos, **dict(temp_table_overrides)}
+    # B4e: mismo arrastre. La estrategia responde por el proyecto; las rutas
+    # resueltas se acumulan lote a lote.
+    dataset_file_strategy = dataset_file_strategy or str(
+        previo.get("dataset_file_strategy") or ""
+    )
+    ds_entries = _merge_dataset_file_tables(previo, dataset_file_tables or [])
+    if dataset_file_strategy != dataset_files.DB_TABLE:
+        # "Son archivos": la resolución previa no aplica más. Se descarta acá y
+        # no en el lector, para que el yaml diga lo que el usuario decidió.
+        ds_entries = []
+    ds_tables = {str(e["path"]): str(e["table"]) for e in ds_entries}
     # Excel y "ruta de archivos" son el mismo caso para el placement: no son
     # BD. La distinción sobrevive en la razón y en el YAML.
     local = sorted(set(noise) | set(excel))
@@ -697,7 +828,7 @@ def _write_placement_decisions(
     ]
     resolutions: list[PlacementResolution] = []
 
-    if ambiguous and (confirmed or local):
+    if ambiguous and (confirmed or local or ds_tables):
         workspace = Path(state_dir).parent
         engines = resolve_db_engines(workspace)
         # El mismo flag que usa enrich en la Fase 2: sin propagarlo acá, los
@@ -721,7 +852,7 @@ def _write_placement_decisions(
         for n in ambiguous:
             node = load_node(state_dir / "nodes" / f"{n['id']}.json") or {}
             codes[n["id"]] = node.get("code") or ""
-            parses[n["id"]] = parse_sas_code(codes[n["id"]])
+            parses[n["id"]] = parse_sas_code(codes[n["id"]], ds_tables)
         db_libs = project_db_librefs(parses, engines) | set(confirmed)
         local_set = {str(p).upper() for p in local}
 
@@ -739,7 +870,7 @@ def _write_placement_decisions(
             segments = classify_segments(
                 codes[nid], db_libs, engines,
                 sql_first=sql_first, local_librefs=local_set,
-                work_as_db=work_db_nodo,
+                work_as_db=work_db_nodo, dataset_tables=ds_tables,
             )
             if segments:
                 placement = node_placement_from_segments(segments)
@@ -785,6 +916,8 @@ def _write_placement_decisions(
             for nid, estrategia in sorted(overrides_map.items())
             if estrategia and estrategia != estrategia_efectiva
         ],
+        dataset_file_strategy=dataset_file_strategy,
+        dataset_file_tables=[DatasetFileTable(**e) for e in ds_entries],
     )
     atomic_write_yaml(state_dir / "placement_decisions.yaml", _model_dump(doc))
 
@@ -794,9 +927,10 @@ def _write_placement_decisions(
     # `ambiguous — librefs sin confirmar` para siempre). Un cambio de
     # execution_target (B4d) también recomputa aunque no haya prefijos: el
     # flag sql_first cambia el veredicto de nodos que nunca fueron ambiguos.
-    if (confirmed or local or execution_target or temp_table_strategy or overrides_map) and (
-        state_dir / "nodes_index.json"
-    ).exists():
+    if (
+        confirmed or local or execution_target or temp_table_strategy
+        or overrides_map or dataset_file_strategy
+    ) and (state_dir / "nodes_index.json").exists():
         from sas_migrator.core.parser.enrich import enrich_state
 
         enrich_state(state_dir)
@@ -987,14 +1121,27 @@ def apply_post_analysis(state_dir: Path, collected: Collected) -> dict:
     # 55 nodos una vez: sin db_connections.yaml el ensamblador no define
     # `engine` y todo nodo que lo usa cae por undefined_name. Con prefijos
     # confirmados se escribe igual, marcado como supuesto.
-    if connect or confirmed:
-        _write_db_connections(state_dir, collected, confirmed, assumed=not connect)
+    # B4e va antes que la escritura de conexiones: sus tablas entran al
+    # catálogo del alias que el usuario eligió.
+    ds_strategy, ds_entries = dataset_file_resolution(
+        state_dir, collected, confirmed, scope_lote
+    )
+    # Declarar que un `.sas7bdat` ya es tabla también es afirmar que hay base:
+    # sin conexión escrita, el ensamblador no define `engine` y el nodo que la
+    # usa cae por undefined_name (el mismo agujero que tapó `confirmed`).
+    if connect or confirmed or ds_entries:
+        _write_db_connections(
+            state_dir, collected, confirmed,
+            assumed=not connect, dataset_tables=ds_entries,
+        )
     tmp_global, tmp_overrides = _temp_table_decision(collected)
     resolved = _write_placement_decisions(
         state_dir, confirmed, noise, excel,
         execution_target=_execution_target_decision(collected),
         temp_table_strategy=tmp_global,
         temp_table_overrides=tmp_overrides,
+        dataset_file_strategy=ds_strategy,
+        dataset_file_tables=ds_entries,
     )
 
     # 4b. B4 → macro_params.yaml (los valores que el usuario dictó).

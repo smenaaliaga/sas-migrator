@@ -34,3 +34,26 @@ def parse_generated(source: str, filename: str = "<celda>") -> ast.AST:
     with _LOCK, warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         return ast.parse(source, filename=filename)
+
+
+def strip_comments(src: str) -> str:
+    """El fuente sin comentarios, para los chequeos de substring.
+
+    Un comentario que dice "no usar drop table" no es un DROP TABLE. Si el
+    fuente no tokeniza (celda con syntax error — ya reportada aparte), se
+    devuelve tal cual: mejor un falso positivo que un falso negativo.
+    """
+    import io
+    import tokenize
+
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return src
+    lines = src.splitlines(keepends=True)
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:  # un comentario nunca abarca 2 líneas
+            row, scol = tok.start[0] - 1, tok.start[1]
+            line = lines[row]
+            lines[row] = line[:scol] + line[tok.end[1]:]
+    return "".join(lines)

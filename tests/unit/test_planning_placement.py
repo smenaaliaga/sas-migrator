@@ -165,6 +165,74 @@ def test_datasets_se_pueblan_desde_los_node_files(tmp_path: Path) -> None:
     assert target["output_tables"] == ["GG.SALIDA"]  # solo no-WORK calificadas
 
 
+def test_los_sas7bdat_declarados_tabla_entran_al_plan(tmp_path: Path) -> None:
+    """B4e: el extractor corrió en la fase 1 y vio esas rutas como archivos, así
+    que el plan tiene que agregar las tablas — si no, el traductor recibe una
+    tabla que el plan no declara y el chequeo de nombres la rechaza por
+    `unknown_table`."""
+    state = _state(tmp_path, placements={"A": "sql_pushdown", "B": "pandas"})
+    (state / "nodes").mkdir()
+    for nid in ("A", "B"):
+        (state / "nodes" / f"{nid}.json").write_text(
+            json.dumps({"id": nid, "inputs": ["GG.CLIENTES"], "outputs": []}),
+            encoding="utf-8",
+        )
+    (state / "placement_decisions.yaml").write_text(
+        yaml.safe_dump({
+            "decisions": [],
+            "dataset_file_strategy": "db_table",
+            "dataset_file_tables": [
+                {"path": "/sasdata/pre/BD_CIERRE.sas7bdat",
+                 "table": "TABLAS.BD_CIERRE", "access": "read", "node_ids": ["A"]},
+                {"path": "/sasdata/res/SALIDA.sas7bdat",
+                 "table": "TABLAS.SALIDA", "access": "write", "node_ids": ["A"]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    plan = planning.build(state)
+    by_id = {t["node_id"]: t for t in plan["targets"]}
+    assert by_id["A"]["input_datasets"] == ["GG.CLIENTES", "TABLAS.BD_CIERRE"]
+    assert by_id["A"]["output_datasets"] == ["TABLAS.SALIDA"]
+    # La escritura también es una tabla que el nodo declara producir: sin esto
+    # el chequeo de tablas inventadas la rechazaría.
+    assert by_id["A"]["output_tables"] == ["TABLAS.SALIDA"]
+    # La ruta con su tabla viaja al prompt SOLO en el nodo que la cita.
+    assert by_id["A"]["dataset_file_tables"] == [
+        {"path": "/sasdata/pre/BD_CIERRE.sas7bdat", "table": "TABLAS.BD_CIERRE"},
+        {"path": "/sasdata/res/SALIDA.sas7bdat", "table": "TABLAS.SALIDA"},
+    ]
+    assert "dataset_file_tables" not in by_id["B"]
+    assert by_id["B"]["input_datasets"] == ["GG.CLIENTES"]
+
+
+def test_sin_decision_b4e_las_rutas_siguen_siendo_archivos(tmp_path: Path) -> None:
+    """La estrategia «son archivos» (o una corrida vieja sin la tarjeta) no
+    agrega nada al plan: el yaml manda y el comportamiento es el histórico."""
+    state = _state(tmp_path, placements={"A": "hybrid"})
+    (state / "nodes").mkdir()
+    (state / "nodes" / "A.json").write_text(
+        json.dumps({"id": "A", "inputs": ["GG.CLIENTES"], "outputs": []}),
+        encoding="utf-8",
+    )
+    (state / "placement_decisions.yaml").write_text(
+        yaml.safe_dump({
+            "decisions": [],
+            "dataset_file_strategy": "file",
+            "dataset_file_tables": [
+                {"path": "/sasdata/pre/BD_CIERRE.sas7bdat",
+                 "table": "TABLAS.BD_CIERRE", "access": "read", "node_ids": ["A"]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    target = planning.build(state)["targets"][0]
+    assert target["input_datasets"] == ["GG.CLIENTES"]
+    assert "dataset_file_tables" not in target
+
+
 def test_temp_table_strategy_viaja_global_y_solo_en_targets_relevantes(
     tmp_path: Path,
 ) -> None:
@@ -337,3 +405,43 @@ def test_output_strategy_single_no_separa_las_consultas(tmp_path: Path) -> None:
     plan = planning.build(state)
 
     assert {t["notebook_path"] for t in plan["targets"]} == {"output/flow.ipynb"}
+
+
+def test_las_tablas_que_el_flujo_crea_viajan_en_el_plan(tmp_path: Path) -> None:
+    """`created_tables`: la tabla que el propio flujo arma no es una base que
+    exista, y el notebook tiene que CREARLA (replace) en vez de asumirla y
+    hacerle DELETE + append — que la primera corrida revienta.
+
+    El veredicto depende del ORDEN (nadie la leyó antes) y de distinguir un
+    `DELETE FROM t` de una lectura: `CREATE TABLE TABLAS.SIFMI AS …; DELETE
+    FROM TABLAS.SIFMI WHERE …` se leía a sí mismo y la tabla parecía insumo.
+    """
+    state = _state(tmp_path, placements={"A": "pandas", "B": "pandas"})
+    (state / "nodes").mkdir()
+    (state / "nodes" / "A.json").write_text(
+        json.dumps({"id": "A", "code": (
+            "proc sql;\n"
+            "create table TABLAS.SIFMI as select * from WORK.SIFMI;\n"
+            "quit;\n"
+            "proc sql; delete from TABLAS.SIFMI where AÑO=.; quit;\n"
+            "data TABLAS.AJ_VARIOS; set TABLAS.AJ_VARIOS WORK.NUEVOS; run;\n"
+        )}),
+        encoding="utf-8",
+    )
+    # B corre DESPUÉS y lee TABLAS.SIFMI: eso no la vuelve preexistente — el
+    # flujo la recrea en cada corrida, igual que el SAS.
+    (state / "nodes" / "B.json").write_text(
+        json.dumps({"id": "B", "code": (
+            "proc sql; insert into TABLAS.BD select * from TABLAS.SIFMI; quit;\n"
+        )}),
+        encoding="utf-8",
+    )
+
+    plan = planning.build(state)
+    by_id = {t["node_id"]: t for t in plan["targets"]}
+
+    assert by_id["A"]["created_tables"] == ["TABLAS.SIFMI"]
+    # AJ_VARIOS se lee a sí misma (SET): existe, no la crea el flujo.
+    assert "TABLAS.AJ_VARIOS" not in by_id["A"]["created_tables"]
+    # Campo condicional, como file_imports: ausente donde no aplica.
+    assert "created_tables" not in by_id["B"]

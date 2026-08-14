@@ -149,6 +149,61 @@ def test_segundo_lote_no_toca_lo_ya_entregado(ws: Path, tmp_path: Path) -> None:
     assert "Quedan" not in result.output
 
 
+def test_el_lote_nuevo_re_traduce_lo_que_el_gate_de_hoy_invalida(
+    ws: Path, tmp_path: Path
+) -> None:
+    """Una regla nueva del chequeo estático no puede vaciar un notebook entregado.
+
+    La carga de traducciones persistidas las revalida contra el gate VIGENTE y
+    descarta lo que ya no pasa — correcto, pero la cola de traducción miraba
+    solo el lote abierto: lo descartado de un lote cerrado no se re-traducía,
+    desaparecía del notebook al re-ensamblar y la auditoría bloqueaba con
+    "node sin mapping", sin salida a mano.
+
+    Pasó de verdad en Proc_Salidas_Gob_REV: 10 nodos del lote 1 con un bind
+    dentro de un `SELECT … INTO #tmp` (regla agregada entre los dos lotes) se
+    cayeron del NB-02 durante la corrida del lote 2. Acá la regla nueva se
+    simula ensuciando la traducción persistida con un patrón hoy prohibido.
+    """
+    runner = CliRunner()
+    lote1 = _script(tmp_path, "lote1.yaml", {"B2-scope:flows": {"Q-B2-1L": PRINCIPAL}})
+    assert (
+        runner.invoke(
+            app, ["run", "--workspace", str(ws), "--no-stub", "--answers-file", str(lote1)]
+        ).exit_code
+        == 0
+    )
+    entregado = _notebooks(ws)
+
+    state = ws / "state"
+    persistida = state / "translations" / "CodeTask-1.json"
+    doc = json.loads(persistida.read_text(encoding="utf-8"))
+    doc["cells"] = [*doc["cells"], "resultado.to_parquet('x.parquet')\n"]
+    persistida.write_text(json.dumps(doc), encoding="utf-8")
+
+    lote2 = _script(tmp_path, "lote2.yaml")
+    result = runner.invoke(
+        app, ["resume", "--workspace", str(ws), "--answers-file", str(lote2)]
+    )
+    assert result.exit_code == 0, result.output
+
+    # El nodo obsoleto del lote 1 se volvió a traducir (su .json ya no tiene el
+    # patrón prohibido) y quedó anunciado: re-traducir 4 nodos y reportar "1 del
+    # lote 2" sería otra forma del mismo silencio.
+    assert "to_parquet" not in persistida.read_text(encoding="utf-8")
+    assert "1 nodo(s) de lotes anteriores se re-traducen" in result.output
+    assert "1 con traducción que el chequeo estático vigente ya no acepta" in result.output
+
+    # Y el notebook del lote 1 sigue completo — byte a byte el que se entregó.
+    ahora = _notebooks(ws)
+    assert ahora["NB-01_flujo_principal.ipynb"] == entregado["NB-01_flujo_principal.ipynb"]
+
+    mapping = json.loads((state / "sas_python_mapping.json").read_text(encoding="utf-8"))
+    assert "CodeTask-1" in {m["node_id"] for m in mapping["mappings"]}
+    audit = json.loads((state / "node_translation_audit.json").read_text(encoding="utf-8"))
+    assert [i for i in audit["issues"] if i["severity"] == "high"] == []
+
+
 def test_sin_lotes_el_pipeline_es_el_de_siempre(ws: Path, tmp_path: Path) -> None:
     """La retrocompatibilidad, comprobada donde importa: sin responder la
     pregunta del lote no se escribe el artefacto y se traduce todo de una."""

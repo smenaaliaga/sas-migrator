@@ -43,6 +43,8 @@ CONSUMERS: dict[str, tuple[str, str]] = {
     "Q-B4d-1": ("core/interview/apply.py", "B4d:execution-target"),  # execution_target
     "Q-B4d-2": ("core/interview/apply.py", "B4d:temp-tables"),  # temp_table_strategy
     "Q-B4d-T-": ("core/interview/apply.py", "B4d:tmp:"),  # overrides por nodo
+    "Q-B4e-1": ("core/interview/apply.py", "Q-B4e-1"),  # archivo vs tabla
+    "Q-B4e-2": ("core/interview/apply.py", "Q-B4e-2"),  # base destino + excepciones
     "Q-B5b-1": ("core/interview/apply.py", "Q-B5b-1"),
     "Q-B6-1": ("graph/interviews.py", "Q-B6-1"),  # «detener aquí» → stop marker
     "Q-B2-4P": ("graph/interviews.py", "Q-B2-4P"),  # política nodos sin código

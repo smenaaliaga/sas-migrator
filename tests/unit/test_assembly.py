@@ -155,9 +155,25 @@ def test_syntax_error_deja_hueco_explicito_no_silencio(tmp_path: Path) -> None:
 def test_forbidden_patterns() -> None:
     assert check_node_translation(_nt("A", ["df.to_parquet('x')\n"])).reason == "forbidden_pattern"
     assert check_node_translation(_nt("A", ["import duckdb\n"])).reason == "forbidden_pattern"
-    fstring_sql = _nt("A", ['q = f"SELECT * FROM {tabla}"\n'])
-    failure = check_node_translation(fstring_sql)
-    assert failure.reason == "forbidden_pattern" and "f-string" in failure.detail
+    con_bind = _nt("A", ['q = "SELECT * FROM T WHERE AÑO = :anio"\n'])
+    failure = check_node_translation(con_bind)
+    assert failure.reason == "forbidden_pattern" and "bind" in failure.detail
+
+
+def test_el_valor_interpolado_en_el_sql_es_el_patron_correcto() -> None:
+    """La regla se dio vuelta: el valor va en el string, no como `:param`.
+
+    pyodbc ejecuta todo statement con binds vía sp_prepexec y ahí una `#tmp`
+    no sobrevive; con una sola forma de armar SQL el notebook queda legible
+    (la consulta trae el valor puesto) y no hay dos estilos conviviendo.
+    """
+    interpolado = _nt("A", [
+        'sql = f"SELECT * FROM GOB.dbo.T WHERE AÑO = {int(ANIO)} '
+        'AND FUENTE = \'{fuente}\'"\n'
+        "with engine.connect() as conn:\n"
+        "    res = conn.execute(text(sql))\n"
+    ])
+    assert check_node_translation(interpolado) is None
 
 
 def test_fstring_without_sql_is_fine() -> None:
@@ -356,6 +372,33 @@ def test_drop_table_and_replace_write_fail() -> None:
     assert failure.reason == "forbidden_pattern" and "DDL" in failure.detail
 
 
+def test_la_tabla_que_el_flujo_crea_se_reemplaza_entera() -> None:
+    """`CREATE TABLE TABLAS.SIFMI AS` sobre una tabla que el propio flujo arma
+    (del Excel, en cada corrida) no es un DELETE + append: no hay tabla que
+    vaciar la primera vez, ni DDL que preservar. El plan lo resuelve por orden
+    (nadie la leyó antes) y lo declara en `created_tables`."""
+    crea = _nt("A", [
+        'sifmi.to_sql("SIFMI", engine, schema="dbo", if_exists="replace", index=False)\n'
+    ])
+    assert check_node_translation(crea, created_tables=["TABLAS.SIFMI"]) is None
+    # Server-side: el DROP previo es lo que la hace re-ejecutable.
+    server_side = _nt("A", [
+        'with engine.begin() as conn:\n'
+        '    conn.execute(text("DROP TABLE IF EXISTS TABLAS.dbo.SIFMI"))\n'
+        '    conn.execute(text("SELECT * INTO TABLAS.dbo.SIFMI FROM TABLAS.dbo.ORIGEN"))\n'
+    ])
+    assert check_node_translation(server_side, created_tables=["TABLAS.SIFMI"]) is None
+
+    # Sin la declaración del plan, la regla de siempre: la tabla ya existe.
+    sin_declarar = check_node_translation(crea)
+    assert sin_declarar.reason == "forbidden_pattern" and "SIFMI" in sin_declarar.detail
+    # Y la excepción no se derrama a OTRA tabla del mismo nodo.
+    otra = _nt("A", [
+        'x.to_sql("BD_CTSI", engine, schema="dbo", if_exists="replace", index=False)\n'
+    ])
+    assert check_node_translation(otra, created_tables=["TABLAS.SIFMI"]) is not None
+
+
 def test_replace_write_permitido_solo_en_tabla_temporal() -> None:
     """Una `#tmp` no tiene DDL ni permisos que preservar y muere con la sesión.
 
@@ -439,6 +482,76 @@ def test_temporales_prohibidas_bajo_dataframe() -> None:
         'ejec = pd.read_sql(text("SELECT * FROM GG.dbo.EJECUCION"), engine)\n'
     ])
     assert check_node_translation(limpio, temp_table_strategy="dataframe") is None
+
+
+def test_la_lectura_parametrizada_va_por_execute_no_por_params_de_read_sql() -> None:
+    """Un solo camino para el SQL parametrizado. `pd.read_sql(..., params=...)`
+    reintroduce los binds y además toma OTRA conexión del pool: la lectura sale
+    de la sesión del SQL de alrededor — el mismo agujero por el que una `#tmp`
+    creada con `engine` no sobrevive."""
+    directo = _nt("A", [
+        'af32 = pd.read_sql(text(sql_af32), engine, params={"sector": 6, "fuente": "CI"})\n'
+    ])
+    failure = check_node_translation(directo)
+    assert failure.reason == "sql_paramstyle"
+    # El detalle nombra los parámetros y la forma exacta que se espera.
+    assert "sector" in failure.detail and "fuente" in failure.detail
+    assert "conn.execute(text(sql)" in failure.detail
+
+    # `read_sql_query` es el mismo caso con otro nombre.
+    query = _nt("A", ['df = pd.read_sql_query(text(q), work_conn, params=p)\n'])
+    failure = check_node_translation(query)
+    assert failure is not None and failure.reason == "sql_paramstyle"
+
+    # La forma canónica pasa: valor interpolado + execute de una conexión.
+    bien = _nt("A", [
+        'sql_af32 = f"SELECT * FROM T WHERE SECTOR = {int(sector)}"\n'
+        "with engine.connect() as conn:\n"
+        "    res = conn.execute(text(sql_af32))\n"
+        "    af32 = pd.DataFrame(res.fetchall(), columns=list(res.keys()))\n"
+    ])
+    assert check_node_translation(bien) is None
+
+    # Y la lectura SIN parámetros sigue siendo directa.
+    sin_params = _nt("A", [
+        'ejec = pd.read_sql(text("SELECT * FROM GG.dbo.EJECUCION"), engine)\n'
+    ])
+    assert check_node_translation(sin_params) is None
+
+
+def test_leer_de_disco_una_ruta_que_el_usuario_declaro_tabla_se_rechaza() -> None:
+    """B4e: si el plan dice que ese `.sas7bdat` YA ES una tabla, la ingesta con
+    pandas deja de ser una traducción posible — el archivo no existe en el
+    workspace y el notebook fallaría con FileNotFoundError."""
+    tablas = [{"path": "/sasdata/pre/BD_CTSI_CIERRE.sas7bdat",
+               "table": "TABLAS.BD_CTSI_CIERRE"}]
+
+    llamada = _nt("A", [
+        'df, meta = pyreadstat.read_sas7bdat(Path("data") / "pre" / "x.sas7bdat")\n'
+    ])
+    failure = check_node_translation(llamada, dataset_file_tables=tablas)
+    assert failure.reason == "dataset_file_is_table"
+    # El detalle nombra la tabla destino: el reintento tiene qué escribir.
+    assert "TABLAS.BD_CTSI_CIERRE" in failure.detail
+
+    # La ruta armada sin la llamada de lectura cuenta igual: el nodo depende
+    # de un archivo que en este proyecto no existe.
+    solo_ruta = _nt("A", [
+        'ruta = Path("data") / "pre" / "BD_CTSI_CIERRE.sas7bdat"\n'
+    ])
+    failure = check_node_translation(solo_ruta, dataset_file_tables=tablas)
+    assert failure is not None and failure.reason == "dataset_file_is_table"
+
+    # La forma correcta bajo la decisión: la tabla, no el archivo.
+    bien = _nt("A", [
+        'df = pd.read_sql(text("SELECT * FROM TABLAS.BD_CTSI_CIERRE"), engine)\n'
+    ])
+    assert check_node_translation(bien, dataset_file_tables=tablas) is None
+
+    # Sin decisión (estrategia archivo, o nodo que no cita ninguno) leer de
+    # disco es legítimo y sigue siendo la traducción esperada.
+    assert check_node_translation(llamada) is None
+    assert check_node_translation(llamada, dataset_file_tables=[]) is None
 
 
 def test_drop_table_permitido_solo_en_temporal() -> None:
@@ -537,35 +650,86 @@ def test_lista_de_columnas_interpolada_es_nombre_no_valor() -> None:
     assert check_node_translation(constante, temp_table_strategy="session_sql") is None
 
 
-def test_join_o_constante_en_posicion_de_valor_sigue_prohibido() -> None:
-    # Un join DENTRO de comillas SQL es un IN de valores: inyección igual.
-    join_entre_comillas = _nt("A", [
-        "q = f\"SELECT * FROM T WHERE x IN ('{','.join(vals)}')\"\n"
+def test_append_server_side_de_temporales_no_es_valor_interpolado() -> None:
+    """El APPEND del PROC APPEND de SAS: `INSERT INTO destino (cols) SELECT
+    cols FROM #tmp`, en un loop sobre las N temporales.
+
+    Regresión de Síntesis_M_CR18: 157 de las 169 violaciones del lote 1 —
+    y 8 nodos a needs_human con la traducción correcta escrita tres veces —
+    salieron de esta única forma. Dos causas, las dos acá: la lista de
+    columnas definida en OTRA celda, y el nombre de la temporal que aporta
+    el loop.
+    """
+    # Con `[AÑO]` a propósito: el SAS de origen trae columnas acentuadas y en
+    # T-SQL van entre corchetes sí o sí. Una sola así tiraba la lista entera
+    # a "valor".
+    cols = '"MONEDA, [AÑO], TRIM, t1.SECTOR, t1.[C_CAGENTE], DATO"'
+    loop = _nt("A", [
+        f"cols_bd = {cols}\n"
+        'for tmp in ["#af62_352_321", "#af62_352_41"]:\n'
+        '    work_conn.execute(text(\n'
+        '        f"INSERT INTO TABLAS.dbo.BD_CTSI ({cols_bd}) '
+        'SELECT {cols_bd} FROM {tmp}"))\n'
     ])
-    failure = check_node_translation(join_entre_comillas)
-    assert failure is not None and failure.reason == "forbidden_pattern"
+    assert check_node_translation(loop, temp_table_strategy="session_sql") is None
 
-    # Una constante que NO es lista de identificadores sigue siendo un valor.
-    constante_valor = _nt("A", [
-        'sector = "GORE 2024"\n'
-        'q = f"SELECT * FROM T WHERE sector = {sector}"\n'
+    # La lista se define una vez y se reusa en las celdas siguientes: el
+    # notebook comparte namespace y el chequeo también debe verla.
+    entre_celdas = _nt("A", [
+        f"cols_bd = {cols}\n",
+        'work_conn.execute(text(\n'
+        '    f"INSERT INTO TABLAS.dbo.BD_CTSI ({cols_bd}) '
+        'SELECT {cols_bd} FROM #af62_41_321"))\n',
     ])
-    failure = check_node_translation(constante_valor)
-    assert failure is not None and failure.reason == "forbidden_pattern"
+    assert check_node_translation(entre_celdas, temp_table_strategy="session_sql") is None
 
-    # Un solo identificador es indistinguible de un valor: la lista exige coma.
-    un_identificador = _nt("A", [
-        'sector = "GORE"\n'
-        'q = f"SELECT * FROM T WHERE sector = {sector}"\n'
+
+def test_append_server_side_con_desempaquetado_y_alias() -> None:
+    """Las dos variantes que quedaban afuera, las dos del mismo nodo real
+    (S2_11_CNF): el loop que reparte temporal y lista de columnas en tuplas, y
+    el ALIAS de una lista ya conocida. El intento que cubría el 94% del nodo se
+    descartó por esto, con la traducción correcta escrita."""
+    cols = '"MONEDA, [AÑO], TRIM, SECTOR, DATO"'
+    cols_ag = '"MONEDA, [AÑO], TRIM, SECTOR, C_CAGENTE, DATO"'
+
+    desempaquetado = _nt("A", [
+        f"cols_bd = {cols}\n"
+        f"cols_bd_ag = {cols_ag}\n"
+        'for tmp_src, c in [("#aj_d9_snf", cols_bd), ("#aj_af71_cf", cols_bd_ag)]:\n'
+        '    work_conn.execute(text(\n'
+        '        f"INSERT INTO TABLAS.dbo.BD_CTSI ({c}) '
+        'SELECT {c} FROM {tmp_src}"))\n'
     ])
-    failure = check_node_translation(un_identificador)
-    assert failure is not None and failure.reason == "forbidden_pattern"
+    assert check_node_translation(
+        desempaquetado, temp_table_strategy="session_sql"
+    ) is None
+
+    # El segundo elemento de la tupla es una etiqueta para el log, no una lista.
+    con_etiqueta = _nt("A", [
+        'for tmp_name, label in [("#rm_dif", "rm_dif"), ("#rm_b2", "rm_b2")]:\n'
+        '    res = work_conn.execute(text(\n'
+        '        f"INSERT INTO TABLAS.dbo.BD_CTSI SELECT * FROM {tmp_name}"))\n'
+        '    _log(label, res.rowcount)\n'
+    ])
+    assert check_node_translation(
+        con_etiqueta, temp_table_strategy="session_sql"
+    ) is None
+
+    alias = _nt("A", [
+        f"cols_bd = {cols}\n",
+        "cols_aj = cols_bd\n"
+        'work_conn.execute(text(\n'
+        '    f"INSERT INTO TABLAS.dbo.BD_CTSI ({cols_aj}) '
+        'SELECT {cols_aj} FROM TABLAS.dbo.AJ_TCORR"))\n',
+    ])
+    assert check_node_translation(alias, temp_table_strategy="session_sql") is None
 
 
-def test_select_into_temp_admite_valores_interpolados() -> None:
-    """La creación de una #tmp NO admite binds (sp_prepexec la mata): ahí el
-    literal controlado `{int(Year)}` / `'{Analista}'` es EL patrón correcto —
-    corregido a mano por el revisor en NB-02 de Proc_Salidas_Gob_REV."""
+def test_el_valor_interpolado_es_el_patron_dentro_y_fuera_de_la_temporal() -> None:
+    """El literal controlado (`{int(Year)}` / `'{Analista}'`) es EL patrón en
+    todo el SQL. En la creación de una #tmp además es obligatorio: con un bind,
+    sp_prepexec la mata — corregido a mano por el revisor en NB-02 de
+    Proc_Salidas_Gob_REV."""
     creacion = _nt("A", [
         'work_conn.execute(text("DROP TABLE IF EXISTS #ejec_cgr"))\n'
         '# año interpolado como entero (no :param) para que la #tmp sobreviva\n'
@@ -586,17 +750,18 @@ def test_select_into_temp_admite_valores_interpolados() -> None:
     ])
     assert check_node_translation(literal_string, temp_table_strategy="session_sql") is None
 
-    # Fuera del SELECT INTO # la regla de siempre sigue viva.
+    # Y contra una tabla permanente, igual: el valor va en el string.
     fuera = _nt("A", [
         'q = f"SELECT * FROM GOB.dbo.T WHERE anio = {int(Year)}"\n'
+        "df = pd.read_sql(text(q), engine)\n"
     ])
-    failure = check_node_translation(fuera)
-    assert failure is not None and failure.reason == "forbidden_pattern"
+    assert check_node_translation(fuera) is None
 
 
-def test_select_into_temp_con_bind_es_fallo() -> None:
-    """El espejo de la exención: un bind :param en la creación de la #tmp
-    "funciona" y la celda siguiente muere con Invalid object name."""
+def test_un_bind_en_cualquier_sql_es_fallo() -> None:
+    """El espejo de la regla: un bind `:param` en la creación de la #tmp
+    "funciona" y la celda siguiente muere con Invalid object name — y fuera de
+    la #tmp es el segundo estilo de parámetros que el proyecto no quiere."""
     con_bind = _nt("A", [
         'sql_ejec = """\n'
         "SELECT * INTO #ejec FROM GOB.dbo.EJECUCION WHERE AÑO = :year\n"
@@ -607,12 +772,19 @@ def test_select_into_temp_con_bind_es_fallo() -> None:
     assert failure is not None and failure.reason == "forbidden_pattern"
     assert "sp_prepexec" in failure.detail
 
-    # Un bind sobre una #tmp YA creada (DELETE/UPDATE/SELECT) sigue siendo lo
-    # correcto y no dispara el chequeo.
+    # Sobre una #tmp ya creada tampoco: el bind no tiene dónde ser correcto.
     sobre_existente = _nt("A", [
         'work_conn.execute(text("DELETE FROM #clas WHERE ANALITICO = :sd"), {"sd": "SIN DENOMINACION"})\n'
     ])
-    assert check_node_translation(sobre_existente, temp_table_strategy="session_sql") is None
+    failure = check_node_translation(sobre_existente, temp_table_strategy="session_sql")
+    assert failure is not None and failure.reason == "forbidden_pattern"
+
+    # Y un `:` que NO es un bind (hora, URL, texto de un literal) no confunde.
+    sin_bind = _nt("A", [
+        'q = "SELECT * FROM T WHERE hora = \'12:30\' AND nota = \'Total: 3\'"\n'
+        "df = pd.read_sql(text(q), engine)\n"
+    ])
+    assert check_node_translation(sin_bind) is None
 
 
 def test_helpers_sas_se_inyectan_solo_si_un_nodo_los_usa(tmp_path: Path) -> None:
@@ -720,9 +892,16 @@ def test_tabla_del_catalogo_y_casos_que_el_chequeo_deja_pasar() -> None:
         _nt("A", ['q = "SELECT 1 FROM OTRALIB.dbo.X"\n']), known_tables=_CATALOGO
     ) is None
 
-    # Nombre armado con una macro var: no es validable de antemano.
+    # Nombre armado con una macro var: no es validable de antemano. Dos
+    # formas — el sufijo pegado al literal, y la macro var como componente
+    # entero, donde el regex se repliega al match de dos partes y reportaba
+    # el ESQUEMA como tabla inventada ('GOBGENER.dbo').
     assert check_node_translation(
         _nt("A", ['q = f"SELECT * FROM GOBGENER.dbo.BD_R{ANIO}"\n']),
+        known_tables=_CATALOGO,
+    ) is None
+    assert check_node_translation(
+        _nt("A", ['q = f"SELECT * FROM GOBGENER.dbo.{tabla}"\n']),
         known_tables=_CATALOGO,
     ) is None
 
@@ -828,15 +1007,18 @@ def test_exec_driver_sql_no_pasa_el_chequeo() -> None:
     assert [f.reason for f in check_node_translation_all(nt)] == ["sql_paramstyle"]
 
 
-def test_binds_con_nombre_pasan_y_un_signo_en_un_literal_no_confunde() -> None:
+def test_el_estilo_canonico_pasa_y_un_signo_en_un_literal_no_confunde() -> None:
     """El estilo canónico pasa limpio, y un `?` dentro de un literal SQL
     (`'¿stock?'`) no es un placeholder — falso positivo acá = nodo bueno
     mandado a needs_human, que es el error caro."""
     from sas_migrator.core.assembly.notebook import check_node_translation_all
 
     ok = _nt("N1", [
-        "sql = \"SELECT a FROM t WHERE periodo = :periodo AND tipo = '¿stock?'\"\n"
-        'df = pd.read_sql(text(sql), engine, params={"periodo": periodo})\n'
+        'sql = f"SELECT a FROM t WHERE periodo = {int(periodo)} '
+        "AND tipo = '¿stock?'\"\n"
+        "with engine.connect() as conn:\n"
+        "    res = conn.execute(text(sql))\n"
+        "    df = pd.DataFrame(res.fetchall(), columns=list(res.keys()))\n"
     ], imports=["from sqlalchemy import text"])
     assert check_node_translation_all(ok) == []
 
@@ -993,6 +1175,180 @@ def test_strip_self_assignments_sin_tic_devuelve_el_mismo_objeto() -> None:
     assert strip_self_assignments(nt) is nt
 
 
+def test_import_en_celda_se_sube_a_imports() -> None:
+    """El caso de Síntesis_M_CR18: un `from pathlib import Path` en la celda 193
+    descartaba el intento que cubría el 98% del nodo, y el reintento volvía con
+    el 24%. Mover la línea cumple la misma regla sin gastar un intento."""
+    from sas_migrator.core.assembly.notebook import hoist_cell_imports
+
+    nt = _nt("A", ["from pathlib import Path\nruta = Path('entradas')\n"])
+    fixed = hoist_cell_imports(nt)
+    assert "import" not in fixed.cells[0]
+    assert "ruta = Path('entradas')" in fixed.cells[0]
+    assert "from pathlib import Path" in fixed.imports
+    assert any("autofix" in w and "pathlib" in w for w in fixed.warnings)
+    assert check_node_translation(fixed) is None
+
+
+def test_import_ya_declarado_no_se_duplica() -> None:
+    from sas_migrator.core.assembly.notebook import hoist_cell_imports
+
+    nt = _nt("A", ["import pandas as pd\nventas = pd.DataFrame()\n"])
+    nt = nt.model_copy(update={"imports": ["import pandas as pd"]})
+    fixed = hoist_cell_imports(nt)
+    assert fixed.imports == ["import pandas as pd"]
+    assert check_node_translation(fixed) is None
+
+
+def test_import_que_comparte_linea_con_codigo_no_se_mueve() -> None:
+    """Borrar la línea se llevaría el `ventas = 1`: ahí no se toca y el chequeo
+    sigue rechazando."""
+    from sas_migrator.core.assembly.notebook import hoist_cell_imports
+
+    nt = _nt("A", ["import os; ventas = 1\n"])
+    fixed = hoist_cell_imports(nt)
+    assert fixed is nt
+    f = check_node_translation(fixed)
+    assert f is not None and f.reason == "import_in_cell"
+
+
+def test_import_no_permitido_sube_y_lo_rechaza_la_allowlist() -> None:
+    """Subir la línea no la aprueba: el módulo sigue pasando por la allowlist,
+    que es el chequeo con el motivo accionable."""
+    from sas_migrator.core.assembly.notebook import hoist_cell_imports
+
+    nt = _nt("A", ["import polars\nventas = polars.DataFrame()\n"])
+    fixed = hoist_cell_imports(nt)
+    assert "import polars" in fixed.imports
+    f = check_node_translation(fixed)
+    assert f is not None and f.reason == "unresolvable_import"
+
+
+def test_hoist_sin_imports_en_celdas_devuelve_el_mismo_objeto() -> None:
+    from sas_migrator.core.assembly.notebook import hoist_cell_imports
+
+    nt = _nt("A", ["ventas = 1\n"])
+    assert hoist_cell_imports(nt) is nt
+
+
+# ── Rutas absolutas → relativas ────────────────────────────────────────────
+
+def test_ruta_absoluta_se_reescribe_conservando_la_carpeta_contenedora() -> None:
+    """El caso de S1_b en Síntesis_M_CR18: el nodo agotó sus 3 intentos
+    rebotando entre `absolute_path` y `incomplete_translation`, y la
+    reescritura no necesita al modelo."""
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", [
+        "# PROC IMPORT del SAS\n"
+        'base = pd.read_excel(\n'
+        '    "/samba/BCCH/GEM_DCNI/02_CNSI/12_SI_FI/mensual/BD_Patrimonio.xlsx",\n'
+        '    sheet_name="base_datos",\n'
+        ")\n"
+    ])
+    fixed = relativize_absolute_paths(nt)
+    assert (
+        'Path("data") / "mensual" / "BD_Patrimonio.xlsx"' in fixed.cells[0]
+    )
+    assert "/samba/" not in fixed.cells[0]
+    assert "# PROC IMPORT del SAS" in fixed.cells[0]  # el comentario sobrevive
+    assert 'sheet_name="base_datos"' in fixed.cells[0]
+    assert "from pathlib import Path" in fixed.imports
+    assert any("autofix" in w and "/samba/" in w for w in fixed.warnings)
+    assert check_node_translation(fixed) is None
+
+
+@pytest.mark.parametrize(
+    ("literal", "esperado"),
+    [
+        (r"C:\datos\INFO_AUX\x.xlsx", 'Path("data") / "INFO_AUX" / "x.xlsx"'),
+        (r"\\srv\share\CONTROLES\y.csv", 'Path("data") / "CONTROLES" / "y.csv"'),
+        ("/opt/z.csv", 'Path("data") / "opt" / "z.csv"'),
+        # Sin carpeta contenedora (la unidad de Windows no lo es).
+        (r"C:\z.csv", 'Path("data") / "z.csv"'),
+        # La raíz no se duplica si la carpeta contenedora ya se llama igual.
+        ("/srv/data/w.csv", 'Path("data") / "w.csv"'),
+    ],
+)
+def test_formas_de_ruta_absoluta(literal: str, esperado: str) -> None:
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    fixed = relativize_absolute_paths(_nt("A", [f"ruta = {literal!r}\n"]))
+    assert fixed.cells[0].strip() == f"ruta = {esperado}"
+
+
+def test_ruta_absoluta_en_concatenacion_no_se_toca() -> None:
+    """`Path(...) / "x" + nombre` es un TypeError en ejecución: ahí el autofix
+    se abstiene y el chequeo manda el nodo al reintento con el motivo."""
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['ruta = "/samba/dir/base_" + anio + ".xlsx"\n'])
+    fixed = relativize_absolute_paths(nt)
+    assert fixed is nt
+    f = check_node_translation(fixed)
+    assert f is not None and f.reason == "absolute_path"
+
+
+def test_ruta_absoluta_dentro_de_f_string_no_se_toca() -> None:
+    """En una f-string el literal es un TROZO del string: sustituirlo por un
+    Path produce basura."""
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['ruta = f"/samba/dir/base_{anio}.xlsx"\n'])
+    assert relativize_absolute_paths(nt) is nt
+
+
+def test_reescritura_respeta_offsets_con_tildes_en_la_misma_linea() -> None:
+    """`col_offset` del AST cuenta BYTES utf-8: con acentos antes del literal,
+    cortar por caracteres parte el código a la mitad."""
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['aportación = pd.read_csv("/srv/INFO/ñ.csv")  # año\n'])
+    fixed = relativize_absolute_paths(nt)
+    assert fixed.cells[0] == (
+        'aportación = pd.read_csv(Path("data") / "INFO" / "ñ.csv")  # año\n'
+    )
+    assert check_node_translation(fixed) is None
+
+
+def test_varias_rutas_en_la_misma_celda_y_en_la_misma_linea() -> None:
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", [
+        'a = pd.read_csv("/srv/IN/a.csv")\n'
+        'b = merge("/srv/IN/b.csv", "/srv/IN/c.csv")\n'
+    ])
+    fixed = relativize_absolute_paths(nt)
+    assert fixed.cells[0] == (
+        'a = pd.read_csv(Path("data") / "IN" / "a.csv")\n'
+        'b = merge(Path("data") / "IN" / "b.csv", Path("data") / "IN" / "c.csv")\n'
+    )
+
+
+def test_ruta_absoluta_como_keyword_y_data_root_configurable() -> None:
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['df.to_csv(path_or_buf="/srv/OUT/r.csv")\n'])
+    fixed = relativize_absolute_paths(nt, data_root="entradas")
+    assert fixed.cells[0] == (
+        'df.to_csv(path_or_buf=Path("entradas") / "OUT" / "r.csv")\n'
+    )
+
+
+def test_url_no_es_ruta_de_disco() -> None:
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['r = requests.get("https://si3.bcentral.cl/SieteRestWS")\n'])
+    assert relativize_absolute_paths(nt) is nt
+
+
+def test_relativize_sin_rutas_absolutas_devuelve_el_mismo_objeto() -> None:
+    from sas_migrator.core.assembly.notebook import relativize_absolute_paths
+
+    nt = _nt("A", ['ventas = pd.read_csv("entradas/v.csv")\n'])
+    assert relativize_absolute_paths(nt) is nt
+
+
 def test_sql_where_1_equals_1_without_predicates_fails() -> None:
     f = check_node_translation(_nt("A", [
         'q = """SELECT * FROM bd_ctsi WHERE 1=1 ORDER BY ANIO"""\n'
@@ -1060,6 +1416,53 @@ def test_undefined_name_marca_el_nodo_pero_lo_emite(tmp_path: Path) -> None:
     # el código traducido sigue estando, tal cual, en su celda
     codigo = "".join(nb["cells"][entry.cell_index]["source"])
     assert "total = bd_ctsi['DATO'].sum()" in codigo
+
+
+def test_el_import_permitido_que_el_modelo_uso_y_no_declaro_se_agrega(
+    tmp_path: Path,
+) -> None:
+    """`pyreadstat.read_sas7bdat(...)` con el campo `imports` vacío.
+
+    Regresión de Síntesis_M_CR18: 4 de los 7 bloqueos del lote 1 eran esto, y
+    caían en el ENSAMBLADO —que no reintenta— con `attempts: 0`. El código
+    estaba bien y la librería aprobada: falta una línea que sale del AST.
+    """
+    nt = _nt("A", ['df, _ = pyreadstat.read_sas7bdat("x.sas7bdat")\n'])
+    mapping, failures = assemble_notebooks(
+        _plan("A"), {"A": nt}, tmp_path / "out"
+    )
+    assert failures == [], "el import deducido cura el undefined_name"
+    config = "".join(_read_nb(tmp_path / "out" / "NB-01_demo.ipynb")["cells"][1]["source"])
+    assert "import pyreadstat" in config, "y llega a la celda de configuración"
+
+    # Un SDK aprobado en la entrevista (api_connections.yaml) viaja por
+    # allowed_imports y vale igual.
+    sdk = _nt("A", ['s = bcchapi.Siete(u, p)\n'], imports=["import os"])
+    _, failures = assemble_notebooks(
+        _plan("A"), {"A": sdk}, tmp_path / "sdk",
+        allowed_imports=["bcchapi", "pandas", "numpy"],
+    )
+    assert [f.reason for f in failures] == ["undefined_name"], (
+        "u y p siguen sin definir — pero bcchapi ya no"
+    )
+    assert "bcchapi" not in failures[0].detail
+
+
+def test_el_autofix_de_imports_no_inventa_nombres() -> None:
+    """Solo módulos de la allowlist, y nunca sobre un nombre que el nodo define."""
+    from sas_migrator.core.assembly.notebook import declare_used_imports
+
+    # Un módulo que NADIE aprobó no se declara solo: eso es undefined_name.
+    ajeno = _nt("A", ["x = duckdb.connect()\n"])
+    assert declare_used_imports(ajeno).imports == []
+
+    # Un nombre que la celda asigna no es un módulo faltante.
+    propio = _nt("A", ['requests = build()\nr = requests.get("http://x")\n'])
+    assert declare_used_imports(propio).imports == []
+
+    # Ya declarado (con alias incluido): no se duplica.
+    ya = _nt("A", ["y = np.array([1])\n"], imports=["import numpy as np"])
+    assert declare_used_imports(ya).imports == ["import numpy as np"]
 
 
 def test_la_regla_de_negocio_encabeza_el_nodo_en_el_notebook(tmp_path: Path) -> None:
@@ -1152,21 +1555,13 @@ def test_comprehensions_lambdas_and_functions_do_not_trip_the_check(tmp_path: Pa
 
 
 def test_fstring_that_merely_mentions_a_sql_verb_is_fine() -> None:
-    """Un print de avance no es SQL dinámico: se exige forma de sentencia."""
+    """Un print de avance no es SQL: se exige forma de sentencia. Importa para
+    el chequeo de binds, que solo mira strings que son SQL de verdad."""
     assert check_node_translation(_nt("A", [
         'n = 3\nprint(f"insert completado: {n} filas escritas")\n'
     ])) is None
-
-
-def test_fstring_that_builds_a_real_statement_still_fails() -> None:
-    for src in (
-        'q = f"SELECT * FROM {tabla}"\n',
-        'q = f"INSERT INTO {tabla} VALUES (1)"\n',
-        'q = f"DELETE FROM {tabla}"\n',
-        'q = f"UPDATE {tabla} SET x = 1"\n',
-    ):
-        f = check_node_translation(_nt("A", [src]))
-        assert f is not None and f.reason == "forbidden_pattern", src
+    con_bind_en_texto = _nt("A", ['print(f"escala 1:5 del reporte {n}")\n'])
+    assert check_node_translation(con_bind_en_texto) is None
 
 
 # ── Logging por celda (decisión B5b) ────────────────────────────────────────

@@ -156,6 +156,33 @@ def test_insert_delete_update_are_writes() -> None:
     assert "WORK.STAGE" in ins
 
 
+def test_el_destino_de_un_delete_from_no_cuenta_como_lectura() -> None:
+    """Sigue en `inputs` —el orden contra quien llena la tabla es una
+    dependencia real— pero con su propio kind: de esa diferencia depende saber
+    si el flujo CREA la tabla o la recibe. `CREATE TABLE T AS …; DELETE FROM T`
+    se leía a sí mismo y T parecía un insumo preexistente."""
+    parse = parse_sas_code(
+        "proc sql; create table tablas.sifmi as select * from work.sifmi; quit;\n"
+        "proc sql; delete from tablas.sifmi where año=.; quit;"
+    )
+    kinds = {
+        (f"{r.libref}.{r.table}", r.statement_kind) for r in parse.inputs
+    }
+    assert ("TABLAS.SIFMI", "sql_delete_from") in kinds
+    assert ("TABLAS.SIFMI", "sql_from") not in kinds
+    assert ("WORK.SIFMI", "sql_from") in kinds
+    # Un FROM real del mismo statement sigue siendo lectura.
+    correlacionado = parse_sas_code(
+        "proc sql; delete from gob.t where exists "
+        "(select 1 from gob.filtro f where f.k = t.k); quit;"
+    )
+    kinds = {
+        (f"{r.libref}.{r.table}", r.statement_kind) for r in correlacionado.inputs
+    }
+    assert ("GOB.FILTRO", "sql_from") in kinds
+    assert ("GOB.T", "sql_delete_from") in kinds
+
+
 def test_proc_sort_data_and_out() -> None:
     parse = parse_sas_code("proc sort data=work.ventas(keep=id monto) out=work.ordenado; by id; run;")
     ins, outs = _io(parse)

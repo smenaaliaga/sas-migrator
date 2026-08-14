@@ -175,6 +175,23 @@
           "title": "Temp Table Strategy",
           "type": "string"
         },
+        "dataset_file_tables": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "Dataset File Tables",
+          "type": "array"
+        },
+        "created_tables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Created Tables",
+          "type": "array"
+        },
         "notes": {
           "default": "",
           "title": "Notes",

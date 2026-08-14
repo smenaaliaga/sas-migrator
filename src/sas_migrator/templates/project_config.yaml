@@ -187,6 +187,15 @@ translation:
   # que manda es la de la entrevista (global + excepciones por nodo).
   # temp_table_strategy: session_sql
   #
+  # Qué es un dataset SAS citado por RUTA (FROM '/x/BD_CIERRE.sas7bdat'):
+  #   db_table → la migración de datos ya lo subió: hoy es una tabla y se
+  #              consulta como tal (no hay archivo que leer).
+  #   file     → sigue siendo un archivo en disco: el nodo lo ingesta con
+  #              pandas, y por eso no puede correr entero en la base.
+  # Es la RECOMENDACIÓN de la tarjeta B4e; decide el usuario, y sin respuesta
+  # esas rutas se tratan como archivos.
+  # dataset_file_strategy: db_table
+  #
   # Estrategia de un nodo cuyo libref quedó sin resolver en la entrevista
   # (placement ambiguous): pandas | hybrid | sql_pushdown. pandas siempre
   # ejecuta, pero con default_target: sql baja tablas de servidor a memoria.
@@ -196,6 +205,11 @@ translation:
   # max_code_chars: 40000
   # Reintentos de traducción por fallo del chequeo estático.
   # max_retries: 2
+  # Carpeta del workspace donde viven los Excel/CSV que los notebooks leen.
+  # Las rutas absolutas del SAS (/samba/…, \\servidor\…) se reescriben acá
+  # abajo conservando su carpeta contenedora:
+  #   "/samba/…/INFO_AUX/x.xlsx" → Path("data") / "INFO_AUX" / "x.xlsx"
+  # data_root: data
   # Dependencias listadas en el contexto de un nodo (el recorte se anuncia).
   # max_deps_in_context: 12
   #

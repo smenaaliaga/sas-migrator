@@ -283,6 +283,15 @@ class TranslationConfig(_StrictSection):
     # entrevista B4d (state/placement_decisions.yaml → temp_table_strategy),
     # vía config.effective_temp_table_strategy.
     temp_table_strategy: Literal["session_sql", "dataframe"] = "session_sql"
+    # ¿Qué es un dataset SAS citado por RUTA (`FROM '/x/BD_CIERRE.sas7bdat'`)?
+    #   db_table → la migración de datos ya lo subió: hoy es una tabla de la
+    #              base y se consulta como tal (no hay archivo que leer).
+    #   file     → sigue siendo un archivo en disco: el nodo lo ingesta con
+    #              pandas y por eso no puede correr entero en la base.
+    # Igual que el anterior, esto es la RECOMENDACIÓN que la tarjeta B4e le
+    # ofrece al usuario; la decisión que manda es la suya, y sin respuesta el
+    # mapeo queda vacío y todo se comporta como `file`.
+    dataset_file_strategy: Literal["db_table", "file"] = "db_table"
     # Techo de caracteres de SAS por prompt de traducción: por encima, el nodo
     # se parte entre bloques PROC/DATA (cada tramo con su aviso). El techo no
     # lo fija la ventana de contexto sino la resistencia de SALIDA del modelo:
@@ -293,6 +302,14 @@ class TranslationConfig(_StrictSection):
     # Reintentos de traducción por fallo del chequeo estático (el modelo
     # recibe el motivo exacto del rechazo — no es la misma tirada otra vez).
     max_retries: int = 2
+    # Carpeta del workspace donde viven los archivos que los notebooks LEEN
+    # (Excel/CSV que en el SAS colgaban de rutas absolutas de un share). Es la
+    # convención única: la declara el prompt de traducción y la aplica el
+    # autofix `relativize_absolute_paths`, que reescribe
+    # `/samba/…/INFO_AUX/x.xlsx` a `Path("data") / "INFO_AUX" / "x.xlsx"`.
+    # Sin una raíz declarada cada nodo inventaba la suya ("data" en uno,
+    # "datos" en el de al lado) y el mismo notebook quedaba con dos árboles.
+    data_root: str = "data"
     # Dependencias listadas en el contexto de un nodo; más allá del techo el
     # prompt crece sin que el modelo pueda usarlas, y el recorte se anuncia.
     max_deps_in_context: int = 12

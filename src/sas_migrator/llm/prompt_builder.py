@@ -93,10 +93,12 @@ def build_verify_user(target: dict, node_code: str, translation_json: str) -> st
         "output_tables": target.get("output_tables", []),
     }
     # Mismo guard condicional que en build_translation_user: el verificador
-    # tiene que juzgar la materialización de los WORK con la misma decisión
-    # que recibió el traductor.
+    # tiene que juzgar la materialización de los WORK —y qué tablas crea el
+    # flujo— con la misma decisión que recibió el traductor.
     if target.get("temp_table_strategy"):
         payload["temp_table_strategy"] = target["temp_table_strategy"]
+    if target.get("created_tables"):
+        payload["created_tables"] = target["created_tables"]
     head = header_line(payload)
     return (
         head
@@ -143,6 +145,7 @@ def build_project_context(
     excel_prefixes: list[str] | None = None,
     cell_logging: bool = False,
     business_context: str | None = None,
+    data_root: str = "data",
 ) -> str | None:
     """Bloque system con lo que el proyecto sabe y el traductor necesitaba.
 
@@ -214,6 +217,17 @@ def build_project_context(
         )
         for k in sorted(macro_param_values):
             parts.append(f"- &{k} = {macro_param_values[k]!r}")
+    if data_root and data_root != "data":
+        # El system prompt enseña la convención con la raíz default; si el
+        # proyecto la cambió, la que manda es esta — y tiene que ser la MISMA
+        # que aplica el autofix `relativize_absolute_paths`, o el notebook
+        # queda con dos árboles de datos.
+        parts.append(
+            "\n## Raíz de datos del workspace (translation.data_root)\n"
+            f"Este proyecto usa `{data_root}/`, no `data/`: toda ruta absoluta "
+            f'del SAS se reescribe como `Path("{data_root}") / "<carpeta '
+            'contenedora>" / "<archivo>"`.'
+        )
     if allowed_imports:
         parts.append(
             "\n## Librerías permitidas en el código destino\n"
@@ -352,6 +366,17 @@ def build_translation_user(
     # B4d:temp-tables con el override por nodo ya resuelto.
     if target.get("temp_table_strategy"):
         payload["temp_table_strategy"] = target["temp_table_strategy"]
+    # Solo en nodos que citan un .sas7bdat por ruta y que el usuario declaró
+    # tabla (B4e): la ruta del SAS con el nombre que tiene HOY en la base. Sin
+    # esto el modelo ve la ruta en el código y la traduce como archivo.
+    if target.get("dataset_file_tables"):
+        payload["dataset_file_tables"] = target["dataset_file_tables"]
+    # Solo en nodos que CREAN una tabla de librería (el plan lo resuelve por
+    # orden: nadie la leyó antes). Sin esto el modelo asume que toda tabla
+    # calificada ya existe en la base y le escribe con DELETE + append, que la
+    # primera corrida revienta porque no hay tabla que vaciar.
+    if target.get("created_tables"):
+        payload["created_tables"] = target["created_tables"]
     head = header_line(payload)
     user = head
     if dependencies_context:

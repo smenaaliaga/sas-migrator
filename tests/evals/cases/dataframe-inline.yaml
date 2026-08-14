@@ -21,7 +21,8 @@ sas_code: |
   quit;
 expect:
   cells_regex_all:
-    - 'read_sql'
+    # el resultado baja a pandas (dataframe): con binds, vía conn.execute
+    - 'pd\.DataFrame'
     - 'text\('
   # el plan dijo DataFrames: ni temporales del server ni la conexión de sesión
   forbid: ["to_parquet", "duckdb", "#ejec", "#tmp", "work_conn"]

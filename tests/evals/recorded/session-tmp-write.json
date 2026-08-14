@@ -14,6 +14,6 @@
   "confidence": "high",
   "warnings": [
     "EJEC_CGR se materializa como #ejec_cgr en la conexión de sesión (work_conn); el DROP TABLE IF EXISTS inicial reemplaza el drop final del SAS y hace re-ejecutable la celda",
-    "Year va interpolado como entero en el SELECT INTO — un bind :param pasa por sp_prepexec y la #tmp no sobrevive al statement"
+    "Year va interpolado como entero, igual que en todo el SQL del proyecto — y en el SELECT INTO además es obligatorio: un bind pasa por sp_prepexec y la #tmp no sobrevive al statement"
   ]
 }

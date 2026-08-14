@@ -34,7 +34,7 @@ quit;
   "strategy": "hybrid",
   "imports": ["from sqlalchemy import text"],
   "cells": [
-    "work_conn.execute(text(\"DROP TABLE IF EXISTS #ejec_cgr\"))\n# año interpolado como entero (no :param) para que la #tmp sobreviva\nsql_ejec_cgr = f\"\"\"\nSELECT *\nINTO #ejec_cgr\nFROM GOB.dbo.EJECUCION\nWHERE AÑO = {int(Year)}\n\"\"\"\nwork_conn.execute(text(sql_ejec_cgr))\n",
+    "work_conn.execute(text(\"DROP TABLE IF EXISTS #ejec_cgr\"))\n# año interpolado como entero: un bind mataría la #tmp (sp_prepexec)\nsql_ejec_cgr = f\"\"\"\nSELECT *\nINTO #ejec_cgr\nFROM GOB.dbo.EJECUCION\nWHERE AÑO = {int(Year)}\n\"\"\"\nwork_conn.execute(text(sql_ejec_cgr))\n",
     "work_conn.execute(text(\"DROP TABLE IF EXISTS #analit_faltante\"))\nsql_analit_faltante = \"\"\"\nSELECT t1.C_CUENTA, t1.C_ANALITICO, COUNT(*) AS N\nINTO #analit_faltante\nFROM #ejec_cgr t1\nLEFT JOIN GOB.dbo.CLASIF t2 ON t1.C_CUENTA = t2.C_CUENTA\nWHERE t2.C_ANALITICO IS NULL\nGROUP BY t1.C_CUENTA, t1.C_ANALITICO\n\"\"\"\nwork_conn.execute(text(sql_analit_faltante))\nanalit_faltante = pd.read_sql(text(\"SELECT * FROM #analit_faltante\"), work_conn)\n_log(\"analit_faltante\", analit_faltante)\n",
     "# INSERT server-side: el append no baja los datos a pandas\ncols_clasif_prop = \"C_CUENTA, C_ANALITICO, N\"\nsql_append_clasif_prop = f\"\"\"\nINSERT INTO GOB.dbo.CLASIF_PROP ({cols_clasif_prop})\nSELECT {cols_clasif_prop}\nFROM #analit_faltante\n\"\"\"\nres = work_conn.execute(text(sql_append_clasif_prop))\n_log(\"APPEND GOB.dbo.CLASIF_PROP\", res.rowcount)\n"
   ],
@@ -45,7 +45,7 @@ quit;
   "confidence": "high",
   "warnings": [
     "EJEC_CGR y ANALIT_FALTANTE se materializan como #tmp en la conexión de sesión (work_conn): los datos no pasan por pandas salvo la lectura final de control",
-    "Year va interpolado como entero en el SELECT INTO — un bind :param pasa por sp_prepexec y la #tmp no sobrevive al statement",
+    "Year va interpolado como entero, igual que en todo el SQL del proyecto — y en el SELECT INTO además es obligatorio: un bind pasa por sp_prepexec y la #tmp no sobrevive al statement",
     "El INSERT a GOB.CLASIF_PROP acumula: re-ejecutar duplica, igual que el SAS original",
     "El SAS dropeaba EJEC_CGR al final; con la sesión el DROP TABLE IF EXISTS inicial cumple ese rol y hace la celda re-ejecutable"
   ]
@@ -54,10 +54,10 @@ quit;
 
 Nota: con `temp_table_strategy: session_sql` el WORK que nace de la base se
 crea SERVER-SIDE (`SELECT ... INTO #x`) por `work_conn` — nunca un
-`pd.read_sql` para volver a subirlo. En ESE statement los macro params van
-interpolados como literal controlado (`{int(Year)}`, `'{Analista}'`) con su
-comentario: con `:param` pyodbc pasa por sp_prepexec y la `#tmp` muere con el
-scope. Todo SQL que nombra una tabla `#` usa `work_conn` (la define la celda
+`pd.read_sql` para volver a subirlo. Los macro params van interpolados como
+literal controlado (`{int(Year)}`, `'{Analista}'`) en todo el SQL, y en ESE
+statement el comentario lo justifica: con un bind pyodbc pasa por sp_prepexec
+y la `#tmp` muere con el scope. Todo SQL que nombra una tabla `#` usa `work_conn` (la define la celda
 de configuración; no se crea ni se cierra); `engine` queda para el SQL de
 tablas permanentes. El `DROP TABLE IF EXISTS #x` previo al `SELECT INTO` es
 obligatorio y solo vale sobre nombres `#`. El APPEND a una tabla permanente

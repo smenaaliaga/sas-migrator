@@ -473,6 +473,138 @@ def test_temp_table_decision_global_overrides_y_arrastre(ws: Path) -> None:
     assert effective_temp_table_strategy(ws) == "session_sql"
 
 
+def test_b4e_texto_libre_base_global_y_excepciones() -> None:
+    """Q-B4e-2 responde dos cosas con una frase: la base de todos y la
+    excepción por archivo. Enter (vacío) deja el default que la tarjeta mostró."""
+    parse = apply.parse_dataset_file_target
+    aliases = ["TABLAS", "GOBGENER"]
+
+    assert parse("", aliases, "TABLAS") == ("TABLAS", {})
+    assert parse("GOBGENER", aliases, "TABLAS") == ("GOBGENER", {})
+    # La excepción no cambia la base global.
+    assert parse("bd_mdt_511 -> GOBGENER", aliases, "TABLAS") == (
+        "TABLAS", {"BD_MDT_511": "GOBGENER"}
+    )
+    # …y las dos cosas en la misma frase.
+    base, overrides = parse("GOBGENER, bd_mdt_511 -> TABLAS.BD_MDT", aliases, "TABLAS")
+    assert base == "GOBGENER" and overrides == {"BD_MDT_511": "TABLAS.BD_MDT"}
+    # Una base que el .egp nunca nombró vale igual: los datos pudieron migrar
+    # a otra. Dos nombres sueltos sí son ambiguos → el default.
+    assert parse("PYDCNIGOB", aliases, "TABLAS") == ("PYDCNIGOB", {})
+    assert parse("PYDCNIGOB OTRA", aliases, "TABLAS") == ("TABLAS", {})
+
+    # El archivo se puede nombrar con su carpeta (única forma de separar dos
+    # homónimos) y con la extensión, que es como se lee en el código SAS.
+    assert parse("PreSintesis/holding_c -> TABLAS.HOLDING_C_PRE", aliases, "TABLAS") == (
+        "TABLAS", {"PRESINTESIS/HOLDING_C": "TABLAS.HOLDING_C_PRE"}
+    )
+    assert parse(r"data\holding_c.sas7bdat -> GOBGENER", aliases, "TABLAS") == (
+        "TABLAS", {"DATA/HOLDING_C": "GOBGENER"}
+    )
+
+
+def _b4e_state(ws: Path, tmp_path: Path) -> Path:
+    """Copia del workspace con un nodo que cita un `.sas7bdat` por ruta."""
+    import shutil
+
+    state = tmp_path / "state"
+    shutil.copytree(ws / "state", state)
+    (state / "nodes" / "CodeTask-DS.json").write_text(
+        json.dumps({
+            "id": "CodeTask-DS", "label": "Lee el cierre",
+            "code_lines": [
+                "proc sql;",
+                "create table src.cierre as select * from "
+                "'/sasdata/02_PRE/BD_CTSI_CIERRE.sas7bdat';",
+                "quit;",
+            ],
+        }),
+        encoding="utf-8",
+    )
+    return state
+
+
+def test_b4e_resuelve_tablas_las_cataloga_y_las_arrastra(ws: Path, tmp_path: Path) -> None:
+    """B4e → placement_decisions.yaml + catálogo. Sin la entrada en el catálogo
+    del alias, el chequeo estático rechazaría por `unknown_table` la tabla que
+    el propio usuario declaró, y el nodo saldría degradado."""
+    state = _b4e_state(ws, tmp_path)
+
+    def _mejoras() -> list[tuple[InterviewCard, CardAnswers]]:
+        return [
+            (card, _answer(card, {card.questions[0].id: "Rechazar"}))
+            for card in post_analysis.build_improvement_cards(state)
+        ]
+
+    prefijos = [
+        (card, _answer(card, {card.questions[0].id: "Es una base de datos"}))
+        for card in post_analysis.build_placement_resolution_cards(state)
+    ]
+    b4e = post_analysis.build_dataset_files_card(state, confirmed=["SRC"])
+    assert b4e is not None, "el nodo cita un .sas7bdat por ruta"
+    collected = [
+        *prefijos,
+        (b4e, _answer(b4e, {"Q-B4e-1": post_analysis.DATASET_FILE_OPTIONS[0]},
+                      free_text="SRC")),
+        *_mejoras(),
+    ]
+    for card, ans in collected:
+        validate_answers(card, ans)
+    apply.apply_post_analysis(state, collected)
+
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["dataset_file_strategy"] == "db_table"
+    assert decisions["dataset_file_tables"] == [{
+        "path": "/sasdata/02_PRE/BD_CTSI_CIERRE.sas7bdat",
+        "table": "SRC.BD_CTSI_CIERRE",
+        "access": "read",
+        "node_ids": ["CodeTask-DS"],
+    }]
+    # La tabla entró al catálogo de su alias.
+    conns = yaml.safe_load((state / "db_connections.yaml").read_text(encoding="utf-8"))
+    src = next(c for c in conns["connections"] if c["alias"] == "SRC")
+    assert "BD_CTSI_CIERRE" in src["tables"]
+
+    # Un lote posterior sin la tarjeta conserva lo resuelto: reescribir de cero
+    # dejaría los notebooks del lote 1 leyendo de disco un archivo que no está.
+    apply.apply_post_analysis(state, _mejoras())
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert [e["table"] for e in decisions["dataset_file_tables"]] == ["SRC.BD_CTSI_CIERRE"]
+
+    # El usuario se corrige: son archivos. La resolución previa deja de valer,
+    # y el yaml lo dice (no queda una lista que nadie lee).
+    b4e2 = post_analysis.build_dataset_files_card(state, confirmed=["SRC"])
+    apply.apply_post_analysis(state, [
+        (b4e2, _answer(b4e2, {"Q-B4e-1": post_analysis.DATASET_FILE_OPTIONS[1]})),
+        *_mejoras(),
+    ])
+    decisions = yaml.safe_load(
+        (state / "placement_decisions.yaml").read_text(encoding="utf-8")
+    )
+    assert decisions["dataset_file_strategy"] == "file"
+    assert decisions["dataset_file_tables"] == []
+
+
+def test_b4e_renombrar_el_destino_por_archivo(ws: Path, tmp_path: Path) -> None:
+    """El archivo que en la base quedó con otro nombre se dice en la misma
+    frase (`archivo -> BASE.TABLA`) y el yaml guarda el nombre real."""
+    state = _b4e_state(ws, tmp_path)
+    b4e = post_analysis.build_dataset_files_card(state, confirmed=["SRC"])
+    ans = _answer(
+        b4e, {"Q-B4e-1": post_analysis.DATASET_FILE_OPTIONS[0]},
+        free_text="bd_ctsi_cierre -> SRC.CIERRE_2024",
+    )
+    validate_answers(b4e, ans)
+
+    strategy, entries = apply.dataset_file_resolution(state, [(b4e, ans)], ["SRC"])
+    assert strategy == "db_table"
+    assert [e["table"] for e in entries] == ["SRC.CIERRE_2024"]
+
+
 def test_plan_rejection_blocks_gate5(ws: Path) -> None:
     state = ws / "state"
     card = plan_approval.build_plan_card(state)

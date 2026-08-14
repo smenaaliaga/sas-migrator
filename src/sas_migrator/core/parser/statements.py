@@ -17,6 +17,7 @@ IMPORT/EXPORT, data= / out= de PROCs). Casos que el v1 perdía y aquí se cubren
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -197,7 +198,8 @@ class DatasetRef:
     libref: str  # "WORK" si no calificado
     table: str
     raw: str
-    statement_kind: str  # data | set | merge | sql_from | sql_join | sql_create | ...
+    statement_kind: str  # data | set | merge | sql_from | sql_join | sql_create |
+                         # sql_write | sql_delete_from | append_base/data | ...
     macro_dependent: bool = False
 
 
@@ -340,18 +342,37 @@ def _parse_sql_statement(stmt: str, parse: NodeParse) -> None:
         elif ref:
             parse.macro_refs.append(ref.table)
 
+    # El destino de un DELETE FROM matchea TAMBIÉN el "from" de abajo, y quedaba
+    # anotado como lectura. Sigue en `inputs` —el orden entre el nodo que llena
+    # la tabla y el que le borra filas es una dependencia real— pero con su
+    # propio kind: `TABLAS.SIFMI` borrada por el mismo nodo que la crea no es
+    # una tabla que el flujo LEA, y de esa diferencia depende saber si la crea.
+    destinos_delete = {tok for tok, kw in _tok_after("delete from") if kw == "delete"}
+
     for tok, kw in _tok_after("from", "join"):
         if tok.lower() in _SQL_STOPWORDS or tok.startswith("("):
             continue
-        ref = _to_ref(tok, f"sql_{kw}")
+        kind = "sql_delete_from" if kw == "from" and tok in destinos_delete \
+            else f"sql_{kw}"
+        ref = _to_ref(tok, kind)
         if ref and not ref.macro_dependent:
             parse.inputs.append(ref)
         elif ref:
             parse.macro_refs.append(ref.table)
 
 
-def parse_sas_code(code: str) -> NodeParse:
-    """Parsea el código SAS de un nodo y devuelve inputs/outputs/evidencia."""
+def parse_sas_code(
+    code: str, dataset_tables: Mapping[str, str] | None = None
+) -> NodeParse:
+    """Parsea el código SAS de un nodo y devuelve inputs/outputs/evidencia.
+
+    ``dataset_tables`` (``ruta → ALIAS.TABLA``) es la decisión B4e ya resuelta
+    (``core.dataset_files``): un ``.sas7bdat`` citado por ruta que el usuario
+    declaró tabla de la base entra como DatasetRef —igual que cualquier
+    ``TABLAS.X``— en vez de como lectura de archivo. Sin el argumento el
+    comportamiento es el histórico: la ruta es un archivo y el nodo que la toca
+    no puede correr entero en la base.
+    """
     # Los code.sas de un .egp real traen BOM UTF-8; pegado al primer token
     # rompía el head del primer statement (bug cazado por el harness).
     code = code.replace("﻿", "")
@@ -380,7 +401,17 @@ def parse_sas_code(code: str) -> NodeParse:
                 continue
             parse.dataset_files.append(path)
             escribe = head == "data" or bool(_FILE_AS_TARGET.search(stmt))
-            (parse.file_writes if escribe else parse.file_reads).append(path)
+            tabla = (dataset_tables or {}).get(path)
+            if tabla:
+                # Declarado tabla por el usuario: es una referencia a datos como
+                # cualquier otra. La ruta sigue en `dataset_files` (es la
+                # evidencia de dónde salió), pero NO en file_reads/file_writes:
+                # ahí es donde el clasificador lee "esto es un archivo".
+                ref = _to_ref(tabla, "dataset_file")
+                if ref is not None:
+                    (parse.outputs if escribe else parse.inputs).append(ref)
+            else:
+                (parse.file_writes if escribe else parse.file_reads).append(path)
 
         # bloques PROC SQL
         if head == "proc" and len(toks) > 1:

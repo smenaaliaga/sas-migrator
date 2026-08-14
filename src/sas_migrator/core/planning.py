@@ -33,7 +33,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sas_migrator.core import macro_params
+from sas_migrator.core import dataset_files, macro_params
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import load_node, work_inputs
 
@@ -166,6 +166,63 @@ def queries_notebook_nodes(
     return apart
 
 
+# Statement con el que un nodo PRODUCE una tabla desde cero: `CREATE TABLE
+# lib.t AS ...` de PROC SQL y `DATA lib.t;` del DATA step. Un INSERT, un
+# UPDATE o un PROC APPEND escriben sobre algo que ya tiene que existir.
+_KINDS_CREACION = ("sql_create", "data")
+# Un DELETE FROM no lee la tabla: la modifica (ver parser.statements). Sin esta
+# excepción, `CREATE TABLE TABLAS.SIFMI AS …; DELETE FROM TABLAS.SIFMI WHERE …`
+# se leía a sí mismo y la tabla parecía preexistente.
+_KIND_NO_ES_LECTURA = "sql_delete_from"
+
+
+def created_tables(state: Path, targets: list[dict]) -> dict[str, list[str]]:
+    """``node_id → tablas de librería que ESE nodo crea de cero``.
+
+    Una tabla la crea el FLUJO —no es una base que ya exista— cuando el nodo
+    que la produce la escribe con `CREATE TABLE`/`DATA lib.t` y NINGÚN nodo
+    anterior (ni el suyo propio, en otro statement) la leyó. ``TABLAS.SIFMI``
+    de Síntesis_M_CR18 es el caso: se arma del Excel en cada corrida, así que
+    el notebook tiene que CREARLA (`to_sql(if_exists="replace")`) en vez de
+    asumirla y hacerle `DELETE FROM` + append — que revienta la primera vez y
+    deja al revisor creyendo que la tabla es un insumo.
+
+    El orden importa y por eso se resuelve acá, con los targets ya ordenados
+    por notebook y topo_order: la misma tabla puede ser creada en un flujo y
+    ser insumo del siguiente (a `TABLAS.SIFMI` la leen dos notebooks después),
+    y eso NO la vuelve preexistente — la recrea el flujo en cada corrida, que
+    es exactamente lo que hacía el SAS.
+
+    El catálogo de ``db_connections.yaml`` no sirve para decidirlo: se arma con
+    los librefs que el código nombra, así que una tabla que el flujo crea
+    figura ahí igual que una que existe de verdad.
+    """
+    from sas_migrator.core.parser.statements import parse_sas_code
+
+    leidas: set[str] = set()
+    creadas: dict[str, list[str]] = {}
+    for target in targets:
+        nid = str(target.get("node_id") or "")
+        node_doc = load_node(state / "nodes" / f"{nid}.json") or {}
+        parse = parse_sas_code(node_doc.get("code") or "")
+        lee = {
+            f"{r.libref}.{r.table}"
+            for r in parse.inputs
+            if r.statement_kind != _KIND_NO_ES_LECTURA
+        }
+        crea = {
+            f"{r.libref}.{r.table}"
+            for r in parse.outputs
+            if r.statement_kind in _KINDS_CREACION
+            and r.libref not in ("WORK", "&MACRO")
+        }
+        nuevas = sorted(t for t in crea if t not in leidas and t not in lee)
+        if nuevas:
+            creadas[nid] = nuevas
+        leidas |= lee
+    return creadas
+
+
 def build(state: Path) -> dict:
     migration_state = load_artifact(state / "migration_state.json")
     flow_summary = load_artifact(state / "flow_summary.json")
@@ -287,6 +344,8 @@ def build(state: Path) -> dict:
         for o in placement_doc.get("temp_table_overrides", []) or []
         if o.get("node_id") and o.get("strategy")
     }
+    # Decisión B4e ya resuelta: ruta del .sas7bdat → tabla de la base.
+    ds_entries = dataset_files.entries(state)
 
     # ── assemble targets, grouped by in-scope flow ──────────────────────────
     flows = as_list(flow_summary, "flows")
@@ -324,6 +383,18 @@ def build(state: Path) -> dict:
         # nombres declarados comparaban contra un conjunto vacío.
         input_datasets = sorted({str(i) for i in node_doc.get("inputs", [])})
         output_datasets = sorted({str(o) for o in node_doc.get("outputs", [])})
+        # B4e: los `.sas7bdat` citados por ruta que el usuario declaró tablas.
+        # El extractor los vio como archivos (corrió en la fase 1, antes de la
+        # entrevista), así que si no se agregan acá el traductor recibe una
+        # tabla que el plan no declara — y el chequeo de nombres la rechaza.
+        ds_files = [e for e in ds_entries if nid in (e.get("node_ids") or [])]
+        lecturas = [str(e["table"]) for e in ds_files if e.get("access") != "write"]
+        escrituras = [
+            str(e["table"]) for e in ds_files if e.get("access") in ("write", "both")
+        ]
+        input_datasets = sorted({*input_datasets, *lecturas})
+        output_datasets = sorted({*output_datasets, *escrituras})
+        output_tables = sorted({*output_tables, *escrituras})
         # Macro vars del código de ESTE nodo. Antes salían de
         # `analysis_evidence.json`, que es un recorte para leer (top 20
         # variables, 20 nodos de muestra): en un proyecto real `&Year` lo usan
@@ -368,6 +439,13 @@ def build(state: Path) -> dict:
             "file_imports": meta.get("file_imports", []),
             "notes": "",
         }
+        # Solo en los nodos que citan un .sas7bdat por ruta (misma regla
+        # condicional que file_imports: presente en todos cambiaría el header
+        # de TODOS los prompts). Es la traducción de la ruta a su tabla.
+        if ds_files:
+            target["dataset_file_tables"] = [
+                {"path": str(e["path"]), "table": str(e["table"])} for e in ds_files
+            ]
         # Veredicto POR BLOQUE del parser (Fase 2, recalculado tras B4b).
         # Viaja solo cuando el nodo es mixto: en uno homogéneo la strategy ya
         # dice todo, y un plan con segmentos en cada nodo duplicaría el índice.
@@ -436,6 +514,13 @@ def build(state: Path) -> dict:
             targets.append(make_target(
                 nid, meta.get("pfd_id", ""), meta.get("pfd_label", ""), notebook_path
             ))
+
+    # Qué tablas de librería CREA el flujo (no las que ya existían en la base).
+    # Va después de armar los targets porque el veredicto depende del ORDEN:
+    # una tabla es creada si nadie la leyó antes del nodo que la produce.
+    por_id = {t["node_id"]: t for t in targets}
+    for nid, tablas in created_tables(state, targets).items():
+        por_id[nid]["created_tables"] = tablas
 
     assumptions = [
         "Plan generado por build_translation_plan.py; el agente debe revisar strategy/notes y el usuario aprobar.",

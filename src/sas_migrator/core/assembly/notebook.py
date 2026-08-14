@@ -14,13 +14,13 @@ Los chequeos:
 
 - ``ast.parse`` de cada celda (sintaxis);
 - imports resolubles vía ``importlib.util.find_spec`` (sin importar);
-- patrones prohibidos: ``to_parquet``, ``duckdb``, SQL con un VALOR interpolado
-  por f-string (el NOMBRE de tabla sí se permite: el SAS lo arma con macro
-  vars y no es parametrizable; y un ``SELECT ... INTO #tmp`` queda exento —
-  ahí el bind es el bug: sp_prepexec mata la #tmp, y el chequeo espejo
-  rechaza ``:param`` en ese statement), ``{var}`` en un string SQL sin la
-  ``f``, y ``DROP TABLE`` / ``to_sql(if_exists="replace")`` sobre una tabla
-  que no sea temporal (``#tmp``);
+- patrones prohibidos: ``to_parquet``, ``duckdb``, binds ``:param`` en el SQL
+  (el valor va interpolado como literal controlado: pyodbc ejecuta todo
+  statement con binds vía sp_prepexec y ahí una ``#tmp`` no sobrevive),
+  ``{var}`` en un string SQL sin la ``f``, y ``DROP TABLE`` /
+  ``to_sql(if_exists="replace")`` sobre una tabla con DDL que preservar — las
+  temporales (``#tmp``) y las que el propio flujo crea (``created_tables``
+  del plan) sí lo admiten;
 - tablas inventadas: una referencia ``ALIAS.TABLA`` cuyo alias está declarado
   en ``db_connections.yaml`` pero cuya tabla no está en su catálogo;
 - strategy del NodeTranslation debe coincidir con la del target del plan;
@@ -55,7 +55,7 @@ from sas_migrator.core.models.translation import (
     NodeTranslation,
     SasPythonMapping,
 )
-from sas_migrator.core.utils.pysource import parse_generated
+from sas_migrator.core.utils.pysource import parse_generated, strip_comments
 from sas_migrator.core.validation.symbols import bound_names, undefined_in_cells
 
 BASELINE_IMPORTS = ("import pandas as pd", "import numpy as np")
@@ -99,19 +99,18 @@ _SQL_TEMP_TABLE_REF = re.compile(r"(?i)\b(?:from|join|into|update|table|exists)\
 _SQL_STATEMENT = re.compile(
     r"(?is)\b(select\b.*?\bfrom\b|insert\s+into\b|update\b.*?\bset\b|delete\s+from\b)"
 )
-# `SELECT ... INTO #x`: el statement que CREA una temporal de sesión. pyodbc
-# ejecuta todo statement con binds vía sp_prepexec, y una #tmp creada dentro
-# de ese scope muere al salir — la celda corre "bien" y la siguiente revienta
-# con "Invalid object name #x" (pasó en producción: NB-02 de
-# Proc_Salidas_Gob_REV, corregido a mano por el revisor). Ahí los binds están
-# PROHIBIDOS y los macro params van interpolados como literales controlados
-# (`{int(Year)}`, `'{Analista}'`), así que este statement queda EXENTO del
-# chequeo de valores por f-string — y con el chequeo espejo: un bind dentro
-# de un SELECT INTO # es fallo.
-_SELECT_INTO_TEMP = re.compile(r"(?is)\bselect\b.*?\binto\s+#")
 # Bind :nombre en posición de parámetro (el lookbehind descarta 'HH:mm',
 # 'https:' y '::' — ahí el char previo es alfanumérico o ':').
 _BIND_PARAM = re.compile(r"(?<![:\w]):[A-Za-z_]\w*")
+# Literal entre comillas simples dentro de un SQL: se neutraliza antes de
+# buscar binds o placeholders posicionales — lo que va adentro es dato, no
+# sintaxis.
+_QUOTED_SQL_LITERAL = re.compile(r"'[^']*'")
+# Centinelas para aplanar un f-string CONSERVANDO la posición de cada
+# interpolación: el texto que rodea a un `{...}` se lee igual, pero lo que se
+# interpola no se puede juzgar como si fuera literal.
+_PLACEHOLDER = "\x00"
+_NOMBRE_PLACEHOLDER = "\x01"
 
 # Scanner de secretos (hardening Etapa 6): antes era una regla de prompt —
 # ahora es código. Un secreto literal en una celda es fallo de ensamblado.
@@ -126,7 +125,7 @@ _SECRET_PATTERNS = (
 @dataclass
 class NodeAssemblyFailure:
     node_id: str
-    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name | unknown_table | temp_table_wrong_conn | temp_table_forbidden
+    reason: str  # syntax_error | unresolvable_import | import_in_cell | forbidden_pattern | strategy_mismatch | empty_translation | secret_detected | absolute_path | placeholder_stub | bare_except | swallowed_exception | self_assignment | empty_frame_guard | sql_no_op | row_by_row_write | undefined_name | unknown_table | temp_table_wrong_conn | temp_table_forbidden | dataset_file_is_table
     detail: str
     emitted: bool = True  # el nodo igual fue al notebook, marcado como degradado
 
@@ -152,138 +151,35 @@ def _import_root_names(tree: ast.AST) -> set[str]:
     return names
 
 
-# Una interpolación dentro de SQL puede estar en dos posiciones muy distintas, y
-# solo una es inyección:
+# El VALOR de un SQL que va a la base viaja interpolado como literal
+# controlado (`WHERE AÑO = {int(ANIO)}`, `WHERE FUENTE = '{fuente}'`), no como
+# bind `:param`. Es la decisión del proyecto y tiene tres motivos:
 #
-#   FROM TABLAS.BD_R{ANIO}{TRIM}   ← NOMBRE de objeto. Es lo que el SAS obliga
-#                                     cuando la macro var arma el nombre de
-#                                     tabla (`TABLAS.BD_R&ANIO&TRIM`), y ningún
-#                                     driver parametriza identificadores.
-#   WHERE C_SI_SCN = '{sector}'    ← VALOR. Esto es lo que el chequeo existe
-#                                     para prohibir: va como bind param.
+#   1. pyodbc ejecuta TODO statement con binds vía sp_prepexec, y una `#tmp`
+#      creada dentro de ese scope muere al salir — la celda corre "bien" y la
+#      siguiente revienta con "Invalid object name #x" (pasó en producción en
+#      NB-02 de Proc_Salidas_Gob_REV). La regla nació como excepción para el
+#      `SELECT ... INTO #x` y terminó siendo el patrón: dos formas de pasar
+#      parámetros en el mismo notebook era la fuente del bug.
+#   2. El revisor lee el SQL con el valor puesto. Un `:trim` con el dict tres
+#      líneas más abajo obliga a reconstruir a mano qué consulta corrió.
+#   3. Los valores son macro vars del SAS (celda `parameters`), no input
+#      externo: no hay superficie de inyección que un bind estuviera tapando.
 #
-# Prohibir las dos volvía la regla insatisfacible para los nodos con macro var
-# en el nombre de tabla — y el modelo, acorralado, terminó escribiendo un
-# string SIN la `f` (ver `_sql_with_dead_placeholder`), que pasa el chequeo y
-# manda las llaves literales a la base.
-#
-# Tercera posición legítima: una LISTA de columnas — `", ".join(...)` cuando
-# las columnas se conocen recién en runtime (el KEEP/DROP de SAS), o un string
-# constante de identificadores escrito una vez y reusado en cada rama de un
-# UNION ALL (`SELECT {cols_check}, ... UNION ALL SELECT {cols_check}, ...`).
-# Una lista de identificadores no se puede bind-parametrizar, igual que el
-# nombre de una tabla; prohibirla acorraló a un nodo real (5a-Check Analiticos
-# Var_mod) durante 3 intentos. Lleva su propio centinela: posición de nombre,
-# salvo entre comillas — ahí un join de valores sigue siendo inyección.
-_IDENT_CHAR = re.compile(r"[A-Za-z0-9_.]")
-_PLACEHOLDER = "\x00"
-_JOIN_PLACEHOLDER = "\x01"
+# El NOMBRE de un objeto ya iba interpolado por obligación (`TABLAS.BD_R{ANIO}
+# {TRIM}`: ningún driver parametriza identificadores), así que ahora hay UNA
+# sola forma de armar SQL. Lo que sigue prohibido es `{var}` en un string SIN
+# la `f` (ver `_sql_with_dead_placeholder`): las llaves llegan literales a la
+# base.
 
 
-# Lista de identificadores separados por coma ("COL_A, alias.COL_B"): lo único
-# que un string constante puede aportar a una interpolación sin ser un valor.
-# La coma es obligatoria — DOS identificadores como mínimo: un string de uno
-# solo (`sector = "GORE"`) es indistinguible de un valor y sigue prohibido.
-_LISTA_DE_IDENTIFICADORES = re.compile(
-    r"^[A-Za-z_][\w.]*(?:\s*,\s*[A-Za-z_][\w.]*)+$"
-)
+def _sql_con_binds(tree: ast.AST) -> str | None:
+    """Primer bind ``:param`` dentro de un statement SQL, o None.
 
-
-def _es_lista_de_columnas(value: ast.expr, tree: ast.AST | None = None) -> bool:
-    """¿La expresión interpolada es una lista de columnas y no un valor?
-
-    Dos formas, ambas vistas en producción: un ``"...".join(...)`` (columnas
-    calculadas en runtime — el KEEP/DROP de SAS), o un string CONSTANTE que
-    parsea como lista de identificadores (la lista escrita una vez y reusada
-    en cada rama de un UNION ALL). Con ``tree`` se sigue UN nivel de
-    indirección: un ``Name`` cuenta si la misma celda lo asigna desde una de
-    esas dos formas (``cols_sql = ", ".join(...)`` y después
-    ``f"SELECT {cols_sql} ..."``).
-    """
-    if isinstance(value, ast.Constant) and isinstance(value.value, str):
-        return bool(_LISTA_DE_IDENTIFICADORES.match(value.value.strip()))
-    if isinstance(value, ast.Name) and tree is not None:
-        return any(
-            isinstance(sub, ast.Assign)
-            and any(
-                isinstance(t, ast.Name) and t.id == value.id
-                for t in sub.targets
-            )
-            and _es_lista_de_columnas(sub.value)
-            for sub in ast.walk(tree)
-        )
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and value.func.attr == "join"
-        and isinstance(value.func.value, ast.Constant)
-        and isinstance(value.func.value.value, str)
-    )
-
-
-def _interpolates_a_value(flat: str) -> bool:
-    """¿Alguna interpolación de ``flat`` cae en posición de valor?
-
-    Decide el carácter inmediatamente anterior, SIN saltar espacios: un
-    identificador solo continúa a otro carácter de identificador, a un punto o
-    a otra interpolación. Comilla, `=`, `(`, `,` o espacio son posición de
-    valor. Sesga a rechazar — `FROM {schema}.{tabla}` queda prohibido, y está
-    bien: el esquema se escribe literal. La excepción es el centinela de
-    ``join`` (lista de columnas): posición de nombre salvo entre comillas.
-    """
-    for i, ch in enumerate(flat):
-        if ch not in (_PLACEHOLDER, _JOIN_PLACEHOLDER):
-            continue
-        # Dentro de un literal SQL ('...{x}...') es valor aunque el carácter
-        # previo sea alfanumérico — join incluido.
-        if flat.count("'", 0, i) % 2 == 1:
-            return True
-        if ch == _JOIN_PLACEHOLDER:
-            continue
-        if i == 0:
-            return True
-        prev = flat[i - 1]
-        if prev not in (_PLACEHOLDER, _JOIN_PLACEHOLDER) and not _IDENT_CHAR.match(prev):
-            return True
-    return False
-
-
-def _fstring_sql(tree: ast.AST) -> str | None:
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.JoinedStr):
-            continue
-        # Aplanado con centinela: conserva la POSICIÓN de cada interpolación,
-        # que es justo lo que la versión anterior tiraba al concatenar solo las
-        # partes constantes. El join de literal lleva centinela propio.
-        partes: list[str] = []
-        for v in node.values:
-            if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                partes.append(v.value)
-            elif isinstance(v, ast.FormattedValue) and _es_lista_de_columnas(v.value, tree):
-                partes.append(_JOIN_PLACEHOLDER)
-            else:
-                partes.append(_PLACEHOLDER)
-        flat = "".join(partes)
-        if not _SQL_STATEMENT.search(flat):
-            continue
-        # La creación de una #tmp no admite binds (ver _SELECT_INTO_TEMP):
-        # ahí el valor interpolado como literal controlado es EL patrón
-        # correcto, no una inyección — lo vigila _select_into_temp_con_binds.
-        if _SELECT_INTO_TEMP.search(flat):
-            continue
-        if _interpolates_a_value(flat):
-            legible = flat.replace(_PLACEHOLDER, "{…}").replace(_JOIN_PLACEHOLDER, "{…}")
-            return " ".join(legible.split())[:120]
-    return None
-
-
-def _select_into_temp_con_binds(tree: ast.AST) -> str | None:
-    """Bind ``:param`` dentro del statement que crea una ``#tmp``, o None.
-
-    Es el espejo de la exención de ``_fstring_sql``: con binds, pyodbc pasa
-    por sp_prepexec y la ``#tmp`` muere con ese scope — la celda "funciona" y
-    la siguiente muere con "Invalid object name". El valor va interpolado como
-    literal controlado (``{int(Year)}``, ``'{Analista}'``) con su comentario.
+    Espejo de la regla de arriba: el valor va interpolado, así que un bind es
+    el fallo. Se mira el texto del literal (constante o partes constantes de
+    un f-string) SIN los literales entre comillas, para que un `'Total :x'` o
+    un `'12:30'` del propio SQL no cuenten como parámetro.
     """
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -296,12 +192,13 @@ def _select_into_temp_con_binds(tree: ast.AST) -> str | None:
             )
         else:
             continue
-        if not _SELECT_INTO_TEMP.search(flat):
+        if not _SQL_STATEMENT.search(flat):
             continue
-        m = _BIND_PARAM.search(flat)
+        m = _BIND_PARAM.search(_QUOTED_SQL_LITERAL.sub("''", flat))
         if m:
             return m.group(0)
     return None
+
 
 
 # `{var}` en un string SQL que NO es f-string: nadie lo sustituye y las llaves
@@ -337,37 +234,69 @@ _DROP_ANTES_DE_INTERPOLACION = re.compile(r"(?i)\bdrop\s+table\s+(?:if\s+exists\
 _DROP_CON_LLAVES_MUERTAS = re.compile(r"(?i)\bdrop\s+table\s+(?:if\s+exists\s+)?\{")
 
 
-def _literales_iterados(nombre: str, tree: ast.AST) -> list[str] | None:
-    """Literales string que recorre ``for <nombre> in [...]`` dentro de ``tree``.
-
-    Sigue UN nivel de indirección (``tmps = [...]`` y después ``for t in
-    tmps:``). Devuelve None si el iterable no se resuelve a literales.
-    """
-    def _elementos(expr: ast.expr) -> list[str] | None:
-        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)) and all(
-            isinstance(e, ast.Constant) and isinstance(e.value, str)
-            for e in expr.elts
-        ):
-            return [e.value for e in expr.elts]
-        return None
-
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.For)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == nombre
-        ):
-            continue
-        elems = _elementos(node.iter)
-        if elems is None and isinstance(node.iter, ast.Name):
-            for sub in ast.walk(tree):
-                if isinstance(sub, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == node.iter.id
-                    for t in sub.targets
-                ):
-                    elems = _elementos(sub.value)
-        return elems
+def _elementos_iterables(expr: ast.expr, tree: ast.AST) -> list[ast.expr] | None:
+    """Elementos de un iterable literal, siguiendo UN nivel de indirección
+    (``tmps = [...]`` y después ``for t in tmps:``)."""
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return list(expr.elts)
+    if isinstance(expr, ast.Name):
+        for sub in ast.walk(tree):
+            if (
+                isinstance(sub, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == expr.id for t in sub.targets)
+                and isinstance(sub.value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                return list(sub.value.elts)
     return None
+
+
+def _valores_iterados(tree: ast.AST) -> dict[str, list[ast.expr]]:
+    """Nombre de loop → expresiones que recorre.
+
+    Cubre ``for t in [...]`` y el desempaquetado ``for a, b in [(x, y), ...]``,
+    que es como el modelo escribe el append de N temporales con su lista de
+    columnas al lado (``for tmp, cols in [("#a", cols_bd), ("#b", cols_ag)]``).
+    Sin el desempaquetado, esas dos variables eran nombres libres y el APPEND
+    correcto se reportaba como valor interpolado.
+    """
+    fuera: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.For):
+            continue
+        elems = _elementos_iterables(node.iter, tree)
+        if elems is None:
+            continue
+        if isinstance(node.target, ast.Name):
+            fuera.setdefault(node.target.id, []).extend(elems)
+            continue
+        if not isinstance(node.target, (ast.Tuple, ast.List)):
+            continue
+        for k, destino in enumerate(node.target.elts):
+            if not isinstance(destino, ast.Name):
+                continue
+            componentes: list[ast.expr] = []
+            for e in elems:
+                if not isinstance(e, (ast.Tuple, ast.List)) or k >= len(e.elts):
+                    componentes = []  # el iterable no es uniforme: no se prueba nada
+                    break
+                componentes.append(e.elts[k])
+            if componentes:
+                fuera.setdefault(destino.id, []).extend(componentes)
+    return fuera
+
+
+def _literales_iterados(nombre: str, tree: ast.AST) -> list[str] | None:
+    """Literales string que ``nombre`` toma en un ``for`` de ``tree``.
+
+    Devuelve None si el iterable no se resuelve a literales — con varios loops
+    sobre el mismo nombre hacen falta TODOS: el que no se prueba manda.
+    """
+    valores = _valores_iterados(tree).get(nombre)
+    if not valores or not all(
+        isinstance(v, ast.Constant) and isinstance(v.value, str) for v in valores
+    ):
+        return None
+    return [v.value for v in valores]
 
 
 def _drop_interpolado_no_temporal(tree: ast.AST) -> str | None:
@@ -385,7 +314,9 @@ def _drop_interpolado_no_temporal(tree: ast.AST) -> str | None:
             continue
         if not isinstance(node, ast.JoinedStr):
             continue
-        for parte, siguiente in zip(node.values, node.values[1:]):
+        # Pares (parte, la que sigue): el desfase de uno es a propósito, así
+        # que las listas tienen largos distintos y `strict` sería un error.
+        for parte, siguiente in zip(node.values, node.values[1:], strict=False):
             if not (
                 isinstance(parte, ast.Constant)
                 and isinstance(parte.value, str)
@@ -411,11 +342,24 @@ def _drop_interpolado_no_temporal(tree: ast.AST) -> str | None:
     return None
 
 
-# Estilo canónico de parámetros SQL: binds con NOMBRE (`text()` + `:param`).
-# Reglas y few-shots enseñaban dos estilos a la vez (`?` posicional vía
-# exec_driver_sql y `:nombre` vía text()) y el modelo los cruzaba: `text()`
-# con `?` parsea, pasa todos los chequeos y revienta recién contra la base.
-_QUOTED_SQL_LITERAL = re.compile(r"'[^']*'")
+# El `?` posicional del driver es la otra forma de parametrizar que el modelo
+# escribía de memoria (vía `exec_driver_sql`): parsea, pasa todos los chequeos
+# y revienta recién contra la base. Con los valores interpolados no queda
+# ningún placeholder legítimo en el SQL del proyecto.
+
+
+_NOMBRE_DROPEADO = re.compile(r"\s*(?:if\s+exists\s+)?([A-Za-z_][\w.\[\]]*)")
+
+
+def _tabla_dropeada(code: str, pos: int) -> str:
+    """Nombre pelado y en MAYÚSCULAS del objeto de un ``DROP TABLE``.
+
+    ``pos`` es el final del match de ``_DROP_TABLE``. Devuelve ``""`` si lo que
+    sigue no es un identificador (nombre interpolado: lo juzga
+    ``_drop_interpolado_no_temporal``).
+    """
+    m = _NOMBRE_DROPEADO.match(code, pos)
+    return m.group(1).split(".")[-1].strip("[]").upper() if m else ""
 
 
 def _sql_positional_placeholder(tree: ast.AST) -> str | None:
@@ -446,6 +390,40 @@ def _exec_driver_sql_call(tree: ast.AST) -> bool:
     )
 
 
+# Un solo camino para el SQL parametrizado: los binds van al `execute` de una
+# conexión que la celda abre. `pd.read_sql(..., params=...)` toma OTRA conexión
+# del pool —la lectura deja de compartir sesión con el SQL de alrededor, el
+# mismo agujero por el que una `#tmp` creada con `engine` no sobrevive— y deja
+# dos formas de ejecutar lo mismo en el notebook. La lectura SIN parámetros
+# sigue siendo `pd.read_sql(text(sql), engine)`: ahí no hay binds que ubicar.
+_READ_SQL_FUNCS = ("read_sql", "read_sql_query")
+
+
+def _read_sql_con_params(tree: ast.AST) -> str | None:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        nombre = (
+            node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else node.func.id
+            if isinstance(node.func, ast.Name)
+            else ""
+        )
+        if nombre not in _READ_SQL_FUNCS:
+            continue
+        for kw in node.keywords:
+            if kw.arg == "params":
+                claves = [
+                    k.value
+                    for k in getattr(kw.value, "keys", [])
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                ]
+                return f"{nombre}(..., params={{{', '.join(claves)}}})" if claves \
+                    else f"{nombre}(..., params=...)"
+    return None
+
+
 # Rutas absolutas literales (hardening): el SAS original vive lleno de rutas
 # de otro mundo (servidores SAS, unidades de red); el estándar de traducción
 # es ruta RELATIVA al workspace + warning. Se detecta sobre los strings del
@@ -457,15 +435,17 @@ _ABS_PATH_PATTERNS = (
 )
 
 
+def _es_ruta_absoluta(text: str) -> bool:
+    if "://" in text:  # URLs y connection strings no son rutas de disco
+        return False
+    return any(p.match(text) for p in _ABS_PATH_PATTERNS)
+
+
 def _absolute_path_literal(tree: ast.AST) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            text = node.value
-            if "://" in text:  # URLs y connection strings no son rutas de disco
-                continue
-            for pattern in _ABS_PATH_PATTERNS:
-                if pattern.match(text):
-                    return text
+            if _es_ruta_absoluta(node.value):
+                return node.value
     return None
 
 
@@ -499,29 +479,6 @@ def _placeholder_comment(src: str) -> str | None:
         if tok.type == tokenize.COMMENT and _PLACEHOLDER_WORDS.search(tok.string):
             return tok.string.strip()[:100]
     return None
-
-
-def _strip_comments(src: str) -> str:
-    """El fuente sin comentarios, para los chequeos de substring.
-
-    Un comentario que dice "no usar drop table" no es un DROP TABLE. Si el
-    fuente no tokeniza (celda con syntax error — ya reportada aparte), se
-    devuelve tal cual: mejor un falso positivo que un falso negativo.
-    """
-    import io
-    import tokenize
-
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(src).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError):
-        return src
-    lines = src.splitlines(keepends=True)
-    for tok in tokens:
-        if tok.type == tokenize.COMMENT:  # un comentario nunca abarca 2 líneas
-            row, scol = tok.start[0] - 1, tok.start[1]
-            line = lines[row]
-            lines[row] = line[:scol] + line[tok.end[1]:]
-    return "".join(lines)
 
 
 def _is_empty_frame_call(node: ast.AST) -> bool:
@@ -624,6 +581,76 @@ def _swallowed_exception(tree: ast.AST) -> int | None:
     return None
 
 
+def hoist_cell_imports(nt: NodeTranslation) -> NodeTranslation:
+    """Mueve al campo ``imports`` los ``import`` de nivel módulo de las celdas.
+
+    El contrato dice que los imports van en ``imports`` y el chequeo
+    ``import_in_cell`` lo hace cumplir. El problema no era la regla sino su
+    precio: en Síntesis_M_CR18 el intento que cubría el 98% de S2_06_Bonos
+    (194 celdas) se descartó entero por UN ``from pathlib import Path`` en la
+    celda 193, y el reintento —que re-emite el nodo completo— volvió con el 24%.
+    La regla se cumple igual moviendo la línea, que es lo mismo que hace el
+    ensamblador con las que sí vienen declaradas.
+
+    Solo statements de nivel módulo cuyas líneas no comparte ningún otro
+    statement (``import os; x = 1`` se queda donde está: borrar la línea se
+    llevaría el ``x``). Los imports relativos tampoco suben — en un notebook no
+    resuelven, y ``unresolvable_import`` es el chequeo que tiene que verlos.
+
+    Devuelve el mismo objeto si no había nada que mover.
+    """
+    nuevas: list[str] = []
+    subidos: list[str] = []
+    imports = list(nt.imports)
+    for cell in nt.cells:
+        try:
+            tree = parse_generated(cell)
+        except SyntaxError:
+            nuevas.append(cell)
+            continue
+
+        def _rango(node: ast.stmt) -> set[int]:
+            return set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+
+        candidatos = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            and not (isinstance(node, ast.ImportFrom) and node.level)
+        ]
+        ocupadas: set[int] = set()
+        for node in tree.body:
+            if node not in candidatos:
+                ocupadas |= _rango(node)
+        drop: set[int] = set()
+        lineas: list[str] = []
+        for node in candidatos:
+            rango = _rango(node)
+            if rango & ocupadas:
+                continue  # comparte línea con código: se queda y lo reporta el chequeo
+            drop |= rango
+            lineas.append(ast.unparse(node))
+        if not drop:
+            nuevas.append(cell)
+            continue
+        subidos.extend(lineas)
+        imports.extend(l for l in lineas if l not in imports)
+        nuevas.append(
+            "\n".join(
+                l for i, l in enumerate(cell.splitlines(), 1) if i not in drop
+            )
+        )
+    if not subidos:
+        return nt
+    aviso = (
+        "autofix: imports movidos de la celda al encabezado del notebook: "
+        + ", ".join(f"'{l}'" for l in dict.fromkeys(subidos))
+    )
+    return nt.model_copy(
+        update={"cells": nuevas, "imports": imports, "warnings": [*nt.warnings, aviso]}
+    )
+
+
 def strip_self_assignments(nt: NodeTranslation) -> NodeTranslation:
     """Elimina líneas ``X = X`` de nivel módulo antes del chequeo estático.
 
@@ -667,6 +694,144 @@ def strip_self_assignments(nt: NodeTranslation) -> NodeTranslation:
         + ", ".join(f"'{r}'" for r in removed)
     )
     return nt.model_copy(update={"cells": new_cells, "warnings": [*nt.warnings, aviso]})
+
+
+# Raíz del árbol de datos del workspace. Es la convención ÚNICA del proyecto:
+# la declara el prompt de traducción y la aplica este autofix, así el notebook
+# no termina con `Path("data")` en un nodo y `Path("datos")` en el de al lado.
+DATA_ROOT_DEFAULT = "data"
+
+_DRIVE = re.compile(r"[A-Za-z]:")
+
+
+def _quoted(segment: str) -> str:
+    return '"' + segment.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ruta_relativa_expr(text: str, data_root: str) -> str:
+    """``/samba/…/INFO_AUX/x.xlsx`` → ``Path("data") / "INFO_AUX" / "x.xlsx"``.
+
+    Se conserva la carpeta contenedora y no el árbol entero: ``INFO_AUX`` o
+    ``CONTROLES`` dicen algo de qué es el archivo y desambiguan dos homónimos,
+    mientras que ``/samba/BCCH/GEM_DCNI/02_CNSI/…`` es la topología del
+    servidor SAS, que no se replica en el workspace. La ruta original no se
+    pierde: viaja en ``warnings``.
+    """
+    partes = [p for p in re.split(r"[\\/]+", text.strip()) if p not in ("", ".", "..")]
+    if partes and _DRIVE.fullmatch(partes[0]):
+        partes = partes[1:]  # la unidad de Windows no es una carpeta
+    if not partes:
+        return ""
+    segmentos = [data_root]
+    if len(partes) >= 2 and partes[-2] != data_root:
+        segmentos.append(partes[-2])
+    segmentos.append(partes[-1])
+    return " / ".join(
+        [f"Path({_quoted(segmentos[0])})", *(_quoted(s) for s in segmentos[1:])]
+    )
+
+
+def _rewrite_abs_paths(src: str, data_root: str) -> tuple[str, list[tuple[str, str]]]:
+    """Devuelve ``(celda reescrita, [(ruta original, expresión nueva)])``.
+
+    Sustitución TEXTUAL sobre las posiciones del AST, no ``ast.unparse`` del
+    árbol completo: la celda conserva sus comentarios y su formato — que en
+    este proyecto llevan el comentario del SAS y la regla de negocio.
+    """
+    try:
+        tree = parse_generated(src)
+    except SyntaxError:
+        return src, []
+    # Dentro de una f-string el literal es un TROZO del string, no el string:
+    # reemplazarlo por un `Path(...)` produciría basura. No se les registra
+    # padre, y sin padre aprobado no se tocan.
+    padres: dict[int, ast.AST] = {}
+    for padre in ast.walk(tree):
+        if isinstance(padre, ast.JoinedStr):
+            continue
+        for hijo in ast.iter_child_nodes(padre):
+            padres[id(hijo)] = padre
+
+    objetivos: list[tuple[ast.Constant, str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        if not _es_ruta_absoluta(node.value):
+            continue
+        padre = padres.get(id(node))
+        # Solo donde cambiar el str por un Path es seguro: argumento de llamada
+        # (`pd.read_excel("/abs/x.xlsx")`) y valor de una asignación simple
+        # (`ruta = "/abs/x.xlsx"`). En una concatenación (`"/abs/" + nombre`)
+        # un Path revienta la expresión: ahí no se toca y lo rechaza el
+        # chequeo, que manda el nodo al reintento con el motivo exacto.
+        if not isinstance(padre, (ast.Call, ast.keyword, ast.Assign)):
+            continue
+        if isinstance(padre, ast.Assign) and padre.value is not node:
+            continue
+        if isinstance(padre, ast.Call) and node not in padre.args:
+            continue
+        expr = _ruta_relativa_expr(node.value, data_root)
+        if expr:
+            objetivos.append((node, expr))
+    if not objetivos:
+        return src, []
+
+    lineas = src.splitlines(keepends=True)
+    cambios: list[tuple[str, str]] = []
+    # De atrás hacia adelante: reescribir una posición no invalida las que
+    # quedan por delante (empiezan antes en el mismo texto).
+    for node, expr in sorted(
+        objetivos, key=lambda t: (t[0].lineno, t[0].col_offset), reverse=True
+    ):
+        primera, ultima = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+        if not (0 <= primera <= ultima < len(lineas)):
+            continue
+        # col_offset del AST cuenta BYTES utf-8, no caracteres: una tilde en un
+        # comentario de la misma línea corre el índice.
+        cabeza = lineas[primera].encode()[: node.col_offset].decode()
+        cola = lineas[ultima].encode()[node.end_col_offset :].decode()
+        lineas[primera : ultima + 1] = [cabeza + expr + cola]
+        cambios.append((node.value, expr))
+    return "".join(lineas), cambios
+
+
+def relativize_absolute_paths(
+    nt: NodeTranslation, data_root: str = DATA_ROOT_DEFAULT
+) -> NodeTranslation:
+    """Reescribe rutas absolutas literales a rutas relativas con ``pathlib``.
+
+    La regla existe desde siempre —está en el prompt y la hace cumplir el
+    chequeo ``absolute_path``—, pero el precio de romperla era un nodo entero:
+    en Síntesis_M_CR18, S1_b agotó sus 3 intentos rebotando entre
+    ``absolute_path`` (t1, t3) e ``incomplete_translation`` (t2). Cada rechazo
+    re-emite un nodo de 19 tablas, y arreglar un extremo rompía el otro. La
+    reescritura es mecánica y no necesita al modelo: se hace acá y el intento
+    se aprovecha.
+
+    De paso unifica la convención. Los dos nodos del lote que SÍ pasaron el
+    gate la inventaron cada uno por su lado (``Path("data") / "CONTROLES"`` y
+    ``Path("datos")``), porque el prompt pedía "ruta relativa" sin decir cuál:
+    dos árboles de datos distintos en el mismo notebook.
+
+    Devuelve el mismo objeto si no había ninguna ruta absoluta reescribible.
+    """
+    nuevas: list[str] = []
+    cambios: list[tuple[str, str]] = []
+    for cell in nt.cells:
+        reescrita, hechos = _rewrite_abs_paths(cell, data_root)
+        nuevas.append(reescrita)
+        cambios.extend(hechos)
+    if not cambios:
+        return nt
+    aviso = "autofix: rutas absolutas reescritas a relativas al workspace: " + ", ".join(
+        f"'{orig}' → {expr}" for orig, expr in dict(cambios).items()
+    )
+    imports = list(nt.imports)
+    if "from pathlib import Path" not in imports:
+        imports.append("from pathlib import Path")
+    return nt.model_copy(
+        update={"cells": nuevas, "imports": imports, "warnings": [*nt.warnings, aviso]}
+    )
 
 
 def _self_assignment(tree: ast.AST) -> str | None:
@@ -727,22 +892,27 @@ def _row_by_row_write(tree: ast.AST) -> str | None:
     return None
 
 
-def _replace_write(tree: ast.AST) -> str | None:
-    """Tabla de un ``to_sql(..., if_exists="replace")`` que NO es temporal.
+def _replace_write(tree: ast.AST, creadas: set[str] = frozenset()) -> str | None:
+    """Tabla de un ``to_sql(..., if_exists="replace")`` que no lo tiene permitido.
 
     ``replace`` es DROP + CREATE: se lleva índices, permisos y tipos de una
     tabla de negocio, y el reemplazo estilo SAS se replica con ``DELETE FROM``
-    sin WHERE + append. Sobre una tabla TEMPORAL del server (``#tmp`` local,
-    ``##tmp`` global en SQL Server) no hay DDL que preservar: muere con la
-    sesión y es la única forma de materializar un ``WORK.X`` para que el
-    DELETE/JOIN corra del lado de la base — justo lo que promete
-    ``translation.default_target: sql``, donde WORK es un schema temporal del
-    server y no memoria del proceso.
+    sin WHERE + append. Hay dos excepciones, y las dos son tablas sin DDL
+    previo que preservar:
 
-    Sin esta excepción el nodo quedaba sin salida legal: ``4b-Clasif
-    Analiticos Predef_mod`` gastó sus 3 intentos contra esta regla traduciendo
-    un ``DELETE ... WHERE EXISTS`` correlacionado por 5 columnas contra un
-    dataset WORK, cuya única alternativa era un round-trip por fila.
+    - una tabla TEMPORAL del server (``#tmp`` local, ``##tmp`` global): muere
+      con la sesión y es la única forma de materializar un ``WORK.X`` para que
+      el DELETE/JOIN corra del lado de la base — justo lo que promete
+      ``translation.default_target: sql``, donde WORK es un schema temporal del
+      server y no memoria del proceso. Sin esta excepción el nodo quedaba sin
+      salida legal: ``4b-Clasif Analiticos Predef_mod`` gastó sus 3 intentos
+      contra esta regla traduciendo un ``DELETE ... WHERE EXISTS`` correlacionado
+      por 5 columnas contra un dataset WORK, cuya única alternativa era un
+      round-trip por fila;
+    - una tabla que el propio flujo CREA (``creadas``, del plan): el SAS la
+      arma con ``CREATE TABLE lib.t AS`` en cada corrida y no es un insumo que
+      exista en la base. Ahí ``DELETE FROM`` no tiene qué vaciar y revienta la
+      primera vez.
 
     El chequeo es por AST y no por substring: ``if_exists="replace"`` en un
     string de ayuda o en un nombre de variable no es una escritura.
@@ -765,6 +935,8 @@ def _replace_write(tree: ast.AST) -> str | None:
         if isinstance(nombre, ast.Constant) and isinstance(nombre.value, str):
             if nombre.value.startswith("#"):
                 continue  # tabla temporal del server: no hay DDL que destruir
+            if nombre.value.split(".")[-1].upper() in creadas:
+                continue  # la crea el flujo: tampoco hay DDL previo
             return nombre.value
         return "<nombre no literal>"
     return None
@@ -883,8 +1055,17 @@ def _unknown_table_refs(tree: ast.AST, catalog: dict[str, set[str]]) -> list[str
             tablas = catalog.get(m.group(1).upper())
             if not tablas:
                 continue
-            if flat[m.end():m.end() + 1] == _PLACEHOLDER:
-                continue  # nombre armado con una macro var: no es validable
+            # Nombre armado con una macro var: no es validable. Dos formas —
+            # el centinela pegado al match (`BD_R{ANIO}`), y el centinela como
+            # componente entero (`TABLAS.dbo.{tabla}`), donde el regex se
+            # repliega al match de DOS partes y deja el punto en el medio:
+            # sin esta segunda rama el esquema se reportaba como tabla
+            # fantasma ('TABLAS.dbo' en S2_01 de Síntesis_M_CR18).
+            resto = flat[m.end():]
+            if resto[:1] in (_PLACEHOLDER, _NOMBRE_PLACEHOLDER):
+                continue
+            if resto[:1] == "." and resto[1:2] in (_PLACEHOLDER, _NOMBRE_PLACEHOLDER):
+                continue
             if m.group(3).upper() in tablas:
                 continue
             if m.group(0) not in malas:
@@ -936,6 +1117,36 @@ def _shadowed_parameters(cells: list[str], macro_params: Iterable[str]) -> list[
     return pisados
 
 
+def _dataset_file_read(tree: ast.AST) -> str | None:
+    """Lectura de disco de un ``.sas7bdat`` — la ruta ya es una tabla.
+
+    Dos formas, las dos vistas en traducciones reales: la llamada
+    (``pyreadstat.read_sas7bdat(...)``, ``pd.read_sas(...)``) y el literal con
+    la ruta relativizada (``Path("data") / "02_PRE_SINTESIS" /
+    "BD_CTSI_CIERRE.sas7bdat"``). Se busca cualquiera de las dos: el nodo que
+    arma la ruta pero lee con otra función igual depende de un archivo que en
+    este proyecto no existe.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            nombre = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else node.func.id
+                if isinstance(node.func, ast.Name)
+                else ""
+            )
+            if nombre in ("read_sas", "read_sas7bdat", "read_file"):
+                return f"{nombre}(...)"
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value.lower().endswith((".sas7bdat", ".sas7bvew", ".xpt"))
+        ):
+            return node.value
+    return None
+
+
 def check_node_translation_all(
     nt: NodeTranslation,
     allowed_imports: Iterable[str] | None = None,
@@ -943,6 +1154,8 @@ def check_node_translation_all(
     known_tables: dict[str, set[str]] | None = None,
     *,
     temp_table_strategy: str | None = None,
+    dataset_file_tables: Iterable[dict] | None = None,
+    created_tables: Iterable[str] | None = None,
 ) -> list[NodeAssemblyFailure]:
     """TODAS las fallas estáticas del nodo (deduplicadas), no solo la primera.
 
@@ -960,9 +1173,27 @@ def check_node_translation_all(
     ``temp_table_strategy``: la del nodo según el plan (decisión
     B4d:temp-tables, override por nodo ya resuelto). ``None`` = sin decisión
     (callers legados, stubs): los chequeos de temporales no corren.
+
+    ``dataset_file_tables``: los ``.sas7bdat`` que el nodo cita por ruta y que
+    la decisión B4e declaró tablas de la base. Vacío = no hay ninguno
+    declarado y leer un archivo es legítimo.
+
+    ``created_tables``: las tablas de librería que ESTE nodo crea de cero
+    (``core.planning.created_tables``: nadie las leyó antes). Sobre ellas el
+    reemplazo SÍ es DROP + CREATE —``if_exists="replace"``, ``SELECT ... INTO``
+    tras un ``DROP TABLE IF EXISTS``— porque no hay DDL previo que preservar y
+    el ``DELETE FROM`` de la regla general revienta la primera corrida.
     """
     allowed = frozenset(allowed_imports) if allowed_imports is not None \
         else DEFAULT_ALLOWED_IMPORTS
+    # Se comparan por nombre pelado y en mayúsculas: el plan las declara
+    # calificadas (``TABLAS.SIFMI``) y el código las nombra como las escribe
+    # SQLAlchemy (``to_sql("SIFMI", schema="dbo")``, ``TABLAS.dbo.SIFMI``).
+    creadas = {
+        parte.upper()
+        for t in (created_tables or [])
+        for parte in (str(t), str(t).split(".")[-1])
+    }
     if not any(cell.strip() for cell in nt.cells):
         return [NodeAssemblyFailure(nt.node_id, "empty_translation", "sin celdas de código")]
 
@@ -987,20 +1218,24 @@ def check_node_translation_all(
         # Substrings prohibidos sobre el fuente SIN comentarios (un comentario
         # que menciona drop table no es un DROP TABLE). Los secretos, sobre el
         # fuente CRUDO: una credencial en un comentario sigue siendo un leak.
-        code_only = _strip_comments(src).lower()
+        code_only = strip_comments(src).lower()
         for token in FORBIDDEN_SUBSTRINGS:
             if token in code_only:
                 add("forbidden_pattern", f"patrón prohibido '{token}'")
-        if _DROP_TABLE.search(code_only):
+        for m in _DROP_TABLE.finditer(code_only):
+            if _tabla_dropeada(code_only, m.end()) in creadas:
+                continue  # tabla que el flujo crea: no hay DDL previo que destruir
             add(
                 "forbidden_pattern",
                 "DROP TABLE destruye DDL (permisos, índices) — el reemplazo "
-                "estilo SAS es DELETE FROM sin WHERE + append. La única "
-                "excepción es una tabla TEMPORAL del server, con el # LITERAL "
-                "en el SQL (DROP TABLE IF EXISTS #x antes del SELECT INTO #x, "
-                "que hace re-ejecutable la celda); para varios temporales vale "
-                "un loop sobre literales #: for t in [\"#a\", \"#b\"]: "
-                "...execute(text(f\"DROP TABLE IF EXISTS {t}\"))",
+                "estilo SAS es DELETE FROM sin WHERE + append. Las excepciones "
+                "son una tabla TEMPORAL del server, con el # LITERAL en el SQL "
+                "(DROP TABLE IF EXISTS #x antes del SELECT INTO #x, que hace "
+                "re-ejecutable la celda; para varios vale un loop sobre "
+                "literales #: for t in [\"#a\", \"#b\"]: "
+                "...execute(text(f\"DROP TABLE IF EXISTS {t}\"))), y una tabla "
+                "que ESTE nodo crea de cero — el plan las declara en "
+                "created_tables",
             )
         for pattern in _SECRET_PATTERNS:
             m = pattern.search(src)
@@ -1053,29 +1288,19 @@ def check_node_translation_all(
     escape_row_loop = any(_ESCAPE_ROW_LOOP.search(c) for c in nt.cells)
     roots: set[str] = set()
     for tree in trees:
-        sql = _fstring_sql(tree)
-        if sql is not None:
-            add(
-                "forbidden_pattern",
-                f"SQL con un VALOR interpolado por f-string: {sql} — el valor va "
-                "como bind param (`text(\"... WHERE x = :x\")` + `params={'x': x}`). "
-                "Interpolar el NOMBRE de una tabla sí está permitido "
-                "(`f\"... FROM TABLAS.BD_R{ANIO}{TRIM}\"`): el SAS lo arma con la "
-                "macro var y ningún driver parametriza identificadores",
-            )
-        bind = _select_into_temp_con_binds(tree)
+        bind = _sql_con_binds(tree)
         if bind is not None:
             add(
                 "forbidden_pattern",
-                f"bind '{bind}' dentro de un SELECT ... INTO #tmp: pyodbc ejecuta "
-                "el statement con binds vía sp_prepexec y la #tmp muere con ese "
-                "scope — la celda siguiente revienta con 'Invalid object name'. "
-                "En el statement que CREA la #tmp el valor va interpolado como "
-                "literal controlado (f-string con `{int(Year)}` para números, "
-                "`'{Analista}'` para macro params string) más el comentario "
-                "`# interpolado como literal (no :param) para que la #tmp "
-                "sobreviva`. Los statements que solo LEEN o modifican una #tmp "
-                "ya creada siguen usando binds",
+                f"bind '{bind}' en el SQL: el valor va INTERPOLADO en el string "
+                "como literal controlado (`{int(ANIO)}` para números, "
+                "`'{fuente}'` para strings) y el statement se ejecuta con "
+                "`conn.execute(text(sql))` — sin dict de parámetros. pyodbc "
+                "ejecuta todo statement con binds vía sp_prepexec: una #tmp "
+                "creada así muere con ese scope y la celda siguiente revienta "
+                "con 'Invalid object name'. Es UNA sola forma de armar SQL en "
+                "todo el proyecto, y deja la consulta legible con su valor "
+                "puesto para el revisor",
             )
         sql = _sql_with_dead_placeholder(tree)
         if sql is not None:
@@ -1121,16 +1346,27 @@ def check_node_translation_all(
         if sql is not None:
             add(
                 "sql_paramstyle",
-                f"placeholder posicional '?' en el SQL: {sql} — los parámetros "
-                "van con NOMBRE: text(\"... WHERE x = :x\") + params={'x': x}. "
-                "Mezclar estilos ('?' con text()) revienta recién contra la base",
+                f"placeholder posicional '?' en el SQL: {sql} — el valor va "
+                'INTERPOLADO en el string: f"... WHERE x = {int(x)}" y '
+                "conn.execute(text(sql)), sin parámetros del driver",
             )
         if _exec_driver_sql_call(tree):
             add(
                 "sql_paramstyle",
                 "exec_driver_sql fuerza placeholders posicionales del driver — "
-                "el estándar del proyecto es conn.execute(text(sql), params) "
-                "con binds :nombre",
+                "el estándar del proyecto es conn.execute(text(sql)) con el "
+                "valor interpolado en el string",
+            )
+        lectura = _read_sql_con_params(tree)
+        if lectura is not None:
+            add(
+                "sql_paramstyle",
+                f"{lectura}: no hay `params=` que pasar — el valor va "
+                "interpolado en el SQL y la lectura parametrizada corre por el "
+                "execute de una conexión que la celda abre: with "
+                "engine.connect() as conn: res = conn.execute(text(sql)); df = "
+                "pd.DataFrame(res.fetchall(), columns=list(res.keys())). Sin "
+                "parámetros, pd.read_sql(text(sql), engine) sigue estando bien",
             )
         lineno = _swallowed_exception(tree)
         if lineno is not None:
@@ -1140,18 +1376,32 @@ def check_node_translation_all(
                 "fallo real se vuelve un dato faltante silencioso. Re-lanzar, "
                 "capturar la excepción esperada con manejo real, o dejar propagar",
             )
-        tabla = _replace_write(tree)
+        tabla = _replace_write(tree, creadas)
         if tabla is not None:
             add(
                 "forbidden_pattern",
                 f"to_sql('{tabla}', if_exists='replace') destruye DDL (índices, "
-                "permisos, tipos) — el reemplazo estilo SAS es DELETE FROM sin "
-                "WHERE + append. Si lo que necesitás es materializar un dataset "
-                "WORK en la base para que un DELETE/JOIN corra del lado del "
-                "server, va a una tabla TEMPORAL: nombre con '#' "
-                "(to_sql('#tmp_x', work_conn, ...)), que sí admite replace y "
-                "muere con la sesión",
+                "permisos, tipos) de una tabla que ya existe — el reemplazo "
+                "estilo SAS es DELETE FROM sin WHERE + append. Sí admiten "
+                "replace las tablas sin DDL previo: una TEMPORAL del server "
+                "(nombre con '#': to_sql('#tmp_x', work_conn, ...), que muere "
+                "con la sesión) y una que ESTE nodo crea de cero, si el plan la "
+                "declara en created_tables",
             )
+        if dataset_file_tables:
+            lectura = _dataset_file_read(tree)
+            if lectura is not None:
+                destinos = ", ".join(
+                    str(d.get("table")) for d in dataset_file_tables if d.get("table")
+                )
+                add(
+                    "dataset_file_is_table",
+                    f"el nodo lee un dataset SAS de disco ({lectura}) y el plan "
+                    f"dice que esas rutas YA SON TABLAS de la base ({destinos}) "
+                    "— decisión del usuario en la entrevista B4e. No hay archivo "
+                    "que leer: la ruta se reemplaza por la tabla y el bloque "
+                    "corre contra la base",
+                )
         if temp_table_strategy == "dataframe":
             uso = _temp_table_usage(tree)
             if uso is not None:
@@ -1221,6 +1471,8 @@ def check_node_translation(
     known_tables: dict[str, set[str]] | None = None,
     *,
     temp_table_strategy: str | None = None,
+    dataset_file_tables: Iterable[dict] | None = None,
+    created_tables: Iterable[str] | None = None,
 ) -> NodeAssemblyFailure | None:
     """Primer fallo estático del nodo, o None si es ensamblable.
 
@@ -1230,6 +1482,8 @@ def check_node_translation(
     failures = check_node_translation_all(
         nt, allowed_imports, macro_params, known_tables,
         temp_table_strategy=temp_table_strategy,
+        dataset_file_tables=dataset_file_tables,
+        created_tables=created_tables,
     )
     return failures[0] if failures else None
 
@@ -1468,6 +1722,66 @@ def _strip_log_calls(nt: NodeTranslation) -> NodeTranslation:
     if not changed or not cells:
         return nt  # sin _log, o el nodo era puro _log: que lo diga el chequeo
     return nt.model_copy(update={"cells": cells})
+
+
+def declare_used_imports(
+    nt: NodeTranslation, allowed: Iterable[str] | None = None
+) -> NodeTranslation:
+    """Declara en ``imports`` los módulos PERMITIDOS que las celdas ya usan.
+
+    El tic: el modelo escribe ``pyreadstat.read_sas7bdat(...)`` —código
+    correcto, librería aprobada— y se olvida de poner ``import pyreadstat`` en
+    el campo ``imports``. El nodo pasa el chequeo local (que no mira nombres
+    libres) y muere recién en el ensamblado por ``undefined_name``, una etapa
+    que NO reintenta: 4 de los 7 bloqueos del lote 1 de Síntesis_M_CR18 eran
+    esto, con ``attempts: 0``. Reintentar la traducción entera por una línea
+    que se deduce del AST es la misma plata tirada que curaba
+    ``strip_self_assignments``.
+
+    Conservador por diseño: solo módulos de la allowlist (los que el usuario
+    aprobó en ``translation.allowed_imports`` más los SDK de
+    ``api_connections.yaml``), solo si el nombre se usa como raíz de un
+    atributo (``mod.algo``) y ninguna celda ni import previo lo define. Un
+    nombre libre que no es módulo permitido sigue cayendo en
+    ``undefined_name``, que es lo que ese chequeo existe para ver.
+    """
+    permitidos = frozenset(allowed) if allowed is not None else DEFAULT_ALLOWED_IMPORTS
+    if not permitidos:
+        return nt
+    ya = _names_bound_by_imports(list(nt.imports))
+    usados: list[str] = []
+    for cell in nt.cells:
+        try:
+            tree = parse_generated(cell)
+        except SyntaxError:
+            continue  # lo reporta el chequeo de sintaxis, con mejor mensaje
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in permitidos
+                and node.value.id not in ya
+                and node.value.id not in usados
+            ):
+                usados.append(node.value.id)
+    if not usados:
+        return nt
+    # Lo que alguna celda DEFINE con ese nombre no es un módulo faltante: un
+    # `requests = ...` local haría que el import lo pise.
+    definidos: set[str] = set()
+    for cell in nt.cells:
+        try:
+            tree = parse_generated(cell)
+        except SyntaxError:
+            continue
+        for stmt in tree.body:
+            definidos |= bound_names(stmt)
+    faltantes = [m for m in usados if m not in definidos]
+    if not faltantes:
+        return nt
+    return nt.model_copy(
+        update={"imports": [*nt.imports, *(f"import {m}" for m in faltantes)]}
+    )
 
 
 def _import_aislado(failure: NodeAssemblyFailure | None) -> bool:
@@ -1749,6 +2063,10 @@ def assemble_notebooks(
                 continue  # sin traducción: needs_human ya registrado aguas arriba
             if not cell_logging:
                 nt = _strip_log_calls(nt)
+            # Antes de todo chequeo: el import que el modelo usó y no declaró
+            # se deduce del AST. Va acá y no solo en la traducción para que
+            # `resume` repare también lo que ya está en state/translations/.
+            nt = declare_used_imports(nt, allowed_imports)
             if nt.strategy and target.get("strategy") and nt.strategy != target["strategy"]:
                 failure = NodeAssemblyFailure(
                     nid, "strategy_mismatch",
@@ -1761,6 +2079,8 @@ def assemble_notebooks(
                         target.get("temp_table_strategy")
                         or plan.get("temp_table_strategy")
                     ),
+                    dataset_file_tables=target.get("dataset_file_tables"),
+                    created_tables=target.get("created_tables"),
                 )
             if failure is not None:
                 failure.emitted = failure.reason not in NON_EMITTABLE_KINDS

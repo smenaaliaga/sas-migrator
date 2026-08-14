@@ -19,6 +19,7 @@ import yaml
 from pydantic import ValidationError
 
 from sas_migrator.core import batches
+from sas_migrator.core.assembly.notebook import DATA_ROOT_DEFAULT
 from sas_migrator.core.models.translation import Confidence, NodeTranslation
 from sas_migrator.core.utils import fsio
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
@@ -299,10 +300,32 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
     def _etiqueta(pfd_id: str) -> str:
         return f"{_label(pfd_id)} ({len(by_pfd[pfd_id])} nodos)"
 
-    def _do_pfd(pfd_id: str) -> bool | None:
-        pfd_nodes = by_pfd[pfd_id]
-        expected_ids = [str(n["id"]) for n in pfd_nodes]
-        head = prompt_builder.header_line({"pfd_id": pfd_id, "node_ids": expected_ids})
+    def _flujo_completo(pfd_id: str) -> bool:
+        """¿El archivo en disco ya tiene nota para TODOS los nodos del flujo?
+
+        Y su descripción de negocio, cuando el gate 2 la exige: las reviews se
+        escriben por flujo pero el summary se persiste al final de la fase, así
+        que un Ctrl-C entremedio deja reviews sin descripción — retomar ese
+        flujo sin pedirla lo dejaría bloqueando para siempre.
+        """
+        flow = flows_by_pfd.get(pfd_id) or {}
+        if flow.get("migratable_candidate") and not str(flow.get("description") or "").strip():
+            return False
+        try:
+            doc = fsio.load_json(reviews_dir / f"{pfd_id}.json") or {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False  # ilegible = no ganado; se vuelve a pedir
+        con_nota = {
+            str(r.get("node_id") or "").strip()
+            for r in doc.get("reviews", [])
+            if str(r.get("note") or "").strip()
+        }
+        return all(str(n["id"]) in con_nota for n in by_pfd[pfd_id])
+
+    def _prompt_flujo(pfd_id: str, pfd_nodes: list[dict], aviso: str = "") -> str:
+        head = prompt_builder.header_line(
+            {"pfd_id": pfd_id, "node_ids": [str(n["id"]) for n in pfd_nodes]}
+        )
         # Cap del PFD entero: N nodos × extracto no puede pasar el techo total.
         limite = excerpt_chars
         aviso_reparto = ""
@@ -319,14 +342,51 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
             f"{_node_excerpt(state_dir, str(n['id']), limite)}\n```"
             for n in pfd_nodes
         )
-        body = aviso_reparto + body
-        try:
-            out = caller.call(
+        return f"{head}\n{aviso}\n{aviso_reparto}{body}"
+
+    def _do_pfd(pfd_id: str) -> bool | None:
+        pfd_nodes = by_pfd[pfd_id]
+        expected_ids = [str(n["id"]) for n in pfd_nodes]
+        por_id = {str(n["id"]): n for n in pfd_nodes}
+        notas: dict[str, str] = {}
+        descripcion = ""
+
+        def _pedir(nodes: list[dict], aviso: str = "") -> PfdAnalysisOut:
+            return caller.call(
                 task="analysis_reviews",
                 system_blocks=prompt_builder.build_analysis_system(),
-                user_content=f"{head}\n\n{body}",
+                user_content=_prompt_flujo(pfd_id, nodes, aviso),
                 output_model=PfdAnalysisOut,
             )
+
+        def _cosechar(out: PfdAnalysisOut) -> None:
+            nonlocal descripcion
+            for r in out.reviews:
+                if r.node_id in por_id and str(r.note or "").strip():
+                    notas[r.node_id] = r.note
+            if not descripcion:
+                descripcion = out.flow_description
+
+        try:
+            _cosechar(_pedir(pfd_nodes))
+            faltantes = [nid for nid in expected_ids if nid not in notas]
+            if faltantes:
+                # El modelo devolvió menos notas que nodos. Pedir el flujo
+                # entero de nuevo repetiría el mismo salto y tiraría lo bueno:
+                # el reintento va SOLO con los omitidos, que además reciben el
+                # extracto completo por ser pocos. Sin esto el flujo se daba por
+                # "ok" con un nodo sin revisar y el gate 2 —que cuenta nodos, no
+                # flujos— bloqueaba la corrida al final de la fase.
+                _cosechar(
+                    _pedir(
+                        [por_id[nid] for nid in faltantes],
+                        aviso=(
+                            "\n⚠ REINTENTO: la respuesta anterior de este flujo "
+                            f"omitió {len(faltantes)} nodo(s). Devuelve una nota "
+                            "para CADA node_id de esta lista, sin excepción.\n"
+                        ),
+                    )
+                )
         except NeedsHuman as exc:
             record_needs_human(
                 state_dir, phase=2, task="analysis_reviews", node_id=None,
@@ -346,23 +406,40 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
             )
             return None
 
-        known = set(expected_ids)
-        reviews = [
-            {"node_id": r.node_id, "note": r.note}
-            for r in out.reviews
-            if r.node_id in known
-        ]
         # Un archivo por flujo: independientes, sin lock. El nombre del archivo
         # es el pfd_id (ancla estable), así que el label va DENTRO: sin él hay
         # que cruzar con nodes_index.json para saber de qué flujo se trata.
+        # Se escribe aunque falte alguno: lo que el modelo sí revisó está pago,
+        # y la corrida siguiente lo retoma.
         _dump_json(
             reviews_dir / f"{pfd_id}.json",
-            {"pfd_id": pfd_id, "pfd_label": _label(pfd_id), "reviews": reviews},
+            {
+                "pfd_id": pfd_id,
+                "pfd_label": _label(pfd_id),
+                "reviews": [
+                    {"node_id": nid, "note": notas[nid]}
+                    for nid in expected_ids
+                    if nid in notas
+                ],
+            },
         )
+        faltantes = [nid for nid in expected_ids if nid not in notas]
+        if faltantes:
+            record_needs_human(
+                state_dir, phase=2, task="analysis_reviews", node_id=faltantes[0],
+                reason="incomplete_coverage",
+                detail=(
+                    f"PFD {pfd_id} ({_label(pfd_id)}): el analista no devolvió "
+                    f"nota para {len(faltantes)} de {len(expected_ids)} nodos "
+                    f"tras el reintento: {', '.join(faltantes)}"
+                ),
+                attempts=2,
+            )
+            return None
         with summary_lock:
             flow = flows_by_pfd.get(pfd_id)
             if flow is not None and not str(flow.get("description") or "").strip():
-                flow["description"] = out.flow_description
+                flow["description"] = descripcion
         return True
 
     # Un flujo por llamada (no un nodo), así que son pocas y grandes: 84 nodos
@@ -372,10 +449,24 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
     # El anuncio de con qué corre cada tarea va ANTES del bloque de progreso:
     # dentro del primer item se leía como propiedad de ese item, no de la fase.
     caller.anunciar_config("analysis_reviews", "improvements")
+    # Retomar como la fase 6: un flujo cuyo archivo ya cubre TODOS sus nodos es
+    # artefacto GANADO (core/reset.py) y no se vuelve a pedir. Sin esto, volver
+    # por UN flujo incompleto costaba las 17 llamadas del proyecto entero.
+    # Para rehacer uno igual: `sas-migrator rewind -p 2 -n <pfd_id>`.
+    retomados = [p for p in sorted(by_pfd) if _flujo_completo(p)]
+    pendientes = [p for p in sorted(by_pfd) if p not in set(retomados)]
+    if retomados:
+        import sys
+
+        print(
+            f"  ↩ {len(retomados)}/{len(by_pfd)} flujos ya analizados: se retoman "
+            "de state/analysis_reviews/",
+            file=sys.stderr, flush=True,
+        )
     resultados = _correr_con_progreso(
-        sorted(by_pfd), _do_pfd, etiqueta=_etiqueta, max_workers=max_workers
+        pendientes, _do_pfd, etiqueta=_etiqueta, max_workers=max_workers
     )
-    pfds_ok = sum(1 for _, ok in resultados if ok)
+    pfds_ok = len(retomados) + sum(1 for _, ok in resultados if ok)
 
     _dump_json(summary_path, summary)
 
@@ -708,6 +799,9 @@ class TranslationSetup:
     # decisión B4d:temp-tables GLOBAL del plan — fallback del chequeo de
     # temporales para nodos cuyo target no trae el campo (no tocan WORK)
     temp_table_strategy: str = ""
+    # translation.data_root — raíz relativa a la que el autofix manda las
+    # rutas absolutas que el traductor copió del SAS
+    data_root: str = DATA_ROOT_DEFAULT
 
 
 class _NodeBudget:
@@ -810,6 +904,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         excel_prefixes=[str(p) for p in decisions.get("excel_prefixes", [])],
         cell_logging=cell_logging,
         business_context=business_context(state_dir) or None,
+        data_root=str(tcfg.data_root).strip("/\\ ") or DATA_ROOT_DEFAULT,
     )
     return TranslationSetup(
         system=prompt_builder.build_translation_system(
@@ -828,6 +923,7 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         max_deps=max(0, int(tcfg.max_deps_in_context)),
         known_tables=_known_tables(conns, plan),
         temp_table_strategy=str(plan.get("temp_table_strategy") or ""),
+        data_root=str(tcfg.data_root).strip("/\\ ") or DATA_ROOT_DEFAULT,
     )
 
 
@@ -942,13 +1038,34 @@ def _temp_strategy_by_id(plan: dict) -> dict[str, str]:
     }
 
 
+def _dataset_files_by_id(plan: dict) -> dict[str, list[dict]]:
+    """node_id → los `.sas7bdat` del nodo que HOY son tablas (decisión B4e)."""
+    return {
+        str(t.get("node_id")): list(t.get("dataset_file_tables") or [])
+        for t in plan.get("targets", [])
+        if t.get("dataset_file_tables")
+    }
+
+
+def _created_tables_by_id(plan: dict) -> dict[str, list[str]]:
+    """node_id → tablas de librería que ESE nodo crea de cero (plan)."""
+    return {
+        str(t.get("node_id")): [str(x) for x in (t.get("created_tables") or [])]
+        for t in plan.get("targets", [])
+        if t.get("created_tables")
+    }
+
+
 def _load_valid_translations(
     trans_dir: Path,
     allowed_imports: list[str] | None = None,
     macro_params_by_id: dict[str, list[str]] | None = None,
     known_tables: dict[str, set[str]] | None = None,
     temp_strategy_by_id: dict[str, str] | None = None,
-) -> dict[str, NodeTranslation]:
+    data_root: str = DATA_ROOT_DEFAULT,
+    dataset_files_by_id: dict[str, list[dict]] | None = None,
+    created_by_id: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, NodeTranslation], dict[str, str]]:
     """Traducciones persistidas que HOY pasan el chequeo estático.
 
     Retomar una corrida no debe heredar la basura de corridas viejas: un .json
@@ -963,16 +1080,26 @@ def _load_valid_translations(
     una traducción que se hizo cuando el plan no declaraba el parámetro se cae
     sola en la corrida siguiente, sin que nadie tenga que borrar el archivo a
     mano.
+
+    Devuelve ``(válidas, descartadas)``. Lo descartado se informa —y no solo se
+    omite— porque "el nodo se vuelve a traducir" es cierto únicamente si alguien
+    lo pone en la cola: cuando una regla nueva del gate invalida traducciones de
+    un lote ya cerrado, el descarte silencioso las borraba del notebook.
     """
     import sys
 
     from pydantic import ValidationError
 
-    from sas_migrator.core.assembly.notebook import check_node_translation
+    from sas_migrator.core.assembly.notebook import (
+        check_node_translation,
+        hoist_cell_imports,
+        relativize_absolute_paths,
+    )
 
     translations: dict[str, NodeTranslation] = {}
+    descartadas: dict[str, str] = {}
     if not trans_dir.exists():
-        return translations
+        return translations, descartadas
     for path in sorted(trans_dir.glob("*.json")):
         try:
             nt = NodeTranslation.model_validate(_load_json(path))
@@ -982,15 +1109,34 @@ def _load_valid_translations(
                 f"({exc.__class__.__name__}) — se re-traduce",
                 file=sys.stderr,
             )
+            # La clave es el nombre del archivo: el .json no se pudo leer, así
+            # que su node_id no existe todavía. Es el mismo id por construcción
+            # (`translations/<node_id>.json`).
+            descartadas[path.stem] = f"archivo ilegible ({exc.__class__.__name__})"
             continue
+        # El mismo autofix que corre al traducir, antes de juzgar lo persistido:
+        # si no, un .json de una corrida anterior se descarta —y se re-traduce
+        # entero— por un import que se arregla moviendo la línea.
+        nt = hoist_cell_imports(nt)
+        nt = relativize_absolute_paths(nt, data_root)
         macro = (macro_params_by_id or {}).get(nt.node_id)
         estrategia = (temp_strategy_by_id or {}).get(nt.node_id)
-        if check_node_translation(
+        fallo = check_node_translation(
             nt, allowed_imports, macro, known_tables,
             temp_table_strategy=estrategia or None,
-        ) is None:
+            dataset_file_tables=(dataset_files_by_id or {}).get(nt.node_id),
+            created_tables=(created_by_id or {}).get(nt.node_id),
+        )
+        if fallo is None:
             translations[nt.node_id] = nt
-    return translations
+        else:
+            print(
+                f"traducción obsoleta en {path.name} "
+                f"({fallo.reason}) — se re-traduce",
+                file=sys.stderr,
+            )
+            descartadas[nt.node_id] = f"{fallo.reason}: {fallo.detail}"
+    return translations, descartadas
 
 
 def _translate_checked(
@@ -1005,6 +1151,7 @@ def _translate_checked(
     user_note: str | None = None,
     known_tables: dict[str, set[str]] | None = None,
     temp_table_fallback: str = "",
+    data_root: str = DATA_ROOT_DEFAULT,
     on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
 ) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
@@ -1030,6 +1177,9 @@ def _translate_checked(
     """
     from sas_migrator.core.assembly.notebook import (
         check_node_translation_all,
+        declare_used_imports,
+        hoist_cell_imports,
+        relativize_absolute_paths,
         strip_self_assignments,
     )
     from sas_migrator.core.validation.coverage import (
@@ -1064,6 +1214,21 @@ def _translate_checked(
         # El tic 'X = X' se cura acá, no en el retry: reintentar por esto quema
         # intentos (y plata) en un problema que una pasada de AST resuelve.
         nt = strip_self_assignments(nt)
+        # Mismo criterio para el import escrito dentro de una celda: mover la
+        # línea al campo `imports` cumple la regla sin gastar un intento. En
+        # Síntesis_M_CR18 esa sola línea tiró un intento que cubría el 98% del
+        # nodo, y el reintento —que re-emite las 194 celdas— volvió con el 24%.
+        nt = hoist_cell_imports(nt)
+        # Mismo criterio para la ruta absoluta que el traductor copió del SAS:
+        # reescribirla a `Path("data") / …` es mecánico. En Síntesis_M_CR18,
+        # S1_b quemó sus 3 intentos rebotando entre esta regla y la de
+        # completitud — cada rechazo re-emite un nodo de 19 tablas y arreglar
+        # un extremo rompía el otro.
+        nt = relativize_absolute_paths(nt, data_root)
+        # Mismo criterio para el módulo permitido que el código usa y el campo
+        # `imports` no declara: se deduce del AST. Sin esto el nodo se guarda
+        # así y recién el ensamblado lo mata por undefined_name, sin reintento.
+        nt = declare_used_imports(nt, allowed_imports)
         motivos: list[str] = []
         if plan_strategy and nt.strategy and nt.strategy != plan_strategy:
             motivos.append(
@@ -1084,6 +1249,8 @@ def _translate_checked(
                 temp_table_strategy=(
                     target.get("temp_table_strategy") or temp_table_fallback or None
                 ),
+                dataset_file_tables=target.get("dataset_file_tables"),
+                created_tables=target.get("created_tables"),
             )
         )
         if not motivos:
@@ -1369,6 +1536,7 @@ def _translate_pending(
                 user_note=_user_note(state_dir, nid),
                 known_tables=setup.known_tables,
                 temp_table_fallback=setup.temp_table_strategy,
+                data_root=setup.data_root,
                 on_reject=_guardar_rechazo(nid, "t"),
             )
         except NeedsHuman as exc:
@@ -1478,26 +1646,57 @@ def _translate_pending(
     return translations, translated_now, len(failures)
 
 
+def _targets_en(plan: dict, pfd_ids: set[str] | None) -> list[dict]:
+    """Targets del plan que viven en esos flujos. ``None`` = todos (sin lotes)."""
+    return [
+        t
+        for t in plan.get("targets", [])
+        if pfd_ids is None or str(t.get("pfd_id") or "") in pfd_ids
+    ]
+
+
 def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
-    # El plan es el universo completo (el gate 5 lo exige); el lote decide qué
-    # se traduce AHORA. Las traducciones de lotes cerrados siguen cargadas, así
-    # que el ensamblado reemite sus notebooks idénticos.
-    scope = batches.current_pfd_ids(state_dir)
-    del_lote = [
-        t
-        for t in plan.get("targets", [])
-        if scope is None or str(t.get("pfd_id") or "") in scope
-    ]
-    translations = _load_valid_translations(
+    translations, descartadas = _load_valid_translations(
         state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
-        setup.known_tables, _temp_strategy_by_id(plan),
+        setup.known_tables, _temp_strategy_by_id(plan), setup.data_root,
+        _dataset_files_by_id(plan), _created_tables_by_id(plan),
     )
+    # El plan es el universo completo (el gate 5 lo exige); el lote decide qué
+    # se traduce AHORA. Las traducciones de lotes cerrados que siguen válidas no
+    # se tocan, así que el ensamblado reemite sus notebooks idénticos.
+    del_lote = _targets_en(plan, batches.current_pfd_ids(state_dir))
+    # Pero la cola es el scope ENTERO (cerrados ∪ abierto), no solo el lote
+    # abierto: una regla nueva del gate estático puede invalidar traducciones de
+    # un lote ya entregado, y esas quedan fuera de `translations`. Si nadie las
+    # re-traduce, el ensamblado reemite su notebook SIN esos nodos y la
+    # auditoría bloquea por "node sin mapping" — sin ningún camino a mano para
+    # salir. Pasó en Proc_Salidas_Gob_REV: 10 nodos del lote 1 con un bind
+    # dentro de un `SELECT … INTO #tmp` (regla nueva) se cayeron del NB-02 en
+    # la corrida del lote 2. Es lo que `in_scope_pfd_ids` ya promete: un lote
+    # nuevo revalida lo anterior.
+    en_scope = _targets_en(plan, batches.in_scope_pfd_ids(state_dir))
     pending = [
-        str(t.get("node_id")) for t in del_lote if str(t.get("node_id")) not in translations
+        str(t.get("node_id")) for t in en_scope if str(t.get("node_id")) not in translations
     ]
+    del_lote_ids = {str(t.get("node_id")) for t in del_lote}
+    revalidados = [nid for nid in pending if nid not in del_lote_ids]
+    if revalidados:
+        import sys
+
+        # Cuántos entran por traducción CAÍDA y no por no haberse traducido
+        # nunca: son dos causas distintas y la primera es la que sorprende (el
+        # lote estaba entregado y en verde).
+        obsoletas = sum(1 for nid in revalidados if nid in descartadas)
+        print(
+            f"  ⚠ {len(revalidados)} nodo(s) de lotes anteriores se re-traducen en "
+            f"esta corrida ({obsoletas} con traducción que el chequeo estático "
+            "vigente ya no acepta) — sin ellos el notebook de ese lote saldría "
+            "incompleto",
+            file=sys.stderr, flush=True,
+        )
     translations, _, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,
         plan=plan, pending_ids=pending, phase=6, iteration_note=None,
@@ -1517,6 +1716,11 @@ def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
         "batch_translated": sum(
             1 for t in del_lote if str(t.get("node_id")) in translations
         ),
+        # Nodos de lotes ANTERIORES que esta corrida tuvo que re-traducir. Va
+        # aparte de `batch_*` a propósito: son trabajo real de la corrida que no
+        # es del lote, y sumarlo ahí haría que "10/10 del lote 2" mintiera al
+        # revés (20 nodos traducidos contados como 10).
+        "revalidated": len(revalidados),
     }
 
 
@@ -1535,10 +1739,29 @@ def retranslate_nodes(
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
-    translations = _load_valid_translations(
+    translations, _ = _load_valid_translations(
         state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
-        setup.known_tables, _temp_strategy_by_id(plan),
+        setup.known_tables, _temp_strategy_by_id(plan), setup.data_root,
+        _dataset_files_by_id(plan), _created_tables_by_id(plan),
     )
+
+    # Mismo agujero que en la fase 6: lo que quedó obsoleto contra el gate de
+    # hoy no está en `translations`, y el re-ensamblado lo borraría del
+    # notebook. Va en una pasada APARTE y sin `iteration_note`: la instrucción
+    # de la iteración habla de los nodos afectados, aplicarla a un nodo de otro
+    # flujo que solo está viejo lo traduciría contra un pedido que no es suyo.
+    obsoletos = [
+        str(t.get("node_id"))
+        for t in _targets_en(plan, batches.in_scope_pfd_ids(state_dir))
+        if str(t.get("node_id")) not in translations
+        and str(t.get("node_id")) not in {str(n) for n in node_ids}
+    ]
+    if obsoletos:
+        translations, _, _ = _translate_pending(
+            state_dir, Path(output_dir), workspace,
+            plan=plan, pending_ids=obsoletos, phase=9, iteration_note=None,
+            translations=translations,
+        )
 
     translations, retranslated, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,

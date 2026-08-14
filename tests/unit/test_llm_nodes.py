@@ -156,6 +156,128 @@ def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     assert "nodos)" in err
 
 
+def _reviews_omitiendo(nodo: str, *, siempre: bool):
+    """Fake que se salta un nodo — lo que hace un modelo chico con un flujo
+    largo. Con ``siempre=False`` lo omite solo la PRIMERA vez que ve ese flujo,
+    para que el reintento acotado sí pueda completarlo."""
+    vistos: set[str] = set()
+
+    def _fake(user: str):
+        out = _reviews_fake(user)
+        pfd = _header(user)["pfd_id"]
+        primera = pfd not in vistos
+        vistos.add(pfd)
+        if siempre or primera:
+            out.reviews = [r for r in out.reviews if r.node_id != nodo]
+        return out
+
+    return _fake
+
+
+def test_analisis_reintenta_los_nodos_que_el_modelo_omitio(ws: Path) -> None:
+    """Un flujo con menos notas que nodos se daba por `ok`: el gate 2 —que
+    cuenta NODOS— bloqueaba recién al final de la fase, con todo pago. El
+    reintento va solo con los omitidos y el flujo cierra completo."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    (state / "analysis_progress.json").unlink()  # el ledger arranca en pending
+    ledger.cmd_init(state, quiet=True)
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_omitiendo("Query-1", siempre=False),
+        "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    counts = phases.run_analysis(state, ws)
+    ledger.cmd_sync(state, quiet=True)
+
+    assert counts["pfds_ok"] == counts["pfds_total"]
+    reintentos = [
+        c["user_content"] for c in caller.calls
+        if c["task"] == "analysis_reviews" and "REINTENTO" in c["user_content"]
+    ]
+    assert len(reintentos) == 1, "el reintento se pide una vez, no el flujo entero"
+    assert json.loads(reintentos[0].splitlines()[0])["node_ids"] == ["Query-1"]
+
+    progress = json.loads((state / "analysis_progress.json").read_text(encoding="utf-8"))
+    assert progress["pending"] == 0
+    passed, errors = check_gate(2, state)
+    assert passed, errors
+
+
+def test_analisis_incompleto_no_se_reporta_ok(ws: Path) -> None:
+    """Si ni con el reintento aparece la nota, el flujo FALLA a la vista y deja
+    needs_human — nunca un `ok` que el gate desmiente después. Lo revisado se
+    guarda igual: está pago."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    (state / "analysis_progress.json").unlink()  # el ledger arranca en pending
+    ledger.cmd_init(state, quiet=True)
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_omitiendo("Query-1", siempre=True),
+        "improvements": _improvements_fake,
+    }))
+    counts = phases.run_analysis(state, ws)
+    ledger.cmd_sync(state, quiet=True)
+
+    assert counts["pfds_ok"] < counts["pfds_total"]
+    pendientes = unresolved(state)
+    assert any(
+        i.reason == "incomplete_coverage" and "Query-1" in i.detail
+        for i in pendientes
+    ), pendientes
+    revisados = json.loads(
+        (state / "analysis_reviews" / "PFD-1.json").read_text(encoding="utf-8")
+    )["reviews"]
+    assert revisados and all(r["node_id"] != "Query-1" for r in revisados)
+    passed, errors = check_gate(2, state)
+    assert not passed
+    assert any("Query-1" in e and "rewind -p 2 -n PFD-1" in e for e in errors), errors
+
+
+def test_analisis_retoma_los_flujos_ya_completos(ws: Path) -> None:
+    """La fase 2 rehacía las 17 llamadas de un proyecto para arreglar UN flujo.
+    Un archivo que cubre todos sus nodos es artefacto ganado: no se re-pide."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    }))
+    phases.run_analysis(state, ws)
+
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    counts = phases.run_analysis(state, ws)
+    assert [c["task"] for c in caller.calls] == ["improvements"]
+    assert counts["pfds_ok"] == counts["pfds_total"]
+
+    # Un flujo migrable cuyas reviews están pero cuya descripción se perdió (un
+    # Ctrl-C antes de persistir el summary) tampoco es trabajo terminado.
+    summary = json.loads((state / "flow_summary.json").read_text(encoding="utf-8"))
+    for flow in summary["flows"]:
+        if flow.get("migratable_candidate"):
+            flow["description"] = ""
+    (state / "flow_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+    assert "analysis_reviews" in [c["task"] for c in caller.calls]
+    passed, errors = check_gate(2, state)
+    assert passed, errors
+
+    # `rewind -p 2 -n PFD-1` borra el archivo del flujo: ese sí se vuelve a pedir.
+    (state / "analysis_reviews" / "PFD-1.json").unlink()
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+    assert [c["task"] for c in caller.calls].count("analysis_reviews") == 1
+
+
 def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path) -> None:
     """El extracto por nodo solo acotaba cada nodo: un PFD de 30 nodos grandes
     armaba un user de ~600 KB sin que nada mirara el total. Si N × extracto
@@ -449,6 +571,45 @@ def test_autoasignacion_se_cura_sin_gastar_reintento(ws: Path) -> None:
     )
     assert "ANIO = ANIO" not in "".join(doc["cells"])
     assert any("autofix" in w and "ANIO = ANIO" in w for w in doc["warnings"])
+
+
+def test_ruta_absoluta_se_cura_sin_gastar_reintento(ws: Path) -> None:
+    """S1_b de Síntesis_M_CR18 agotó sus 3 intentos rebotando entre
+    `absolute_path` e `incomplete_translation`: cada rechazo re-emite el nodo
+    entero y arreglar un extremo rompía el otro. Reescribir la ruta es
+    mecánico, así que el intento se aprovecha."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    intentos: dict[str, int] = {}
+
+    def con_ruta_absoluta(user: str) -> NodeTranslation:
+        nt = _translation_fake(user)
+        nid = _header(user)["node_id"]
+        intentos[nid] = intentos.get(nid, 0) + 1
+        if nid == "CodeTask-2":
+            cell = 'base = pd.read_excel("/samba/BCCH/INFO_AUX/BD.xlsx")\n'
+            return nt.model_copy(update={"cells": [cell + nt.cells[0]]})
+        return nt
+
+    runtime.set_caller(
+        FakeCaller({"translation": con_ruta_absoluta, "verify": _verify_fake})
+    )
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert counts["translated"] == counts["targets"]
+    assert unresolved(state, phase=6) == []
+    assert intentos["CodeTask-2"] == 1, "la ruta se reescribe sin retraducir"
+
+    doc = json.loads(
+        (state / "translations" / "CodeTask-2.json").read_text(encoding="utf-8")
+    )
+    codigo = "".join(doc["cells"])
+    assert "/samba/" not in codigo
+    assert 'Path("data") / "INFO_AUX" / "BD.xlsx"' in codigo
+    assert "from pathlib import Path" in doc["imports"]
+    # La ruta original no se pierde: el revisor tiene que poder ver de dónde
+    # salía el archivo para poblar el árbol de datos del workspace.
+    assert any("autofix" in w and "/samba/" in w for w in doc["warnings"])
 
 
 def test_progreso_por_nodo_se_imprime_en_stderr(ws: Path, capsys) -> None:

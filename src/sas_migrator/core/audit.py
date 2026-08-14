@@ -39,6 +39,7 @@ from sas_migrator.core.models.validation import NodeTranslationIssueCategory as 
 from sas_migrator.core.parser.tokenizer import mask_comments
 from sas_migrator.core.utils.fsio import atomic_write_text, dump_json
 from sas_migrator.core.utils.node_io import load_node
+from sas_migrator.core.utils.pysource import strip_comments
 
 
 @dataclass
@@ -227,6 +228,52 @@ def py_reads_table(py_text: str, tables: list[str]) -> bool:
     return False
 
 
+def _bare_table(name: str) -> str:
+    """``TABLAS.dbo.BD_CTSI`` → ``bd_ctsi`` (el esquema cambia, la tabla no)."""
+    return name.split(".")[-1].strip("[]\"'`").lower()
+
+
+_DELETE_FROM = re.compile(r"\bdelete\s+from\s+([\w.\[\]\"'`]+)", re.IGNORECASE)
+_SELECT_INTO_TMP = re.compile(
+    r"\bselect\b[\s\S]{0,600}?\binto\s+(#\w+)\s+from\s+([\w.\[\]\"'`]+)", re.IGNORECASE
+)
+_INSERT_FROM_TMP = re.compile(
+    r"\binsert\s+into\s+([\w.\[\]\"'`]+)[\s\S]{0,600}?\bfrom\s+(#\w+)", re.IGNORECASE
+)
+
+
+def delete_is_table_rewrite(py_text: str) -> bool:
+    """¿Cada ``DELETE FROM t`` del texto reescribe ``t`` con sus propias filas?
+
+    El idioma es ``SELECT * INTO #tmp FROM t`` → ``DELETE FROM t`` →
+    ``INSERT INTO t SELECT * FROM #tmp``: la tabla termina con lo mismo que
+    tenía. Es la traducción de un DATA step que se pisa a sí mismo
+    (``DATA tablas.BD_CTSI (COMPRESS=YES); SET tablas.BD_CTSI; RUN;``), no la
+    idempotencia por periodo que el chequeo de abajo existe para atajar. Sin
+    esta excepción, S2_05_Ptmos bloqueaba el gate 6 de Síntesis_M_CR18 con dos
+    HIGH por un DELETE que no borra nada.
+
+    Exige el viaje de ida y vuelta COMPLETO y para TODAS las tablas borradas:
+    un DELETE suelto en el mismo texto vuelve a marcar el nodo. Lee el código
+    sin comentarios en las dos direcciones — un comentario no borra nada, y
+    tampoco puede hacer pasar por reescritura a un DELETE que sí borra.
+    """
+    py_text = strip_comments(py_text)
+    borradas = {_bare_table(t) for t in _DELETE_FROM.findall(py_text)}
+    if not borradas:
+        return False
+    copiadas = {
+        (_bare_table(origen), tmp.lower())
+        for tmp, origen in _SELECT_INTO_TMP.findall(py_text)
+    }
+    restituidas = {
+        (_bare_table(destino), tmp.lower())
+        for destino, tmp in _INSERT_FROM_TMP.findall(py_text)
+    }
+    ida_y_vuelta = {tabla for tabla, _ in copiadas & restituidas}
+    return borradas <= ida_y_vuelta
+
+
 def find_features_sas(sas_code: str, heuristics: dict[str, list[str]]) -> dict[str, bool]:
     return {
         "proc_http": bool(re.search(r"\bPROC\s+HTTP\b", sas_code, flags=re.IGNORECASE)),
@@ -250,14 +297,20 @@ def find_features_sas(sas_code: str, heuristics: dict[str, list[str]]) -> dict[s
 
 def find_features_py(py_text: str, heuristics: dict[str, list[str]]) -> dict[str, bool]:
     low = py_text.lower()
+    # La semántica de ESCRITURA se lee sobre el código sin comentarios: un
+    # comentario que explica por qué NO se hace un DELETE FROM no es un DELETE
+    # FROM. Mismo criterio que el chequeo estático con los patrones prohibidos.
+    # Las demás señales son marcadores a propósito (una nota que dice "homólogo
+    # SAS" cuenta), y siguen leyendo el texto crudo.
+    sql = strip_comments(py_text).lower()
     return {
         "requests_like": ("requests." in low) or ("httpx." in low) or ("urllib" in low),
         "env_secret": any(marker in low for marker in heuristics["env_secret_markers"]),
         "read_file": ("read_excel(" in low) or ("read_csv(" in low),
-        "delete_from": "delete from" in low,
-        "append_write": ('if_exists="append"' in low) or ("if_exists='append'" in low)
-        or ("insert into" in low),
-        "select_into": bool(re.search(r"\bselect\b[\s\S]*\binto\s+[\w.\[\]]+", low)),
+        "delete_from": "delete from" in sql,
+        "append_write": ('if_exists="append"' in sql) or ("if_exists='append'" in sql)
+        or ("insert into" in sql),
+        "select_into": bool(re.search(r"\bselect\b[\s\S]*\binto\s+[\w.\[\]]+", sql)),
         "compare_like": (
             ("compare" in low)
             or ("assert" in low)
@@ -313,7 +366,6 @@ def _placement_issues(
 
     Heurísticas sobre la(s) celda(s) mapeadas del nodo:
     - sql_pushdown: full-table read (read_sql sin WHERE) + pandas pesado = high;
-    - pandas: SQL dinámico (f-string/.format) dentro de read_sql = high;
     - hybrid: el extract debe filtrar en el WHERE = medium;
     - utility: no debería tener I/O de datos = low.
     """
@@ -333,13 +385,6 @@ def _placement_issues(
                 "high",
                 "sql_pushdown: full-table read (read_sql sin WHERE) con groupby/merge "
                 "pesado en pandas — el cómputo debe ir en el SQL",
-            )]
-    elif placement == "pandas":
-        if has_read_sql and ('f"' in text or "f'" in text or ".format(" in text):
-            return [issue(
-                "high",
-                "pandas: SQL dinámico (f-string/.format) en read_sql — un nodo pandas "
-                "no arma SQL dinámico",
             )]
     elif placement == "hybrid":
         if has_read_sql and not has_where:
@@ -805,7 +850,14 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             )
 
         # Semántica de escritura: la traducción replica la del SAS — no inventa.
-        if sas_f["db_append"] and not sas_f["db_delete"] and py_f_cell["delete_from"]:
+        # La reescritura en sitio (copia a #tmp → DELETE → re-INSERT) no cuenta:
+        # la tabla queda con las mismas filas, ver `delete_is_table_rewrite`.
+        if (
+            sas_f["db_append"]
+            and not sas_f["db_delete"]
+            and py_f_cell["delete_from"]
+            and not delete_is_table_rewrite(mapped_text)
+        ):
             issues.append(
                 Issue(
                     severity="high",

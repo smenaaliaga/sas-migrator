@@ -218,6 +218,129 @@ def test_temp_table_node_cards_evidencia_y_scope(tmp_path: Path) -> None:
     assert [c.card_id for c in solo_4a] == ["B4d:tmp:CodeTask-4a"]
 
 
+def _dataset_files_state(tmp_path: Path) -> Path:
+    """Un nodo que lee un `.sas7bdat` por ruta y otro que escribe otro."""
+    state = _state(
+        tmp_path,
+        db_evidence={
+            "librefs": [
+                {"libref": "TABLAS", "source": "libname_statement",
+                 "tables": [{"table": "A"}, {"table": "B"}]},
+                {"libref": "GOB", "source": "libname_statement", "tables": [{"table": "C"}]},
+            ],
+            "unverified_prefixes": [],
+            "connect_to_statements": [],
+        },
+        nodes_index={"nodes": [{"id": "CodeTask-1", "placement": "hybrid"}]},
+    )
+    _node(state, "CodeTask-1",
+          "proc sql; create table tablas.t as select * from "
+          "'/sasdata/02_PRE/BD_CTSI_CIERRE.sas7bdat'; quit;")
+    _node(state, "CodeTask-2",
+          "data '/sasdata/03_RES/SALIDA.sas7bdat'; set tablas.t; run;")
+    return state
+
+
+def test_b4e_pregunta_solo_si_el_flujo_cita_un_sas7bdat(tmp_path: Path) -> None:
+    """El SAS leía esas rutas de disco porque él era el motor; en la migración
+    o hay que ingestarlas o ya son tablas, y el código no lo dice. Sin evidencia
+    la tarjeta no se abre (ADR-0004)."""
+    vacio = _state(
+        tmp_path,
+        db_evidence={"librefs": [{"libref": "TABLAS", "source": "libname_statement"}]},
+    )
+    _node(vacio, "CodeTask-1", "proc sql; create table tablas.t as select 1; quit;")
+    assert post_analysis.build_dataset_files_card(vacio) is None
+
+    state = _dataset_files_state(tmp_path / "con")
+    card = post_analysis.build_dataset_files_card(state)
+    assert card is not None and card.card_id == "B4e:dataset-files"
+
+    q1, q2 = card.questions
+    assert q1.id == "Q-B4e-1" and q1.options == post_analysis.DATASET_FILE_OPTIONS
+    # dataset_file_strategy db_table (default del config) → la recomendada.
+    assert q1.recommended_default == post_analysis.DATASET_FILE_OPTIONS[0]
+    assert any("BD_CTSI_CIERRE" in e for e in q1.evidence)
+    # El nombre que tendría la tabla se muestra ANTES de contestar.
+    assert any("TABLAS.BD_CTSI_CIERRE" in e for e in q1.evidence)
+    # Las dos consecuencias que la respuesta decide, dichas de frente.
+    assert any("NO corren en la base" in e for e in q1.evidence), q1.evidence
+    assert any("SALIDA" in e and "ESCRIBEN" in e for e in q1.evidence), q1.evidence
+
+    # La base default es la que más tablas aporta, no la primera alfabética.
+    assert q2.id == "Q-B4e-2" and q2.recommended_default == "TABLAS"
+    assert not q2.required, "Enter deja el default que la tarjeta ya mostró"
+
+    # El lote acota: el nodo fuera de scope no aporta evidencia.
+    solo_1 = post_analysis.build_dataset_files_card(state, scope={"CodeTask-1"})
+    assert not any("SALIDA" in e for e in solo_1.questions[0].evidence)
+
+
+def test_b4e_avisa_cuando_dos_archivos_caerian_en_la_misma_tabla(tmp_path: Path) -> None:
+    """El nombre sale del archivo: dos homónimos en carpetas distintas se
+    fusionan sin ruido. Si son datos distintos, enterarse con la tabla ya
+    mezclada es tarde — y el aviso trae la forma exacta de separarlos."""
+    state = _dataset_files_state(tmp_path)
+    _node(state, "CodeTask-3",
+          "proc sql; create table tablas.z as select * from "
+          "'/sas/SINTESIS/PreSintesis/holding_c.sas7bdat'; quit;")
+    _node(state, "CodeTask-4",
+          "proc sql; create table tablas.w as select * from "
+          "'/sas/02_CNSI/02_PRE_SINTESIS/holding_c.sas7bdat'; quit;")
+
+    q = post_analysis.build_dataset_files_card(state).questions[0]
+    aviso = next((e for e in q.evidence if e.startswith("OJO:")), "")
+    # La cola que se muestra distingue de verdad Y es una clave de override
+    # válida: el usuario copia lo que ve. Nombrar la carpeta contenedora sola
+    # no sirve cuando las dos se llaman igual.
+    assert "PreSintesis/holding_c" in aviso and "02_PRE_SINTESIS/holding_c" in aviso
+    assert "separalos calificando" in aviso, "el remedio, no solo el diagnóstico"
+
+    # Sin homónimos no hay aviso: la tarjeta no inventa problemas.
+    (state / "nodes" / "CodeTask-4.json").unlink()
+    q = post_analysis.build_dataset_files_card(state).questions[0]
+    assert not any(e.startswith("OJO:") for e in q.evidence)
+
+
+def test_b4e_no_promete_separar_lo_que_solo_difiere_en_mayusculas(tmp_path: Path) -> None:
+    """`t_aj_..._AF32` y `t_aj_..._af32` en la misma carpeta: para la base es UN
+    nombre, así que ninguna clave de override los separa. Mandar a escribir una
+    excepción que no hace nada sería peor que no avisar."""
+    state = _dataset_files_state(tmp_path)
+    for nid, grafia in (("CodeTask-3", "t_aj_AF32"), ("CodeTask-4", "t_aj_af32")):
+        _node(state, nid, "proc sql; create table tablas.z as select * from "
+                          f"'/sas/DCVRES/{grafia}.sas7bdat'; quit;")
+
+    q = post_analysis.build_dataset_files_card(state).questions[0]
+    aviso = next(e for e in q.evidence if "grafías" in e)
+    assert "t_aj_AF32" in aviso and "t_aj_af32" in aviso
+    assert "otro nombre a uno en la base" in aviso
+    assert not any("separalos calificando" in e for e in q.evidence)
+
+
+def test_b4e_no_pregunta_sin_una_base_a_la_que_mandarlos(tmp_path: Path) -> None:
+    """«Ya son tablas» contra un proyecto sin librefs de BD sería un nombre
+    calificado contra una conexión que no existe."""
+    state = _dataset_files_state(tmp_path)
+    (state / "db_evidence.json").write_text(
+        json.dumps({"librefs": [], "unverified_prefixes": [], "connect_to_statements": []}),
+        encoding="utf-8",
+    )
+    assert post_analysis.build_dataset_files_card(state) is None
+    # Un prefijo confirmado como BD en ESTA entrevista alcanza.
+    card = post_analysis.build_dataset_files_card(state, confirmed=["TABLAS"])
+    assert card is not None
+
+
+def test_b4e_recomienda_lo_que_dice_el_config(tmp_path: Path) -> None:
+    state = _dataset_files_state(tmp_path)
+    (tmp_path / "project_config.yaml").write_text(
+        "translation:\n  dataset_file_strategy: file\n", encoding="utf-8"
+    )
+    card = post_analysis.build_dataset_files_card(state)
+    assert card.questions[0].recommended_default == post_analysis.DATASET_FILE_OPTIONS[1]
+
+
 def test_no_db_evidence_no_b4b_block(tmp_path: Path) -> None:
     state = _state(
         tmp_path,

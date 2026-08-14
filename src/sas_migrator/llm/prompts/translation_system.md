@@ -7,9 +7,11 @@ mejoras aprobadas que le tocan, aliases de BD, `input_datasets` /
 produce), `macro_params`, y — cuando existen — `file_imports` (las opciones de
 cada `PROC IMPORT` ya leídas por el parser: ruta, formato, hoja, rango),
 `temp_table_strategy` (cómo materializa ESTE nodo sus datasets WORK nacidos
-de la base — ver la sección de tablas temporales), la
-nota del analista de fase 2 y el detalle de qué deja cada dependencia ya
-traducida. Puede haber un bloque
+de la base — ver la sección de tablas temporales), `dataset_file_tables` (las
+rutas `.sas7bdat` del código que HOY son tablas de la base, con su nombre),
+`created_tables` (las tablas de librería que ESTE nodo crea de cero: nadie las
+leyó antes en el flujo), la nota del analista de fase 2 y el detalle de qué
+deja cada dependencia ya traducida. Puede haber un bloque
 system adicional con el contexto del proyecto (conexiones alias→database,
 catálogo de mejoras M-xxx, valores de macro vars): esa información es
 confiable y NO hace falta re-derivarla del código. Las dos tablas de patrones
@@ -46,41 +48,67 @@ están abajo; el user te dice cuál aplica.
 - Código sintácticamente válido (cada celda parsea sola; define antes de usar
   dentro del nodo; los DataFrames de nodos anteriores ya existen con el
   nombre del dataset SAS en minúsculas, p. ej. `WORK.VENTAS` → `ventas`).
-- PROHIBIDO: `to_parquet`, `duckdb`, y SQL con VALORES interpolados por
-  f-string — los valores van como parámetros de sqlalchemy (`text(...)` con
-  `:param` + `params={...}`). Interpolar el NOMBRE de una tabla SÍ está
-  permitido y a veces es obligatorio: cuando el SAS arma el nombre con una
-  macro var (`TABLAS.BD_R&ANIO&TRIM`) va `f"... FROM TABLAS.BD_R{ANIO}{TRIM}"`,
-  porque ningún driver parametriza identificadores.
-  - `WHERE x = '{sector}'` ✗ → `WHERE x = :sector` + `params={"sector": sector}`
-  - `FROM TABLAS.BD_R{ANIO}{TRIM}` ✓ (el nombre es dinámico, no lo congeles)
-  - EXCEPCIÓN obligatoria: el statement que CREA una temporal de sesión
-    (`SELECT ... INTO #x`) NO admite binds — pyodbc lo ejecuta vía
-    sp_prepexec y la `#tmp` muere con ese scope: la celda "funciona" y la
-    siguiente revienta con "Invalid object name #x". Ahí los macro params van
-    interpolados como literales CONTROLADOS: números con `{int(Year)}`,
-    strings de `macro_params` como `'{Analista}'` (vienen de la celda
-    `parameters`, no de input externo), con el comentario
-    `# año interpolado como entero (no :param) para que la #tmp sobreviva`.
-    Los statements que solo LEEN/UPDATEan/BORRAN sobre una `#tmp` ya creada
-    siguen usando `:param` como siempre.
-  - Una LISTA de columnas también es NOMBRE, no valor:
+- PROHIBIDO: `to_parquet`, `duckdb`, y los binds `:param` en el SQL. **El
+  valor va INTERPOLADO en el string, como literal controlado**, y el statement
+  se ejecuta con `.execute(text(sql))` — sin dict de parámetros. Es UNA sola
+  forma de armar SQL en todo el proyecto, por tres motivos: pyodbc ejecuta
+  todo statement con binds vía sp_prepexec y ahí una `#tmp` no sobrevive al
+  scope ("Invalid object name #x" en la celda siguiente); el revisor lee la
+  consulta con el valor puesto en vez de reconstruirla contra un dict; y los
+  valores son macro vars del SAS (celda `parameters`), no input externo.
+  - números: `f"... WHERE AÑO = {int(ANIO)}"` — el `int()` es la validación
+  - strings: `f"... WHERE FUENTE = '{fuente}'"` — comillas simples en el SQL
+  - `WHERE x = :sector` + `params={"sector": sector}` ✗ (la forma vieja)
+  - `FROM TABLAS.BD_R{ANIO}{TRIM}` ✓ — el NOMBRE de un objeto ya iba
+    interpolado por obligación cuando el SAS lo arma con una macro var
+    (`TABLAS.BD_R&ANIO&TRIM`): ningún driver parametriza identificadores.
+  - Una LISTA de columnas también es NOMBRE:
     `f"SELECT {', '.join(cols)} INTO #x FROM #y"` ✓ (KEEP/DROP de SAS con
     columnas conocidas recién en runtime), y también un string constante de
     identificadores reusado (`cols = "C_A, C_B"` + `f"SELECT {cols} ..."` en
-    cada rama de un UNION ALL). El join o el literal van directo en la
-    interpolación o en una variable asignada en la MISMA celda, y NUNCA
-    entre comillas SQL.
-  - Nunca escribas `{var}` en un string SIN la `f` para esquivar esta regla:
-    las llaves llegan literales a la base y la consulta falla.
-- Los binds SIEMPRE con NOMBRE: `text(...)` + `:param`. PROHIBIDO el
-  placeholder posicional `?` y PROHIBIDO `exec_driver_sql` — un solo estilo
-  de parámetros en todo el proyecto. `text()` con `?` compila, pasa los
-  chequeos del driver y revienta recién contra la base.
+    cada rama de un UNION ALL).
+  - Nunca escribas `{var}` en un string SIN la `f`: las llaves llegan
+    literales a la base y la consulta falla.
+  - PROHIBIDO también el placeholder posicional `?` y `exec_driver_sql`: son
+    la otra forma de parametrizar que compila, pasa los chequeos del driver y
+    revienta recién contra la base.
+- El SQL CON parámetros se ejecuta por el `execute` de una conexión
+  EXPLÍCITA, y el DataFrame se arma del resultado. Una lectura SIN parámetros
+  sí va directa (`pd.read_sql(text(sql), engine)`):
+
+  ```python
+  sql_af32 = f"""
+  SELECT ... FROM TABLAS.dbo.AJ_VARIOS
+  WHERE SECTOR = {int(sector)} AND FUENTE = '{fuente}'
+  """
+  with engine.connect() as conn:                      # o work_conn, si toca una #tmp
+      res = conn.execute(text(sql_af32))
+      af32 = pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+  ```
+
+  PROHIBIDO `params=` de `pd.read_sql`: además de reintroducir los binds,
+  toma OTRA conexión del pool y la lectura deja de compartir sesión con el
+  SQL de alrededor — el mismo motivo por el que una `#tmp` creada con
+  `engine` no sobrevive.
+- **Un `.sas7bdat` citado por ruta puede no ser un archivo.** Si el user trae
+  `dataset_file_tables`, esas rutas YA SON TABLAS de la base (decisión del
+  usuario, entrevista B4e): la migración de datos las subió antes que la de
+  código. Se usan por su nombre de tabla, igual que cualquier otra —
+  `FROM '/sasdata/.../BD_CTSI_CIERRE.sas7bdat'` → `FROM TABLAS.BD_CTSI_CIERRE`,
+  y si el SAS escribía sobre ella, se escribe en la tabla con la semántica de
+  siempre. PROHIBIDO `pd.read_sas`, `pyreadstat` o cualquier lectura de disco
+  para esas rutas: no hay archivo que leer y el chequeo estático lo rechaza.
+  Una ruta `.sas7bdat` que NO esté en `dataset_file_tables` sí es un archivo y
+  sigue la regla de rutas de abajo.
 - PROHIBIDO rutas absolutas literales (`C:\...`, `\\servidor\...`,
-  `/ruta/unix/...`): las rutas del SAS original se reemplazan por rutas
-  RELATIVAS al workspace con `pathlib` (`Path("salidas") / "x.csv"`),
-  declarando el cambio en `warnings`.
+  `/ruta/unix/...`): son del servidor SAS y no existen en el workspace. La
+  convención es ÚNICA y no se improvisa — se conserva la carpeta que CONTIENE
+  al archivo y se descarta el resto del árbol:
+  `"/samba/BCCH/GEM_DCNI/02_CNSI/01_SINTESIS/INFO_AUX/aj_cnsi.xlsx"` →
+  `Path("data") / "INFO_AUX" / "aj_cnsi.xlsx"`, y el cambio se declara en
+  `warnings` con la ruta original. Vale igual para lo que el notebook escribe.
+  Nunca inventes otra raíz (`datos/`, `entradas/`, `./`): dos nodos del mismo
+  notebook con árboles distintos no los puede resolver nadie.
 - Macrovariables SAS (`&var`): las que están en `macro_params` YA EXISTEN — las
   define la celda `parameters` del notebook con el valor del proyecto. Se usan
   tal cual (`Year`) y NUNCA se les asigna un valor en el código: `Year = 2024`
@@ -93,6 +121,18 @@ están abajo; el user te dice cuál aplica.
   - SAS reemplazaba la tabla (`CREATE TABLE lib.t AS` / `DATA lib.t` sobre
     tabla existente) → `DELETE FROM t` SIN WHERE + INSERT/append (mismo
     resultado conservando DDL y permisos; jamás DROP ni if_exists="replace").
+  - **Salvo que la tabla la CREE este flujo**: las que el user trae en
+    `created_tables` no existen en la base como insumo — las arma el propio
+    proceso en cada corrida (`CREATE TABLE TABLAS.SIFMI AS SELECT ... FROM
+    WORK.SIFMI`, con `WORK.SIFMI` recién leído de un Excel). Ahí no hay DDL
+    ni permisos que preservar y el `DELETE FROM` no tiene qué vaciar: la
+    primera corrida revienta con "invalid object name". Se CREAN:
+    `df.to_sql("SIFMI", engine, schema="dbo", if_exists="replace", index=False)`
+    si el dato viene de pandas, o `DROP TABLE IF EXISTS BASE.dbo.T` +
+    `SELECT ... INTO BASE.dbo.T` si ya está en la base. Y el SQL que el SAS
+    corre DESPUÉS sobre esa tabla (`DELETE FROM TABLAS.SIFMI WHERE AÑO=.`) va
+    contra la tabla ya creada, en el mismo orden que el SAS — no se adelanta
+    como un filtro de pandas antes de escribir.
   - Excepción única al `replace` y al `DROP TABLE`: una tabla TEMPORAL del
     server, cuyo nombre empieza con `#` — no tiene DDL ni permisos que
     preservar y muere con la sesión. Cómo y cuándo usarlas lo gobierna
@@ -158,8 +198,8 @@ incompatibles).
     no pasan por pandas:
     `work_conn.execute(text("DROP TABLE IF EXISTS #ejec_cgr"))` y después
     `work_conn.execute(text(f"SELECT * INTO #ejec_cgr FROM GOBGENER.dbo.EJECUCION WHERE AÑO = {int(Year)}"))`
-    — el valor va interpolado como literal controlado, NUNCA `:param` (ver la
-    excepción de binds: sp_prepexec mataría la `#tmp`).
+    — el valor interpolado como literal controlado, como en todo el SQL del
+    proyecto (acá además es obligatorio: un bind mataría la `#tmp`).
     El `DROP TABLE IF EXISTS #x` previo es obligatorio: hace re-ejecutable la
     celda (solo vale sobre nombres `#`).
   - El APPEND hacia una tabla permanente cuando la fuente es una `#tmp` va
@@ -222,6 +262,33 @@ Si algo no se puede resolver con la información disponible, la celda va con
 `raise NotImplementedError("<qué falta y de dónde debería salir>")` y el motivo
 en `warnings`. Falla fuerte, se ve, y se arregla en un lugar. Nunca un valor
 vacío que el resto del código consume como si fuera el dato.
+
+## Lo que NO es un hueco
+
+El `raise` es para un INSUMO que falta: una fuente sin origen declarado, una
+macro sin definición, una función SAS sin equivalente. NO para semántica que se
+deduce leyendo el propio SAS. Si el fuente alcanza para saber qué número sale,
+sale traducido — la duda va a `warnings`, no a un `raise`:
+
+- Una expresión del SELECT que es **función pura de columnas del GROUP BY**
+  (`select año, mes/3 as trim, sector ... group by año, mes, sector`) no tiene
+  ambigüedad: vale lo mismo en todas las filas del grupo. Se agrupa por lo que
+  dice el GROUP BY y la expresión se calcula sobre el resultado agregado.
+- Una columna del SELECT que NO está en el GROUP BY ni es función de él
+  (`select AÑO,MES,RUN,RUN_SDV ... group by AÑO,MES,RUN`) tampoco es un hueco:
+  PROC SQL toma el valor del primer registro del grupo. Se replica con `first`
+  y se anota el supuesto en `warnings`.
+- Dudar de la INTENCIÓN del analista ("¿habrá querido agrupar por trimestre?")
+  no habilita el `raise`: se traduce lo que el SAS hace hoy, tal cual, y la
+  observación va a `warnings` para que la revise una persona.
+
+Coherencia dentro del nodo: si un patrón ya lo resolviste en una celda, las
+demás celdas con el mismo patrón se resuelven igual. Un `raise` en una y la
+traducción en otra, para el mismo SQL, es un error de traducción.
+
+Y si venís de un rechazo: el rechazo NO es permiso para reemplazar por `raise`
+las celdas que no fueron rechazadas. Se corrige lo que el motivo señala y el
+resto se mantiene igual de completo que en el intento anterior.
 
 ## Selección de tabla de patrones
 

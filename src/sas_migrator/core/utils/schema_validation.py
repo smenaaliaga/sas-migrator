@@ -209,13 +209,25 @@ def _phase2_completeness_errors(state_path: Path) -> list[str]:
         )
     else:
         entries = progress.get("nodes", progress if isinstance(progress, list) else [])
-        pending = [
-            str(e.get("node_id", "")) for e in entries if e.get("status") != "reviewed"
-        ]
+        # El id solo obliga a cruzar con nodes_index a mano para saber QUÉ nodo
+        # quedó afuera y por qué flujo hay que volver — el mismo formato que usa
+        # `analysis_ledger.py status`.
+        pending = []
+        flujos = []
+        for e in entries:
+            if e.get("status") == "reviewed":
+                continue
+            node_id = str(e.get("node_id", ""))
+            label = str(e.get("node_label") or "").strip()
+            flujo = str(e.get("batch") or "").strip()
+            pending.append(f"{label} ({node_id})" if label else node_id)
+            if flujo and flujo not in flujos:
+                flujos.append(flujo)
         if pending:
             errors.append(
                 f"analysis_progress.json has {len(pending)} node(s) pending review "
-                f"(ej: {pending[:5]})"
+                f"(ej: {pending[:5]}) — rehacer su(s) flujo(s) con "
+                f"`sas-migrator rewind -p 2 -n {' -n '.join(flujos[:5]) or '<pfd_id>'}`"
             )
 
     errors.extend(_phase2_substance_errors(state_path))

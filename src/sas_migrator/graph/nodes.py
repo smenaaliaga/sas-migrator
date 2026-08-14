@@ -182,6 +182,12 @@ def phase6_generation(state: MigrationGraphState) -> dict:
             if counts.get("batch_number") is not None
             else f"{counts['translated']}/{counts['targets']} nodos"
         )
+        # Los revalidados no son del lote pero sí de la corrida: callarlos deja
+        # una nota que dice 10 donde se tradujeron 20.
+        if counts.get("revalidated"):
+            alcance += (
+                f" + {counts['revalidated']} revalidados de lotes anteriores"
+            )
         note = (
             "fase 6: notebooks generados (LLM/ensamblador) — "
             f"{alcance}, {counts['assembly_failures']} fallos estáticos"

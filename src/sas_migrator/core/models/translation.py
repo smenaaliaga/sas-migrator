@@ -57,6 +57,16 @@ class TranslationTarget(BaseModel):
     # override por nodo ya resuelto). Presente SOLO en nodos con datasets
     # WORK y lado SQL; "" = no aplica.
     temp_table_strategy: str = ""
+    # Los `.sas7bdat` que el nodo cita por RUTA y que la decisión B4e declaró
+    # tablas de la base ([{path, table}]). Presente SOLO en esos nodos; sin él
+    # el traductor volvería a leer la ruta como un archivo de disco.
+    dataset_file_tables: list[dict[str, str]] = Field(default_factory=list)
+    # Tablas de librería que ESTE nodo crea de cero — nadie las leyó antes en
+    # el flujo (``core.planning.created_tables``). El notebook las CREA
+    # (``if_exists="replace"`` / ``SELECT ... INTO``) en vez de asumirlas y
+    # hacerles DELETE + append, que la primera corrida revienta. Presente SOLO
+    # en esos nodos.
+    created_tables: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
