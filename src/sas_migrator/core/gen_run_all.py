@@ -20,6 +20,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from pathlib import Path
 
 from sas_migrator.core.utils.fsio import atomic_write_text
@@ -86,6 +87,26 @@ def discover_notebooks(output_dir: Path) -> list[str]:
     if flow.exists():
         return ["flow.ipynb"]
     return []
+
+
+def stray_notebooks(output_dir: Path, expected: Iterable[str]) -> list[str]:
+    """Notebooks en disco que el plan vigente ya no nombra.
+
+    ``NB-NN`` es POSICIONAL (NN = puesto del flujo entre los in-scope), así que
+    excluir un flujo entero renumera a todos los siguientes: los archivos con
+    la numeración vieja quedan en ``output/``, nadie los borra —el ensamblador
+    solo escribe— y ``discover_notebooks`` los vuelve a levantar por glob. El
+    resultado sería un ``run_all.py`` que ejecuta dos veces el mismo flujo, uno
+    de ellos con código de una versión anterior del plan.
+
+    ``expected``: rutas de notebook del plan (``output/NB-01_x.ipynb`` o solo
+    el nombre; se compara por nombre de archivo).
+    """
+    output_dir = Path(output_dir)
+    esperados = {Path(str(p)).name for p in expected}
+    return sorted(
+        p.name for p in output_dir.glob("NB-*.ipynb") if p.name not in esperados
+    )
 
 
 def write_run_all(output_dir: Path) -> list[str]:

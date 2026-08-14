@@ -140,6 +140,35 @@ def test_run_docs_writes_the_five_documents(tmp_path: Path) -> None:
         assert text.startswith("#") and "doc-writer" in text
 
 
+def test_run_docs_un_documento_truncado_conserva_los_anteriores(tmp_path: Path) -> None:
+    """Cada documento va en su propia llamada: un truncamiento en el tercero
+    deja README y LINEAGE en disco, nombra al culpable en needs_human y no
+    sigue pidiendo los que faltan — antes los cinco viajaban en una sola
+    llamada y el corte por max_tokens se los llevaba a todos."""
+    from sas_migrator.llm.contracts import DocOut
+
+    ws = tmp_path / "ws"
+    state = ws / "state"
+    state.mkdir(parents=True)
+    pedidos: list[str] = []
+
+    def docs(user: str):
+        head = json.loads(user.splitlines()[0])
+        pedidos.append(head["doc"])
+        if head["doc"] == "decisions":
+            raise NeedsHuman(task="docs", reason="output_truncated", attempts=1)
+        return DocOut(content=f"# {head['doc'].upper()}\n\nok\n")
+
+    runtime.set_caller(FakeCaller({"docs": docs}))
+    assert phases.run_docs(state, ws / "output", ws) is False
+    assert pedidos == ["readme", "lineage", "decisions"]
+    docs_dir = ws / "output" / "docs"
+    assert (docs_dir / "README.md").exists() and (docs_dir / "LINEAGE.md").exists()
+    assert not (docs_dir / "DECISIONS.md").exists()
+    items = unresolved(state, phase=8)
+    assert items and "decisions" in (items[0].detail or "")
+
+
 def test_run_docs_needs_human_falls_back_and_blocks(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     state = ws / "state"

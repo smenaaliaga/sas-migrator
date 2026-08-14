@@ -1,0 +1,29 @@
+id: dataframe-inline
+strategy: hybrid
+placement: hybrid
+node_label: Check analíticos con WORK bajado a DataFrame
+temp_table_strategy: dataframe
+input_datasets: [GOB.EJECUCION, GOB.CLASIF, WORK.EJEC_CGR]
+macro_params: [Year]
+sas_code: |
+  proc sql;
+  create table ejec_cgr as
+  select * from gob.ejecucion where año=&Year;
+
+  create table analit_faltante as
+  select t1.c_cuenta, count(*) as n
+  from ejec_cgr t1
+  left join gob.clasif t2 on t1.c_cuenta = t2.c_cuenta
+  where t2.c_analitico is null
+  group by t1.c_cuenta;
+
+  drop table ejec_cgr;
+  quit;
+expect:
+  cells_regex_all:
+    # el resultado baja a pandas (dataframe): con binds, vía conn.execute
+    - 'pd\.DataFrame'
+    - 'text\('
+  # el plan dijo DataFrames: ni temporales del server ni la conexión de sesión
+  forbid: ["to_parquet", "duckdb", "#ejec", "#tmp", "work_conn"]
+  min_cells: 1

@@ -10,13 +10,19 @@ código que no le corresponde. El caso testigo (Síntesis_M_CR18, nodo
     PROC SQL; UPDATE tablas.BD_CTSI SET C_CAGENTE='53' WHERE ...; QUIT;
     ... (decenas más de UPDATE/DELETE contra la misma tabla de BD)
 
-El primer bloque es una INGESTA: hay que leer un archivo ``.sas7bdat`` y subirlo,
-y eso solo se puede hacer con pandas — ningún servidor SQL sabe leer ese formato
+Si ese ``.sas7bdat`` es de verdad un archivo, el primer bloque es una INGESTA:
+hay que leerlo con pandas y subirlo — ningún servidor SQL sabe leer ese formato
 (SAS podía porque él mismo era el motor). Los bloques siguientes son SQL puro
 contra una tabla que vive en el server. Con un veredicto único, la evidencia de
 archivo del primer bloque contamina a los demás: el nodo sale ``hybrid``, el
 traductor baja la tabla completa a memoria y los ``UPDATE`` terminan como
 ``df.loc[mask, col] = valor``.
+
+Y si NO es un archivo —la migración de datos ya lo subió y hoy se consulta como
+``TABLAS.BD_CTSI_CIERRE``— tampoco hay ingesta que aislar. Eso lo decide el
+usuario en la tarjeta B4e y llega acá como ``dataset_tables``
+(``core.dataset_files``): con el mapeo puesto, el bloque de arriba es
+``sql_pushdown`` como cualquier otro.
 
 Este módulo corta el nodo en bloques ``PROC``/``DATA`` de primer nivel —las
 mismas fronteras que usa ``llm.phases.split_sas_blocks``, buscadas sobre
@@ -28,6 +34,7 @@ pandas seguida de N celdas de SQL, en vez de un notebook entero en memoria.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from sas_migrator.core.parser.placement import PlacementDecision, classify_placement
@@ -98,6 +105,9 @@ def classify_segments(
     db_engines: frozenset[str] | set[str] | None = None,
     *,
     sql_first: bool = False,
+    local_librefs: set[str] | None = None,
+    work_as_db: bool | None = None,
+    dataset_tables: Mapping[str, str] | None = None,
 ) -> list[CodeSegment]:
     """Placement bloque por bloque.
 
@@ -105,12 +115,19 @@ def classify_segments(
     los librefs declarados en CUALQUIER bloque del nodo se suman al set de BD
     que ve todo el nodo — si no, el primer ``PROC SQL`` vería su libref como
     desconocido y todo el nodo caería en ``ambiguous``.
+
+    ``dataset_tables`` es la decisión B4e ya resuelta: con ella, el bloque de
+    ingesta del ejemplo de arriba deja de ser una ingesta —el ``.sas7bdat`` es
+    una tabla más— y el nodo entero corre en la base.
     """
     tramos = split_code_segments(code)
     if not tramos:
         return []
 
-    parses = [(offset, texto, parse_sas_code(texto)) for offset, texto in tramos]
+    parses = [
+        (offset, texto, parse_sas_code(texto, dataset_tables))
+        for offset, texto in tramos
+    ]
     engines = db_engines if db_engines is not None else DEFAULT_DB_ENGINES
     db_libs = {lr.upper() for lr in (db_librefs or set())}
     for _, _, parse in parses:
@@ -121,7 +138,12 @@ def classify_segments(
     segments: list[CodeSegment] = []
     for i, (offset, texto, parse) in enumerate(parses):
         decision: PlacementDecision = classify_placement(
-            parse, db_libs, engines, sql_first=sql_first
+            parse,
+            db_libs,
+            engines,
+            sql_first=sql_first,
+            local_librefs=local_librefs,
+            work_as_db=work_as_db,
         )
         segments.append(
             CodeSegment(

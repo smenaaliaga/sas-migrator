@@ -89,6 +89,53 @@ def test_run_analysis_passes_real_gate2(ws: Path) -> None:
     assert proposed["improvements"][0]["status"] == "proposed"
 
 
+def test_reviews_llevan_el_nombre_del_flujo(ws: Path) -> None:
+    """El archivo se llama `<pfd_id>.json` (ancla estable, ilegible): sin el
+    label adentro hay que cruzar con nodes_index para saber de qué flujo es.
+    El stub y el runner real escriben la MISMA forma."""
+    state = ws / "state"
+    index = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    labels = {n["pfd_id"]: n.get("pfd_label", "") for n in index["nodes"] if n.get("pfd_id")}
+    assert any(labels.values()), "el fixture debe tener flujos con nombre"
+
+    def _labels_en_disco() -> dict[str, str]:
+        return {
+            doc["pfd_id"]: doc.get("pfd_label", "")
+            for doc in (
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in sorted((state / "analysis_reviews").glob("*.json"))
+            )
+        }
+
+    assert _labels_en_disco() == labels  # las escribió el stub del grafo
+
+    shutil.rmtree(state / "analysis_reviews")
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    }))
+    phases.run_analysis(state, ws)
+    assert _labels_en_disco() == labels
+
+
+def test_ledger_agrupa_pendientes_por_nombre_de_flujo(ws: Path, capsys) -> None:
+    """`ledger status` agrupaba por pfd_id: una lista de ids opacos no dice
+    qué flujo quedó a medias."""
+    state = ws / "state"
+    ledger.cmd_init(state, quiet=True)
+    entry = json.loads((state / "analysis_progress.json").read_text(encoding="utf-8"))
+    assert all(n["batch_label"] for n in entry["nodes"] if n["batch"])
+
+    for node in entry["nodes"]:
+        node["status"] = "pending"
+    (state / "analysis_progress.json").write_text(json.dumps(entry), encoding="utf-8")
+    ledger.cmd_status(state)
+    reportado = json.loads(capsys.readouterr().out)["pending_by_batch"]
+    assert "Flujo Principal" in reportado  # el label de EG, no ProcessFlowContainer-…
+    # Y los pendientes de cada flujo también: el id queda entre paréntesis
+    # porque es lo que recibe `mark --nodes`.
+    assert "Carga datos (CodeTask-1)" in reportado["Flujo Principal"]
+
+
 def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     """Mismo formato que la traducción: la fase 2 también son minutos de LLM
     y hasta acá no imprimía nada."""
@@ -107,6 +154,159 @@ def test_analisis_muestra_progreso_por_flujo(ws: Path, capsys) -> None:
     assert f"{total}/{total} listos" in err
     # La etiqueta es legible: el label del flujo y su tamaño, no el pfd_id.
     assert "nodos)" in err
+
+
+def _reviews_omitiendo(nodo: str, *, siempre: bool):
+    """Fake que se salta un nodo — lo que hace un modelo chico con un flujo
+    largo. Con ``siempre=False`` lo omite solo la PRIMERA vez que ve ese flujo,
+    para que el reintento acotado sí pueda completarlo."""
+    vistos: set[str] = set()
+
+    def _fake(user: str):
+        out = _reviews_fake(user)
+        pfd = _header(user)["pfd_id"]
+        primera = pfd not in vistos
+        vistos.add(pfd)
+        if siempre or primera:
+            out.reviews = [r for r in out.reviews if r.node_id != nodo]
+        return out
+
+    return _fake
+
+
+def test_analisis_reintenta_los_nodos_que_el_modelo_omitio(ws: Path) -> None:
+    """Un flujo con menos notas que nodos se daba por `ok`: el gate 2 —que
+    cuenta NODOS— bloqueaba recién al final de la fase, con todo pago. El
+    reintento va solo con los omitidos y el flujo cierra completo."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    (state / "analysis_progress.json").unlink()  # el ledger arranca en pending
+    ledger.cmd_init(state, quiet=True)
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_omitiendo("Query-1", siempre=False),
+        "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    counts = phases.run_analysis(state, ws)
+    ledger.cmd_sync(state, quiet=True)
+
+    assert counts["pfds_ok"] == counts["pfds_total"]
+    reintentos = [
+        c["user_content"] for c in caller.calls
+        if c["task"] == "analysis_reviews" and "REINTENTO" in c["user_content"]
+    ]
+    assert len(reintentos) == 1, "el reintento se pide una vez, no el flujo entero"
+    assert json.loads(reintentos[0].splitlines()[0])["node_ids"] == ["Query-1"]
+
+    progress = json.loads((state / "analysis_progress.json").read_text(encoding="utf-8"))
+    assert progress["pending"] == 0
+    passed, errors = check_gate(2, state)
+    assert passed, errors
+
+
+def test_analisis_incompleto_no_se_reporta_ok(ws: Path) -> None:
+    """Si ni con el reintento aparece la nota, el flujo FALLA a la vista y deja
+    needs_human — nunca un `ok` que el gate desmiente después. Lo revisado se
+    guarda igual: está pago."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    (state / "analysis_progress.json").unlink()  # el ledger arranca en pending
+    ledger.cmd_init(state, quiet=True)
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_omitiendo("Query-1", siempre=True),
+        "improvements": _improvements_fake,
+    }))
+    counts = phases.run_analysis(state, ws)
+    ledger.cmd_sync(state, quiet=True)
+
+    assert counts["pfds_ok"] < counts["pfds_total"]
+    pendientes = unresolved(state)
+    assert any(
+        i.reason == "incomplete_coverage" and "Query-1" in i.detail
+        for i in pendientes
+    ), pendientes
+    revisados = json.loads(
+        (state / "analysis_reviews" / "PFD-1.json").read_text(encoding="utf-8")
+    )["reviews"]
+    assert revisados and all(r["node_id"] != "Query-1" for r in revisados)
+    passed, errors = check_gate(2, state)
+    assert not passed
+    assert any("Query-1" in e and "rewind -p 2 -n PFD-1" in e for e in errors), errors
+
+
+def test_analisis_retoma_los_flujos_ya_completos(ws: Path) -> None:
+    """La fase 2 rehacía las 17 llamadas de un proyecto para arreglar UN flujo.
+    Un archivo que cubre todos sus nodos es artefacto ganado: no se re-pide."""
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    runtime.set_caller(FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    }))
+    phases.run_analysis(state, ws)
+
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    counts = phases.run_analysis(state, ws)
+    assert [c["task"] for c in caller.calls] == ["improvements"]
+    assert counts["pfds_ok"] == counts["pfds_total"]
+
+    # Un flujo migrable cuyas reviews están pero cuya descripción se perdió (un
+    # Ctrl-C antes de persistir el summary) tampoco es trabajo terminado.
+    summary = json.loads((state / "flow_summary.json").read_text(encoding="utf-8"))
+    for flow in summary["flows"]:
+        if flow.get("migratable_candidate"):
+            flow["description"] = ""
+    (state / "flow_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+    assert "analysis_reviews" in [c["task"] for c in caller.calls]
+    passed, errors = check_gate(2, state)
+    assert passed, errors
+
+    # `rewind -p 2 -n PFD-1` borra el archivo del flujo: ese sí se vuelve a pedir.
+    (state / "analysis_reviews" / "PFD-1.json").unlink()
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+    assert [c["task"] for c in caller.calls].count("analysis_reviews") == 1
+
+
+def test_un_pfd_grande_acota_el_prompt_de_analisis_completo(ws: Path) -> None:
+    """El extracto por nodo solo acotaba cada nodo: un PFD de 30 nodos grandes
+    armaba un user de ~600 KB sin que nada mirara el total. Si N × extracto
+    excede el techo del PFD (llm.analysis_total_chars), el extracto se reparte
+    en partes iguales (con piso) y el reparto se anuncia dentro del prompt."""
+    from sas_migrator.core.utils.node_io import dump_node, load_node
+
+    state = ws / "state"
+    shutil.rmtree(state / "analysis_reviews")
+    for path in (state / "nodes").glob("*.json"):
+        node = load_node(path, required=True)
+        node["code"] = "PROC SQL;\n" + ("  SELECT 1;\n" * 3000) + "QUIT;\n"
+        dump_node(path, node)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  analysis_total_chars: 8000\n", encoding="utf-8"
+    )
+
+    caller = FakeCaller({
+        "analysis_reviews": _reviews_fake, "improvements": _improvements_fake,
+    })
+    runtime.set_caller(caller)
+    phases.run_analysis(state, ws)
+
+    users = [c["user_content"] for c in caller.calls if c["task"] == "analysis_reviews"]
+    assert users
+    for user in users:
+        assert "se acotó a" in user, "el reparto se anuncia en el prompt"
+        assert "EXTRACTO" in user, "cada nodo declara su recorte"
+        assert len(user) < 20_000, "menos que UN nodo entero: el techo total manda"
 
 
 def test_analisis_en_paralelo_da_el_mismo_resultado(ws: Path) -> None:
@@ -301,6 +501,19 @@ def test_run_translation_static_failure_is_recorded(ws: Path) -> None:
         "el reintento le dice al modelo por quÃ© se lo rechazÃ³"
     )
 
+    # Los intentos rechazados quedan en disco: sin esto, el cÃ³digo que el
+    # modelo escribiÃ³ muere en memoria y el post-mortem de un needs_human es
+    # adivinar contra quÃ© regla peleaba (el trace guarda el hash, no el texto).
+    rechazados = sorted((state / "translations" / "rejected").glob("CodeTask-2-*.json"))
+    assert len(rechazados) == phases.MAX_TRANSLATION_RETRIES + 1
+    ultimo = json.loads(rechazados[-1].read_text(encoding="utf-8"))
+    assert ultimo["node_id"] == "CodeTask-2"
+    assert ultimo["intento"] == phases.MAX_TRANSLATION_RETRIES + 1
+    assert any("to_parquet" in m for m in ultimo["motivos"])
+    assert ultimo["translation"]["cells"] == ["df.to_parquet('x')\n"], (
+        "el cÃ³digo rechazado se guarda entero, no solo el motivo"
+    )
+
 
 def test_run_translation_retries_until_the_node_is_clean(ws: Path) -> None:
     """El reintento no es ceremonia: si el segundo intento sale bien, el nodo
@@ -360,6 +573,45 @@ def test_autoasignacion_se_cura_sin_gastar_reintento(ws: Path) -> None:
     assert any("autofix" in w and "ANIO = ANIO" in w for w in doc["warnings"])
 
 
+def test_ruta_absoluta_se_cura_sin_gastar_reintento(ws: Path) -> None:
+    """S1_b de Síntesis_M_CR18 agotó sus 3 intentos rebotando entre
+    `absolute_path` e `incomplete_translation`: cada rechazo re-emite el nodo
+    entero y arreglar un extremo rompía el otro. Reescribir la ruta es
+    mecánico, así que el intento se aprovecha."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    intentos: dict[str, int] = {}
+
+    def con_ruta_absoluta(user: str) -> NodeTranslation:
+        nt = _translation_fake(user)
+        nid = _header(user)["node_id"]
+        intentos[nid] = intentos.get(nid, 0) + 1
+        if nid == "CodeTask-2":
+            cell = 'base = pd.read_excel("/samba/BCCH/INFO_AUX/BD.xlsx")\n'
+            return nt.model_copy(update={"cells": [cell + nt.cells[0]]})
+        return nt
+
+    runtime.set_caller(
+        FakeCaller({"translation": con_ruta_absoluta, "verify": _verify_fake})
+    )
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert counts["translated"] == counts["targets"]
+    assert unresolved(state, phase=6) == []
+    assert intentos["CodeTask-2"] == 1, "la ruta se reescribe sin retraducir"
+
+    doc = json.loads(
+        (state / "translations" / "CodeTask-2.json").read_text(encoding="utf-8")
+    )
+    codigo = "".join(doc["cells"])
+    assert "/samba/" not in codigo
+    assert 'Path("data") / "INFO_AUX" / "BD.xlsx"' in codigo
+    assert "from pathlib import Path" in doc["imports"]
+    # La ruta original no se pierde: el revisor tiene que poder ver de dónde
+    # salía el archivo para poblar el árbol de datos del workspace.
+    assert any("autofix" in w and "/samba/" in w for w in doc["warnings"])
+
+
 def test_progreso_por_nodo_se_imprime_en_stderr(ws: Path, capsys) -> None:
     """Una corrida de N nodos sin señal de vida es una caja negra. Cada nodo
     anuncia ARRANQUE y cierre: un nodo grande son varios minutos, y avisar solo
@@ -376,6 +628,9 @@ def test_progreso_por_nodo_se_imprime_en_stderr(ws: Path, capsys) -> None:
         assert f"✔ [{n}/{total}]" in err, f"el nodo {n} no anunció su cierre"
     assert err.count(": ok") == total
     assert f"{total}/{total} listos" in err, "el cierre lleva el acumulado"
+    # Y con el nombre del nodo: `CodeTask-vRkhqURhrfdncIIr` no dice qué se está
+    # traduciendo. El id queda porque los labels de EG se repiten.
+    assert "Carga datos (CodeTask-1)" in err
 
 
 def test_progreso_en_paralelo_aparea_arranque_y_cierre(ws: Path, capsys) -> None:
@@ -392,8 +647,10 @@ def test_progreso_en_paralelo_aparea_arranque_y_cierre(ws: Path, capsys) -> None
 
     err = capsys.readouterr().err
     total = counts["targets"]
-    arranques = dict(re.findall(r"→ \[(\d+)/\d+\] (\S+)", err))
-    cierres = dict(re.findall(r"✔ \[(\d+)/\d+\] (\S+):", err))
+    # El id va entre paréntesis (la etiqueta es "Nombre del nodo (Id)"): es lo
+    # que aparea las dos líneas, no la primera palabra del nombre.
+    arranques = dict(re.findall(r"→ \[(\d+)/\d+\] .*\((\S+)\) …", err))
+    cierres = dict(re.findall(r"✔ \[(\d+)/\d+\] .*\((\S+)\):", err))
     assert len(arranques) == total and arranques == cierres, (
         "cada nodo tiene arranque y cierre con el MISMO número"
     )
@@ -420,6 +677,37 @@ def test_stale_bad_translation_on_disk_is_retranslated(ws: Path) -> None:
     assert unresolved(state, phase=6) == []
     regenerada = json.loads((trans_dir / "CodeTask-2.json").read_text(encoding="utf-8"))
     assert regenerada["cells"], "el .json vacÃ­o se reemplazÃ³ por una traducciÃ³n real"
+
+
+def test_una_traduccion_que_pisa_un_parametro_se_retraduce_sola(ws: Path) -> None:
+    """El caso real: el plan no declaraba `&Year` (venía de una evidencia
+    recortada), el traductor puso `Year = 2024` y esa traducción quedó cacheada
+    como buena. Arreglado el plan, la vieja tiene que caerse sola: el chequeo
+    corre contra el plan VIGENTE, así que no hay que borrar nada a mano."""
+    state = ws / "state"
+    plan_path = state / "translation_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    for t in plan["targets"]:
+        if t["node_id"] == "CodeTask-2":
+            t["macro_params"] = ["ANIO"]
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+    trans_dir = state / "translations"
+    shutil.rmtree(trans_dir, ignore_errors=True)
+    trans_dir.mkdir(parents=True)
+    (trans_dir / "CodeTask-2.json").write_text(
+        json.dumps({
+            "node_id": "CodeTask-2", "node_label": "viejo", "strategy": "pandas",
+            "cells": ["ANIO = 2024  # parámetro\ndf = leer(ANIO)\n"],
+        }),
+        encoding="utf-8",
+    )
+
+    runtime.set_caller(FakeCaller({"translation": _translation_fake, "verify": _verify_fake}))
+    phases.run_translation(state, ws / "output", ws)
+
+    regenerada = json.loads((trans_dir / "CodeTask-2.json").read_text(encoding="utf-8"))
+    assert not any("ANIO = 2024" in c for c in regenerada["cells"])
 
 
 def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: Path) -> None:
@@ -463,6 +751,146 @@ def test_verificador_revise_dispara_una_retraduccion_y_queda_en_el_sidecar(ws: P
     by_id = {r["node_id"]: r for r in doc["reviews"]}
     assert by_id["CodeTask-2"]["verdict"] == "approve"
     assert by_id["CodeTask-2"]["revised"] is True
+
+
+def test_la_fase_declara_sus_tareas_antes_del_progreso(ws: Path) -> None:
+    """`anunciar_config` existía para que la fase adelantara el anuncio y era
+    código muerto: el anuncio salía indentado dentro del primer item de
+    progreso — justo lo que su docstring decía resolver."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    caller = FakeCaller({"translation": _translation_fake, "verify": _verify_fake})
+    runtime.set_caller(caller)
+    phases.run_translation(state, ws / "output", ws)
+    assert "translation" in caller.anunciadas and "verify" in caller.anunciadas
+
+
+def test_un_api_error_en_un_nodo_no_cancela_los_demas(ws: Path) -> None:
+    """Un 429 persistente (tras los 8 reintentos del SDK) subía por
+    future.result() y cancelaba TODOS los pendientes: una corrida de horas se
+    perdía por un nodo. Ahora ese nodo va a needs_human(api_error) y el resto
+    se traduce igual."""
+    import anthropic
+    import httpx
+
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+
+    def flaky(user: str):
+        head = _header(user)
+        if head["node_id"] == "CodeTask-2":
+            raise anthropic.APIConnectionError(
+                request=httpx.Request("POST", "https://api.anthropic.com")
+            )
+        return _translation_fake(user)
+
+    runtime.set_caller(FakeCaller({"translation": flaky, "verify": _verify_fake}))
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert counts["translated"] == counts["targets"] - 1
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].reason == "api_error"
+    assert "APIConnectionError" in items[0].detail
+
+
+def test_un_nodo_terco_escala_al_modelo_configurado_antes_de_needs_human(ws: Path) -> None:
+    """`llm.escalation_by_task.translation` formaliza el «Sonnet para los
+    nodos tercos»: agotados los reintentos con el modelo base, UN intento más
+    con el modelo fuerte antes de rendirse."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  escalation_by_task: {translation: claude-sonnet-5}\n",
+        encoding="utf-8",
+    )
+
+    def terco(user: str):
+        nt = _translation_fake(user)
+        if _header(user)["node_id"] == "CodeTask-2":
+            return nt.model_copy(update={"cells": ["def roto(:\n"]})
+        return nt
+
+    caller = FakeCaller({"translation": terco, "verify": _verify_fake})
+    runtime.set_caller(caller)
+    phases.run_translation(state, ws / "output", ws)
+
+    de_ese_nodo = [
+        c for c in caller.calls
+        if c["task"] == "translation" and '"node_id": "CodeTask-2"' in c["user_content"]
+    ]
+    assert [c["model"] for c in de_ese_nodo] == [None, None, None, "claude-sonnet-5"]
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].attempts == 4
+
+
+def test_un_nodo_terco_agota_su_presupuesto_y_los_demas_siguen(ws: Path) -> None:
+    """El peor caso por nodo era ~20 llamadas de 128k de salida sin más techo
+    que el presupuesto global — que corta la corrida entera. Con
+    llm.max_calls_per_node, el nodo terco cae a needs_human y el resto sigue."""
+    state = ws / "state"
+    shutil.rmtree(state / "translations", ignore_errors=True)
+    (ws / "project_config.yaml").write_text(
+        "llm:\n  max_calls_per_node: 2\n", encoding="utf-8"
+    )
+    llamadas = {"CodeTask-2": 0}
+
+    def terco(user: str):
+        head = _header(user)
+        nt = _translation_fake(user)
+        if head["node_id"] == "CodeTask-2":
+            llamadas["CodeTask-2"] += 1
+            # sintaxis rota: el chequeo estático rechaza y fuerza el retry
+            return nt.model_copy(update={"cells": ["def roto(:\n"]})
+        return nt
+
+    runtime.set_caller(FakeCaller({"translation": terco, "verify": _verify_fake}))
+    counts = phases.run_translation(state, ws / "output", ws)
+
+    assert llamadas["CodeTask-2"] == 2, "el tope corta la tercera llamada"
+    assert counts["translated"] == counts["targets"] - 1
+    items = unresolved(state, phase=6)
+    assert [i.node_id for i in items] == ["CodeTask-2"]
+    assert items[0].reason == "node_budget_exhausted"
+
+
+def test_nodo_partido_se_verifica_por_tramos_con_veredicto_agregado() -> None:
+    """El verificador tiene el mismo techo de prompt que el traductor: un nodo
+    partido se revisa tramo a tramo — nunca el SAS entero de una — y el
+    veredicto agregado es revise si CUALQUIER tramo lo pide, con la confianza
+    del peor y cada issue diciendo de qué tramo vino."""
+    from sas_migrator.core.models.translation import Confidence, NodeTranslation
+    from sas_migrator.llm.contracts import TranslationVerdict, VerifyIssue
+
+    tramos_sas = ["PROC SQL; SELECT 1; QUIT;\n", "DATA b; SET a; RUN;\n"]
+    partes = [
+        NodeTranslation(node_id="N", cells=["x = 1\n"]),
+        NodeTranslation(node_id="N", cells=["y = x\n"]),
+    ]
+    vistos: list[str] = []
+
+    def verify(user: str) -> TranslationVerdict:
+        vistos.append(user)
+        if "DATA b" in user:
+            return TranslationVerdict(
+                node_id="N", verdict="revise",
+                issues=[VerifyIssue(kind="missing_logic", detail="falta el SET")],
+                confidence="low",
+            )
+        return TranslationVerdict(node_id="N", verdict="approve", confidence="high")
+
+    caller = FakeCaller({"verify": verify})
+    v = phases._verify_tramos(
+        caller, {"node_id": "N"}, list(zip(tramos_sas, partes, strict=True))
+    )
+
+    assert len(vistos) == 2, "una llamada por tramo"
+    assert all(("PROC SQL" in u) != ("DATA b" in u) for u in vistos), \
+        "cada llamada ve SOLO su tramo, nunca el SAS entero"
+    assert v.verdict == "revise"
+    assert v.confidence == Confidence.LOW
+    assert v.issues and v.issues[0].detail == "[tramo 2/2] falta el SET"
 
 
 def test_traduccion_paralela_produce_lo_mismo_que_secuencial(ws: Path) -> None:

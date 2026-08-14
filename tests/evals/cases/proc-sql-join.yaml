@@ -13,6 +13,7 @@ sas_code: |
     group by a.id, b.region;
   quit;
 expect:
-  cells_regex_all: ["read_sql|exec_driver_sql|execute", "(?i)where", "(?i)join"]
-  forbid: ["to_parquet", "duckdb"]
+  # el valor del &periodo va interpolado en el SQL, no como bind
+  cells_regex_all: ['text\(', '\{int\(periodo\)\}', "(?i)where", "(?i)join"]
+  forbid: ["to_parquet", "duckdb", "exec_driver_sql", ":periodo"]
   min_cells: 1

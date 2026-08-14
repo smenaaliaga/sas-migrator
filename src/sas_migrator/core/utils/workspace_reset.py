@@ -32,8 +32,12 @@ DECISION_ARTIFACTS = (
     "ignored_nodes.yaml",
     "placement_decisions.yaml",
     "db_connections.yaml",
+    "api_connections.yaml",
     "approved_improvements.yaml",
     "cell_logging.yaml",
+    "macro_params.yaml",
+    "translation_batches.yaml",
+    "preprocess_playbook.yaml",
 )
 
 

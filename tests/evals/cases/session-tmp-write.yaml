@@ -1,0 +1,35 @@
+id: session-tmp-write
+strategy: hybrid
+placement: hybrid
+node_label: Check analíticos con WORK temporal de sesión
+temp_table_strategy: session_sql
+input_datasets: [GOB.EJECUCION, GOB.CLASIF, WORK.EJEC_CGR]
+macro_params: [Year]
+sas_code: |
+  proc sql;
+  create table ejec_cgr as
+  select * from gob.ejecucion where año=&Year;
+
+  create table analit_faltante as
+  select t1.c_cuenta, count(*) as n
+  from ejec_cgr t1
+  left join gob.clasif t2 on t1.c_cuenta = t2.c_cuenta
+  where t2.c_analitico is null
+  group by t1.c_cuenta;
+
+  drop table ejec_cgr;
+  quit;
+expect:
+  cells_regex_all:
+    - 'work_conn'
+    - '(?i)INTO #'
+    - '(?i)DROP TABLE IF EXISTS #'
+    - 'text\('
+  # ':year' prohibido: un bind en el SELECT INTO # pasa por sp_prepexec y la
+  # #tmp muere con el scope — el macro param va interpolado ({int(Year)})
+  forbid: ["to_parquet", "duckdb", ":year"]
+  # jamás una '#' por engine: es el bug de conexión que motivó la estrategia
+  cells_regex_none:
+    - 'to_sql\(\s*["'']#[^"'']*["'']\s*,\s*engine'
+    - '#\w+"?\)?,\s*engine'
+  min_cells: 2

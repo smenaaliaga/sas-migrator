@@ -56,3 +56,17 @@ def load_node(path: Path, *, required: bool = False) -> dict | None:
 def dump_node(path: Path, node: dict) -> None:
     """Escritura atómica del nodo, codificado a ``code_lines``."""
     dump_json(path, encode_node_code(node))
+
+
+def work_inputs(node: dict) -> list[str]:
+    """Entradas ``WORK.*`` del nodo — lo que lo ata al notebook de su flujo.
+
+    ``WORK`` es de sesión (un schema temporal del servidor con ``sql``, memoria
+    del proceso con ``pandas``): la tabla existe solo mientras corre el
+    notebook que la creó. Un nodo que lee ``WORK.X`` no se puede mover a otro
+    notebook sin arrastrar a quien la produce, y esa es justo la pregunta que
+    decide el ruteo de las consultas de inspección en la fase 5.
+    """
+    return sorted({
+        str(i) for i in (node.get("inputs") or []) if str(i).upper().startswith("WORK.")
+    })

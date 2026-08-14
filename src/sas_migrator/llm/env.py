@@ -6,8 +6,8 @@ un `.env` en vez de exportarlas a mano en cada terminal.
 
 Precedencia (la primera que define una variable gana):
 
-1. El entorno del proceso — un `ANTHROPIC_API_KEY` ya exportado siempre manda,
-   así que CI y `$env:...` puntual no se ven pisados por ningún archivo.
+1. El entorno del proceso — un `ANTHROPIC_FOUNDRY_API_KEY` ya exportado siempre
+   manda, así que CI y `$env:...` puntual no se ven pisados por ningún archivo.
 2. `<workspace>/.env` — por si una migración usa una cuenta distinta.
 3. `.env` buscado hacia arriba desde el directorio actual (el del repo, cuando
    se corre desde ahí).
@@ -89,3 +89,16 @@ def user_env_hint() -> str:
     return (
         f"Para una key por máquina (sirve desde cualquier carpeta): {USER_ENV}"
     )
+
+
+def detect_foundry_resource(workspace: Path | str | None = None) -> str | None:
+    """El recurso de Azure declarado en el entorno, si lo hay.
+
+    `ANTHROPIC_FOUNDRY_RESOURCE` ya pisa la config en el cliente y en el
+    preflight; leerlo acá deja que `init` lo escriba en el YAML, que es donde
+    el usuario lo va a buscar. No es secreto: es un nombre de infraestructura.
+    """
+    import os
+
+    load_env(workspace)
+    return os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or None

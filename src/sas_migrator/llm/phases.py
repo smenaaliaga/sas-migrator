@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
+from sas_migrator.core import batches
+from sas_migrator.core.assembly.notebook import DATA_ROOT_DEFAULT
 from sas_migrator.core.models.translation import Confidence, NodeTranslation
 from sas_migrator.core.utils import fsio
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
@@ -25,7 +29,7 @@ from sas_migrator.core.utils.node_io import load_node
 from sas_migrator.llm import prompt_builder, runtime
 from sas_migrator.llm.contracts import (
     DiagnosesOut,
-    DocsOut,
+    DocOut,
     FileMappingBatch,
     ImprovementsOut,
     PfdAnalysisOut,
@@ -58,8 +62,10 @@ MAX_TRANSLATION_RETRIES = 2
 
 # En el prompt de ANÁLISIS entran todos los nodos de un PFD a la vez, y el
 # objetivo es revisar (clasificar, detectar mejoras), no reproducir el código.
-# Ahí sí se recorta, pero el recorte se anuncia dentro del prompt.
-ANALYSIS_EXCERPT_CHARS = 20_000
+# El extracto por nodo y el techo del PFD entero se configuran por proyecto
+# (llm.analysis_excerpt_chars / llm.analysis_total_chars); el piso por nodo
+# no — debajo de él ya no queda código que analizar.
+ANALYSIS_EXCERPT_MIN = 2_000
 
 
 def _load_json(path: Path):
@@ -100,6 +106,21 @@ def _node_code(state_dir: Path, node_id: str) -> str:
     if not path.exists():
         return ""
     return str((load_node(path, required=True) or {}).get("code") or "")
+
+
+def _user_note(state_dir: Path, node_id: str) -> str | None:
+    """Descripción manual del nodo escrita en la entrevista (translation_notes).
+
+    Para una tarea nativa de EG o un nodo sin código, es la ÚNICA información
+    que existe — se escribía en nodes/<id>.json y ningún consumidor la leía:
+    el traductor recibía "(sin código)" y la promesa de la tarjeta («lo
+    traducimos con tu descripción») era mentira.
+    """
+    path = state_dir / "nodes" / f"{node_id}.json"
+    if not path.exists():
+        return None
+    note = str((load_node(path) or {}).get("translation_notes") or "").strip()
+    return note or None
 
 
 def _node_excerpt(state_dir: Path, node_id: str, limit: int) -> str:
@@ -265,33 +286,107 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
 
     from sas_migrator.core.config import load_project_config
 
-    max_workers = max(1, int(load_project_config(workspace).llm.max_workers))
+    cfg_llm = load_project_config(workspace).llm
+    max_workers = max(1, int(cfg_llm.max_workers))
+    excerpt_chars = int(cfg_llm.analysis_excerpt_chars)
+    total_chars = int(cfg_llm.analysis_total_chars)
     summary_lock = threading.Lock()  # flow_summary es UN dict compartido
 
+    def _label(pfd_id: str) -> str:
+        # El pfd_id (ProcessFlowContainer-2o1NZYl9FKnoVXKH) es ilegible: el
+        # nombre que el usuario le puso al flujo en EG dice de qué se trata.
+        return str(by_pfd[pfd_id][0].get("pfd_label") or pfd_id)
+
     def _etiqueta(pfd_id: str) -> str:
-        # El pfd_id (ProcessFlowContainer-2o1NZYl9FKnoVXKH) es ilegible en
-        # consola; el label del flujo con su tamaño dice de qué se trata.
-        nodos = by_pfd[pfd_id]
-        label = str(nodos[0].get("pfd_label") or pfd_id)
-        return f"{label} ({len(nodos)} nodos)"
+        return f"{_label(pfd_id)} ({len(by_pfd[pfd_id])} nodos)"
+
+    def _flujo_completo(pfd_id: str) -> bool:
+        """¿El archivo en disco ya tiene nota para TODOS los nodos del flujo?
+
+        Y su descripción de negocio, cuando el gate 2 la exige: las reviews se
+        escriben por flujo pero el summary se persiste al final de la fase, así
+        que un Ctrl-C entremedio deja reviews sin descripción — retomar ese
+        flujo sin pedirla lo dejaría bloqueando para siempre.
+        """
+        flow = flows_by_pfd.get(pfd_id) or {}
+        if flow.get("migratable_candidate") and not str(flow.get("description") or "").strip():
+            return False
+        try:
+            doc = fsio.load_json(reviews_dir / f"{pfd_id}.json") or {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False  # ilegible = no ganado; se vuelve a pedir
+        con_nota = {
+            str(r.get("node_id") or "").strip()
+            for r in doc.get("reviews", [])
+            if str(r.get("note") or "").strip()
+        }
+        return all(str(n["id"]) in con_nota for n in by_pfd[pfd_id])
+
+    def _prompt_flujo(pfd_id: str, pfd_nodes: list[dict], aviso: str = "") -> str:
+        head = prompt_builder.header_line(
+            {"pfd_id": pfd_id, "node_ids": [str(n["id"]) for n in pfd_nodes]}
+        )
+        # Cap del PFD entero: N nodos × extracto no puede pasar el techo total.
+        limite = excerpt_chars
+        aviso_reparto = ""
+        if limite * len(pfd_nodes) > total_chars:
+            limite = max(ANALYSIS_EXCERPT_MIN, total_chars // len(pfd_nodes))
+            aviso_reparto = (
+                f"\n⚠ PFD grande ({len(pfd_nodes)} nodos): el extracto por nodo "
+                f"se acotó a {limite} caracteres para que el flujo entero entre "
+                "en un prompt. Los recortes se anuncian dentro de cada nodo.\n"
+            )
+        body = "\n\n".join(
+            f"### {n['id']} — {n.get('label', '')} ({n.get('node_type', '?')})\n"
+            "```sas\n"
+            f"{_node_excerpt(state_dir, str(n['id']), limite)}\n```"
+            for n in pfd_nodes
+        )
+        return f"{head}\n{aviso}\n{aviso_reparto}{body}"
 
     def _do_pfd(pfd_id: str) -> bool | None:
         pfd_nodes = by_pfd[pfd_id]
         expected_ids = [str(n["id"]) for n in pfd_nodes]
-        head = prompt_builder.header_line({"pfd_id": pfd_id, "node_ids": expected_ids})
-        body = "\n\n".join(
-            f"### {n['id']} — {n.get('label', '')} ({n.get('node_type', '?')})\n"
-            "```sas\n"
-            f"{_node_excerpt(state_dir, str(n['id']), ANALYSIS_EXCERPT_CHARS)}\n```"
-            for n in pfd_nodes
-        )
-        try:
-            out = caller.call(
+        por_id = {str(n["id"]): n for n in pfd_nodes}
+        notas: dict[str, str] = {}
+        descripcion = ""
+
+        def _pedir(nodes: list[dict], aviso: str = "") -> PfdAnalysisOut:
+            return caller.call(
                 task="analysis_reviews",
                 system_blocks=prompt_builder.build_analysis_system(),
-                user_content=f"{head}\n\n{body}",
+                user_content=_prompt_flujo(pfd_id, nodes, aviso),
                 output_model=PfdAnalysisOut,
             )
+
+        def _cosechar(out: PfdAnalysisOut) -> None:
+            nonlocal descripcion
+            for r in out.reviews:
+                if r.node_id in por_id and str(r.note or "").strip():
+                    notas[r.node_id] = r.note
+            if not descripcion:
+                descripcion = out.flow_description
+
+        try:
+            _cosechar(_pedir(pfd_nodes))
+            faltantes = [nid for nid in expected_ids if nid not in notas]
+            if faltantes:
+                # El modelo devolvió menos notas que nodos. Pedir el flujo
+                # entero de nuevo repetiría el mismo salto y tiraría lo bueno:
+                # el reintento va SOLO con los omitidos, que además reciben el
+                # extracto completo por ser pocos. Sin esto el flujo se daba por
+                # "ok" con un nodo sin revisar y el gate 2 —que cuenta nodos, no
+                # flujos— bloqueaba la corrida al final de la fase.
+                _cosechar(
+                    _pedir(
+                        [por_id[nid] for nid in faltantes],
+                        aviso=(
+                            "\n⚠ REINTENTO: la respuesta anterior de este flujo "
+                            f"omitió {len(faltantes)} nodo(s). Devuelve una nota "
+                            "para CADA node_id de esta lista, sin excepción.\n"
+                        ),
+                    )
+                )
         except NeedsHuman as exc:
             record_needs_human(
                 state_dir, phase=2, task="analysis_reviews", node_id=None,
@@ -299,29 +394,79 @@ def run_analysis(state_dir: Path, workspace: Path) -> dict:
                 attempts=exc.attempts,
             )
             return None
+        except Exception as exc:
+            # Mismo aislamiento que la traducción: un APIError en un flujo no
+            # cancela el análisis de los demás.
+            if not _is_api_error(exc):
+                raise
+            record_needs_human(
+                state_dir, phase=2, task="analysis_reviews", node_id=None,
+                reason="api_error",
+                detail=f"PFD {pfd_id}: {type(exc).__name__}: {exc}",
+            )
+            return None
 
-        known = set(expected_ids)
-        reviews = [
-            {"node_id": r.node_id, "note": r.note}
-            for r in out.reviews
-            if r.node_id in known
-        ]
-        # Un archivo por flujo: independientes, sin lock.
-        _dump_json(reviews_dir / f"{pfd_id}.json", {"pfd_id": pfd_id, "reviews": reviews})
+        # Un archivo por flujo: independientes, sin lock. El nombre del archivo
+        # es el pfd_id (ancla estable), así que el label va DENTRO: sin él hay
+        # que cruzar con nodes_index.json para saber de qué flujo se trata.
+        # Se escribe aunque falte alguno: lo que el modelo sí revisó está pago,
+        # y la corrida siguiente lo retoma.
+        _dump_json(
+            reviews_dir / f"{pfd_id}.json",
+            {
+                "pfd_id": pfd_id,
+                "pfd_label": _label(pfd_id),
+                "reviews": [
+                    {"node_id": nid, "note": notas[nid]}
+                    for nid in expected_ids
+                    if nid in notas
+                ],
+            },
+        )
+        faltantes = [nid for nid in expected_ids if nid not in notas]
+        if faltantes:
+            record_needs_human(
+                state_dir, phase=2, task="analysis_reviews", node_id=faltantes[0],
+                reason="incomplete_coverage",
+                detail=(
+                    f"PFD {pfd_id} ({_label(pfd_id)}): el analista no devolvió "
+                    f"nota para {len(faltantes)} de {len(expected_ids)} nodos "
+                    f"tras el reintento: {', '.join(faltantes)}"
+                ),
+                attempts=2,
+            )
+            return None
         with summary_lock:
             flow = flows_by_pfd.get(pfd_id)
             if flow is not None and not str(flow.get("description") or "").strip():
-                flow["description"] = out.flow_description
+                flow["description"] = descripcion
         return True
 
     # Un flujo por llamada (no un nodo), así que son pocas y grandes: 84 nodos
     # de un proyecto real son 17 llamadas. El orden de completado varía con el
     # pool, pero cada flujo escribe su propio archivo y el summary se persiste
     # al final — el resultado en disco es el mismo con cualquier max_workers.
+    # El anuncio de con qué corre cada tarea va ANTES del bloque de progreso:
+    # dentro del primer item se leía como propiedad de ese item, no de la fase.
+    caller.anunciar_config("analysis_reviews", "improvements")
+    # Retomar como la fase 6: un flujo cuyo archivo ya cubre TODOS sus nodos es
+    # artefacto GANADO (core/reset.py) y no se vuelve a pedir. Sin esto, volver
+    # por UN flujo incompleto costaba las 17 llamadas del proyecto entero.
+    # Para rehacer uno igual: `sas-migrator rewind -p 2 -n <pfd_id>`.
+    retomados = [p for p in sorted(by_pfd) if _flujo_completo(p)]
+    pendientes = [p for p in sorted(by_pfd) if p not in set(retomados)]
+    if retomados:
+        import sys
+
+        print(
+            f"  ↩ {len(retomados)}/{len(by_pfd)} flujos ya analizados: se retoman "
+            "de state/analysis_reviews/",
+            file=sys.stderr, flush=True,
+        )
     resultados = _correr_con_progreso(
-        sorted(by_pfd), _do_pfd, etiqueta=_etiqueta, max_workers=max_workers
+        pendientes, _do_pfd, etiqueta=_etiqueta, max_workers=max_workers
     )
-    pfds_ok = sum(1 for _, ok in resultados if ok)
+    pfds_ok = len(retomados) + sum(1 for _, ok in resultados if ok)
 
     _dump_json(summary_path, summary)
 
@@ -516,27 +661,103 @@ def _review_notes(state_dir: Path) -> dict[str, str]:
 
 # Dependencias listadas en el contexto de un nodo. Más allá de este techo el
 # prompt crece sin que el modelo pueda usarlas todas; el recorte se anuncia.
+# Configurable por proyecto: translation.max_deps_in_context.
 MAX_DEPS_IN_CONTEXT = 12
 
 
-def _deps_context(target: dict, targets_by_id: dict[str, dict]) -> dict | None:
-    """Qué DataFrames/tablas deja cada dependencia del nodo (cap declarado)."""
-    deps = [str(d) for d in (target.get("dependencies") or [])]
+def _deps_context(
+    target: dict,
+    targets_by_id: dict[str, dict],
+    cap: int = MAX_DEPS_IN_CONTEXT,
+    dep_variables: Callable[[str], set[str]] | None = None,
+) -> dict | None:
+    """Qué DataFrames/tablas deja cada dependencia del nodo (cap declarado).
+
+    El cap existe porque el prompt no puede crecer sin techo, pero cortar por
+    el orden del plan —``sorted()`` sobre ids aleatorios de EG— elegía las 12
+    dependencias por accidente alfabético. En un lote real de 28 nodos, 6
+    perdieron así al ÚNICO productor de un dataset que consumían, y el modelo
+    terminó adivinando el nombre del DataFrame (``comparar_programa`` por
+    ``compara_programa``, que voló el ensamblado por ``undefined_name``) o
+    inventando una tabla en la BD para leerlo.
+
+    Ahora entran PRIMERO las dependencias que producen algo de
+    ``input_datasets``; el resto rellena hasta el cap. Dentro de cada grupo se
+    conserva el orden del plan, así que el prompt sigue siendo determinista.
+
+    ``dep_variables``: los nombres que las celdas ya traducidas de una
+    dependencia dejan ligados. Confirma el nombre REAL de la variable en vez de
+    que el modelo derive el snake_case de memoria.
+    """
+    deps = [str(d) for d in (target.get("dependencies") or []) if d in targets_by_id]
+    consumidos = {str(d).upper() for d in (target.get("input_datasets") or [])}
+
+    def deja_algo_que_consumo(dep_target: dict) -> set[str]:
+        deja = {str(o).upper() for o in (dep_target.get("output_datasets") or [])}
+        deja |= {str(o).upper() for o in (dep_target.get("output_tables") or [])}
+        return deja & consumidos
+
+    directas = [d for d in deps if deja_algo_que_consumo(targets_by_id[d])]
+    resto = [d for d in deps if d not in set(directas)]
+    elegidas = (directas + resto)[:cap]
+
     ctx: dict[str, object] = {}
-    for dep in deps[:MAX_DEPS_IN_CONTEXT]:
-        dep_target = targets_by_id.get(dep)
-        if dep_target is None:
-            continue
-        ctx[dep] = {
+    for dep in elegidas:
+        dep_target = targets_by_id[dep]
+        entrada: dict[str, object] = {
             "label": dep_target.get("node_label", ""),
             "deja_datasets": dep_target.get("output_datasets", []),
             "deja_tablas_bd": dep_target.get("output_tables", []),
         }
-    if len(deps) > MAX_DEPS_IN_CONTEXT:
-        ctx["_omitidas"] = (
-            f"{len(deps) - MAX_DEPS_IN_CONTEXT} dependencias más no listadas"
+        aporta = sorted(deja_algo_que_consumo(dep_target))
+        if aporta:
+            entrada["produce_lo_que_este_nodo_consume"] = aporta
+        if dep_variables is not None:
+            ligados = dep_variables(dep)
+            en_memoria = {
+                str(ds): _dataset_variable(ds)
+                for ds in (dep_target.get("output_datasets") or [])
+                if _dataset_variable(ds) in ligados
+            }
+            if en_memoria:
+                # El nombre REAL con el que quedó en el notebook, no el que el
+                # modelo deduciría del dataset SAS.
+                entrada["en_memoria"] = en_memoria
+        ctx[dep] = entrada
+    omitidas = len(deps) - len(elegidas)
+    if omitidas > 0:
+        detalle = (
+            "todas producen datasets que este nodo consume: subí "
+            "translation.max_deps_in_context"
+            if len(directas) > cap
+            else "ninguna produce un dataset que este nodo consuma"
         )
+        ctx["_omitidas"] = f"{omitidas} dependencias más no listadas ({detalle})"
     return ctx or None
+
+
+def _dataset_variable(dataset: str) -> str:
+    """Nombre Python del dataset según el contrato: ``WORK.VENTAS`` → ``ventas``."""
+    return str(dataset).split(".")[-1].lower()
+
+
+def _dep_bound_names(trans_dir: Path, dep_id: str) -> set[str]:
+    """Nombres que la traducción YA persistida de ``dep_id`` deja definidos.
+
+    Se relee del disco en cada nodo a propósito: con ``llm.max_workers`` > 1 una
+    dependencia puede terminar mientras este nodo espera turno, y el dict en
+    memoria del caller recién se completa al final de la fase.
+    """
+    from sas_migrator.core.validation.symbols import undefined_in_cells
+
+    path = trans_dir / f"{dep_id}.json"
+    if not path.exists():
+        return set()
+    try:
+        nt = NodeTranslation.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValidationError):
+        return set()  # una traducción ilegible no puede frenar al consumidor
+    return undefined_in_cells(list(nt.cells), set())[1]
 
 
 def _approved_improvements(state_dir: Path) -> list[dict]:
@@ -568,6 +789,54 @@ class TranslationSetup:
     max_workers: int = 1
     cell_logging: bool = False  # decisión B5b, viaja en el plan
     db_url: str = ""  # cadena de conexión por defecto del proyecto (§2c)
+    max_calls_per_node: int = 10  # tope de llamadas LLM por nodo (0 = sin tope)
+    escalation_model: str = ""  # modelo del intento extra tras agotar reintentos
+    max_code_chars: int = MAX_CODE_CHARS  # translation.max_code_chars
+    max_retries: int = MAX_TRANSLATION_RETRIES  # translation.max_retries
+    max_deps: int = MAX_DEPS_IN_CONTEXT  # translation.max_deps_in_context
+    # alias de BD → tablas que existen, para el chequeo de tablas inventadas
+    known_tables: dict[str, set[str]] = field(default_factory=dict)
+    # decisión B4d:temp-tables GLOBAL del plan — fallback del chequeo de
+    # temporales para nodos cuyo target no trae el campo (no tocan WORK)
+    temp_table_strategy: str = ""
+    # translation.data_root — raíz relativa a la que el autofix manda las
+    # rutas absolutas que el traductor copió del SAS
+    data_root: str = DATA_ROOT_DEFAULT
+
+
+class _NodeBudget:
+    """Proxy del caller que corta las llamadas de UN nodo al llegar al tope.
+
+    Sin él, el peor caso por nodo era ~20 llamadas de 128k tokens de salida
+    (3 intentos × 3 reintentos de validación, más verify, más el ciclo de
+    revise) sin ningún techo salvo el presupuesto GLOBAL de la corrida — que
+    corta la corrida entera, no el nodo que la está quemando. Al agotarse, el
+    nodo cae a ``needs_human(node_budget_exhausted)`` y los demás siguen.
+    """
+
+    def __init__(self, caller, node_id: str, limit: int) -> None:
+        self._caller = caller
+        self._node_id = node_id
+        self._limit = max(0, int(limit))
+        self.calls = 0
+
+    def call(self, **kwargs):
+        if self._limit and self.calls >= self._limit:
+            raise NeedsHuman(
+                task=str(kwargs.get("task", "translation")),
+                reason="node_budget_exhausted",
+                attempts=self.calls,
+                detail=(
+                    f"el nodo {self._node_id} ya consumió {self.calls} llamadas "
+                    f"(tope llm.max_calls_per_node={self._limit}). Revisarlo a "
+                    "mano o subir el tope."
+                ),
+            )
+        self.calls += 1
+        return self._caller.call(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._caller, name)
 
 
 def _plan_needs_db(plan: dict) -> bool:
@@ -618,13 +887,24 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
     # unresolvable_import los acepta y requirements.txt los documenta si se usan.
     allowed = sorted(set(tcfg.allowed_imports) | set(sdk_packages(state_dir)))
     cell_logging = bool(plan.get("cell_logging"))
+    # Librefs que el usuario marcó como libros Excel en B4b: para el placement
+    # son "no BD" como cualquier ruta, pero el traductor necesita saber que se
+    # leen con pd.read_excel y no inventarles una conexión.
+    from sas_migrator.core.planning import load_artifact
+
+    decisions = load_artifact(state_dir / "placement_decisions.yaml") or {}
+    from sas_migrator.core.interview.initial import business_context
+
     context_block = prompt_builder.build_project_context(
         connections=conns,
         improvements=_approved_improvements(state_dir),
         macro_param_values=plan.get("macro_param_values") or {},
         allowed_imports=allowed,
         api_connections=load_api_connections(state_dir),
+        excel_prefixes=[str(p) for p in decisions.get("excel_prefixes", [])],
         cell_logging=cell_logging,
+        business_context=business_context(state_dir) or None,
+        data_root=str(tcfg.data_root).strip("/\\ ") or DATA_ROOT_DEFAULT,
     )
     return TranslationSetup(
         system=prompt_builder.build_translation_system(
@@ -636,7 +916,40 @@ def _translation_context(state_dir: Path, plan: dict) -> TranslationSetup:
         max_workers=max(1, int(cfg.llm.max_workers)),
         cell_logging=cell_logging,
         db_url=_default_db_url(cfg, conns),
+        max_calls_per_node=max(0, int(cfg.llm.max_calls_per_node)),
+        escalation_model=str(cfg.llm.escalation_by_task.get("translation") or ""),
+        max_code_chars=int(tcfg.max_code_chars),
+        max_retries=max(0, int(tcfg.max_retries)),
+        max_deps=max(0, int(tcfg.max_deps_in_context)),
+        known_tables=_known_tables(conns, plan),
+        temp_table_strategy=str(plan.get("temp_table_strategy") or ""),
+        data_root=str(tcfg.data_root).strip("/\\ ") or DATA_ROOT_DEFAULT,
     )
+
+
+def _known_tables(conns: list[dict], plan: dict) -> dict[str, set[str]]:
+    """Alias de BD → tablas que existen de verdad, para el chequeo estático.
+
+    Dos fuentes, ambas confiables: el catálogo que la entrevista dejó en
+    ``db_connections.yaml`` y las tablas que el plan aprobado declara como
+    ``output_tables`` (un flujo que CREA una tabla nueva no la tiene en el
+    catálogo, y marcarla como inventada sería un falso positivo caro).
+
+    Un alias sin tablas declaradas queda FUERA: no se sabe nada de él, y ante
+    la duda el chequeo se calla.
+    """
+    catalogo: dict[str, set[str]] = {}
+    for conn in conns:
+        alias = str(conn.get("alias") or "").upper()
+        tablas = {str(t).upper() for t in (conn.get("tables") or [])}
+        if alias and tablas:
+            catalogo.setdefault(alias, set()).update(tablas)
+    for target in plan.get("targets", []):
+        for ref in target.get("output_tables") or []:
+            partes = str(ref).upper().split(".")
+            if len(partes) >= 2 and partes[0] in catalogo:
+                catalogo[partes[0]].add(partes[-1])
+    return catalogo
 
 
 def _translate_node(
@@ -644,13 +957,24 @@ def _translate_node(
     iteration_note: str | None = None,
     review_note: str | None = None,
     dependencies_context: dict | None = None,
-) -> NodeTranslation:
+    model: str | None = None,
+    max_code_chars: int = MAX_CODE_CHARS,
+    user_note: str | None = None,
+) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo, partiéndolo por bloques si no entra en un prompt.
+
+    Devuelve ``(merged, tramos)`` donde ``tramos`` son los pares
+    ``(sas_del_tramo, traducción_del_tramo)`` en orden — el verificador los
+    necesita para revisar un nodo partido con el mismo techo de prompt que
+    tuvo el traductor, en vez de recibir el nodo entero de una.
 
     Lanza ``NeedsHuman`` si el código no admite un corte honesto: mejor bloquear
     el gate que entregar un notebook que cubre parte del nodo sin decirlo.
     """
-    trozos = [code] if len(code) <= MAX_CODE_CHARS else split_sas_blocks(code, MAX_CODE_CHARS)
+    trozos = (
+        [code] if len(code) <= max_code_chars
+        else split_sas_blocks(code, max_code_chars)
+    )
     if not trozos:
         raise NeedsHuman(
             task="translation",
@@ -658,9 +982,9 @@ def _translate_node(
             attempts=0,
             detail=(
                 f"{len(code)} caracteres de SAS y ningún corte posible en frontera "
-                f"PROC/DATA bajo {MAX_CODE_CHARS}: hay un bloque indivisible más "
+                f"PROC/DATA bajo {max_code_chars}: hay un bloque indivisible más "
                 "grande que el techo. Partir el nodo a mano en el .egp o subir "
-                "MAX_CODE_CHARS."
+                "translation.max_code_chars en project_config.yaml."
             ),
         )
 
@@ -685,15 +1009,63 @@ def _translate_node(
                 target, trozo, db_aliases, iteration_note=nota,
                 review_note=review_note,
                 dependencies_context=dependencies_context,
+                user_note=user_note,
             ),
             output_model=NodeTranslation,
+            model=model,
         ))
-    return merge_translations(partes)
+    return merge_translations(partes), list(zip(trozos, partes, strict=True))
+
+
+def _macro_params_by_id(plan: dict) -> dict[str, list[str]]:
+    return {
+        str(t.get("node_id")): [str(v) for v in (t.get("macro_params") or [])]
+        for t in plan.get("targets", [])
+    }
+
+
+def _temp_strategy_by_id(plan: dict) -> dict[str, str]:
+    """node_id → estrategia de temporales EFECTIVA (target o global del plan).
+
+    El global cubre también los nodos sin el campo (no tocan WORK): una
+    traducción que igual usa `#` con `engine` es el bug de conexión, tenga o
+    no datasets WORK declarados.
+    """
+    global_ = str(plan.get("temp_table_strategy") or "")
+    return {
+        str(t.get("node_id")): str(t.get("temp_table_strategy") or global_)
+        for t in plan.get("targets", [])
+    }
+
+
+def _dataset_files_by_id(plan: dict) -> dict[str, list[dict]]:
+    """node_id → los `.sas7bdat` del nodo que HOY son tablas (decisión B4e)."""
+    return {
+        str(t.get("node_id")): list(t.get("dataset_file_tables") or [])
+        for t in plan.get("targets", [])
+        if t.get("dataset_file_tables")
+    }
+
+
+def _created_tables_by_id(plan: dict) -> dict[str, list[str]]:
+    """node_id → tablas de librería que ESE nodo crea de cero (plan)."""
+    return {
+        str(t.get("node_id")): [str(x) for x in (t.get("created_tables") or [])]
+        for t in plan.get("targets", [])
+        if t.get("created_tables")
+    }
 
 
 def _load_valid_translations(
-    trans_dir: Path, allowed_imports: list[str] | None = None
-) -> dict[str, NodeTranslation]:
+    trans_dir: Path,
+    allowed_imports: list[str] | None = None,
+    macro_params_by_id: dict[str, list[str]] | None = None,
+    known_tables: dict[str, set[str]] | None = None,
+    temp_strategy_by_id: dict[str, str] | None = None,
+    data_root: str = DATA_ROOT_DEFAULT,
+    dataset_files_by_id: dict[str, list[dict]] | None = None,
+    created_by_id: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, NodeTranslation], dict[str, str]]:
     """Traducciones persistidas que HOY pasan el chequeo estático.
 
     Retomar una corrida no debe heredar la basura de corridas viejas: un .json
@@ -703,16 +1075,31 @@ def _load_valid_translations(
     se re-traduce — es auto-sanador, no amerita needs_human. No se borra el
     archivo — sirve para mirar qué salió mal, y la próxima traducción lo
     sobrescribe.
+
+    "HOY" es la clave y por eso los ``macro_params`` vienen del plan VIGENTE:
+    una traducción que se hizo cuando el plan no declaraba el parámetro se cae
+    sola en la corrida siguiente, sin que nadie tenga que borrar el archivo a
+    mano.
+
+    Devuelve ``(válidas, descartadas)``. Lo descartado se informa —y no solo se
+    omite— porque "el nodo se vuelve a traducir" es cierto únicamente si alguien
+    lo pone en la cola: cuando una regla nueva del gate invalida traducciones de
+    un lote ya cerrado, el descarte silencioso las borraba del notebook.
     """
     import sys
 
     from pydantic import ValidationError
 
-    from sas_migrator.core.assembly.notebook import check_node_translation
+    from sas_migrator.core.assembly.notebook import (
+        check_node_translation,
+        hoist_cell_imports,
+        relativize_absolute_paths,
+    )
 
     translations: dict[str, NodeTranslation] = {}
+    descartadas: dict[str, str] = {}
     if not trans_dir.exists():
-        return translations
+        return translations, descartadas
     for path in sorted(trans_dir.glob("*.json")):
         try:
             nt = NodeTranslation.model_validate(_load_json(path))
@@ -722,10 +1109,34 @@ def _load_valid_translations(
                 f"({exc.__class__.__name__}) — se re-traduce",
                 file=sys.stderr,
             )
+            # La clave es el nombre del archivo: el .json no se pudo leer, así
+            # que su node_id no existe todavía. Es el mismo id por construcción
+            # (`translations/<node_id>.json`).
+            descartadas[path.stem] = f"archivo ilegible ({exc.__class__.__name__})"
             continue
-        if check_node_translation(nt, allowed_imports) is None:
+        # El mismo autofix que corre al traducir, antes de juzgar lo persistido:
+        # si no, un .json de una corrida anterior se descarta —y se re-traduce
+        # entero— por un import que se arregla moviendo la línea.
+        nt = hoist_cell_imports(nt)
+        nt = relativize_absolute_paths(nt, data_root)
+        macro = (macro_params_by_id or {}).get(nt.node_id)
+        estrategia = (temp_strategy_by_id or {}).get(nt.node_id)
+        fallo = check_node_translation(
+            nt, allowed_imports, macro, known_tables,
+            temp_table_strategy=estrategia or None,
+            dataset_file_tables=(dataset_files_by_id or {}).get(nt.node_id),
+            created_tables=(created_by_id or {}).get(nt.node_id),
+        )
+        if fallo is None:
             translations[nt.node_id] = nt
-    return translations
+        else:
+            print(
+                f"traducción obsoleta en {path.name} "
+                f"({fallo.reason}) — se re-traduce",
+                file=sys.stderr,
+            )
+            descartadas[nt.node_id] = f"{fallo.reason}: {fallo.detail}"
+    return translations, descartadas
 
 
 def _translate_checked(
@@ -734,8 +1145,21 @@ def _translate_checked(
     review_note: str | None = None,
     dependencies_context: dict | None = None,
     allowed_imports: list[str] | None = None,
-) -> NodeTranslation:
+    escalation_model: str = "",
+    max_code_chars: int = MAX_CODE_CHARS,
+    max_retries: int = MAX_TRANSLATION_RETRIES,
+    user_note: str | None = None,
+    known_tables: dict[str, set[str]] | None = None,
+    temp_table_fallback: str = "",
+    data_root: str = DATA_ROOT_DEFAULT,
+    on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
+) -> tuple[NodeTranslation, list[tuple[str, NodeTranslation]]]:
     """Traduce un nodo y NO devuelve nada que no pase el chequeo estático.
+
+    Devuelve ``(nt, tramos)`` — los tramos del intento aceptado viajan al
+    verificador (nodo partido = verificación por tramo). El strip de
+    autoasignaciones corre sobre el merged; los tramos quedan como salieron
+    del modelo, que para comparar semántica contra su SAS alcanza.
 
     El gate del ensamblador es local al nodo, así que se puede correr acá — el
     momento en que todavía sirve de algo. Corrido solo al ensamblar, un nodo
@@ -745,9 +1169,17 @@ def _translate_checked(
     Los motivos del rechazo (TODOS, no solo el primero: un nodo con 4
     problemas se corrige en una ronda, no en cuatro) vuelven al modelo como
     instrucción del reintento. Agotados los intentos, ``NeedsHuman``.
+
+    ``on_reject``: recibe cada intento rechazado con sus motivos. Sin esto, el
+    código que el modelo escribió muere en memoria y el post-mortem de un
+    ``needs_human`` queda en adivinar contra qué regla peleaba (el trace guarda
+    el hash del prompt, no el texto).
     """
     from sas_migrator.core.assembly.notebook import (
         check_node_translation_all,
+        declare_used_imports,
+        hoist_cell_imports,
+        relativize_absolute_paths,
         strip_self_assignments,
     )
     from sas_migrator.core.validation.coverage import (
@@ -759,15 +1191,44 @@ def _translate_checked(
     plan_strategy = str(target.get("strategy") or "")
     outputs = [str(d) for d in (target.get("output_datasets") or [])]
     incompleto = False
-    for intento in range(1, MAX_TRANSLATION_RETRIES + 2):
-        nt = _translate_node(
+    # Con escalada configurada, el último intento corre con el modelo fuerte:
+    # formaliza el "Sonnet para los nodos tercos" que se hacía a mano.
+    base = max_retries + 1
+    total = base + (1 if escalation_model else 0)
+    for intento in range(1, total + 1):
+        modelo = escalation_model if intento > base else None
+        if modelo:
+            import sys
+
+            print(
+                f"  ↗ {target.get('node_id')}: escalando a {modelo} "
+                "(agotados los intentos con el modelo base)",
+                file=sys.stderr, flush=True,
+            )
+        nt, tramos = _translate_node(
             caller, system=system, target=target, code=code,
             db_aliases=db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
+            model=modelo, max_code_chars=max_code_chars, user_note=user_note,
         )
         # El tic 'X = X' se cura acá, no en el retry: reintentar por esto quema
         # intentos (y plata) en un problema que una pasada de AST resuelve.
         nt = strip_self_assignments(nt)
+        # Mismo criterio para el import escrito dentro de una celda: mover la
+        # línea al campo `imports` cumple la regla sin gastar un intento. En
+        # Síntesis_M_CR18 esa sola línea tiró un intento que cubría el 98% del
+        # nodo, y el reintento —que re-emite las 194 celdas— volvió con el 24%.
+        nt = hoist_cell_imports(nt)
+        # Mismo criterio para la ruta absoluta que el traductor copió del SAS:
+        # reescribirla a `Path("data") / …` es mecánico. En Síntesis_M_CR18,
+        # S1_b quemó sus 3 intentos rebotando entre esta regla y la de
+        # completitud — cada rechazo re-emite un nodo de 19 tablas y arreglar
+        # un extremo rompía el otro.
+        nt = relativize_absolute_paths(nt, data_root)
+        # Mismo criterio para el módulo permitido que el código usa y el campo
+        # `imports` no declara: se deduce del AST. Sin esto el nodo se guarda
+        # así y recién el ensamblado lo mata por undefined_name, sin reintento.
+        nt = declare_used_imports(nt, allowed_imports)
         motivos: list[str] = []
         if plan_strategy and nt.strategy and nt.strategy != plan_strategy:
             motivos.append(
@@ -783,7 +1244,14 @@ def _translate_checked(
             motivos.append(f"incomplete_translation: {faltante}")
         motivos.extend(
             f"{f.reason}: {f.detail}"
-            for f in check_node_translation_all(nt, allowed_imports)
+            for f in check_node_translation_all(
+                nt, allowed_imports, target.get("macro_params"), known_tables,
+                temp_table_strategy=(
+                    target.get("temp_table_strategy") or temp_table_fallback or None
+                ),
+                dataset_file_tables=target.get("dataset_file_tables"),
+                created_tables=target.get("created_tables"),
+            )
         )
         if not motivos:
             # Pasó el gate, pero si igual falta alguna tabla el revisor tiene
@@ -791,10 +1259,15 @@ def _translate_checked(
             aviso = coverage_warning(outputs, list(nt.cells))
             if aviso and aviso not in nt.warnings:
                 nt = nt.model_copy(update={"warnings": [*nt.warnings, aviso]})
-            return nt
+            return nt, tramos
         motivo = "\n".join(f"    {i}. {m}" for i, m in enumerate(motivos, start=1))
+        if on_reject is not None:
+            try:
+                on_reject(intento, nt, motivos)
+            except OSError:
+                pass  # el post-mortem es un extra: no puede tumbar la traducción
 
-        if intento > MAX_TRANSLATION_RETRIES:
+        if intento >= total:
             raise NeedsHuman(
                 task="translation",
                 # La causa más informativa manda: "static_check_failed" sobre un
@@ -812,6 +1285,21 @@ def _translate_checked(
         )
         nota = f"{aviso}\n\n{iteration_note}" if iteration_note else aviso
     raise AssertionError("inalcanzable")  # pragma: no cover
+
+
+def _is_api_error(exc: BaseException) -> bool:
+    """¿Error del API de Anthropic que ya agotó los reintentos del SDK?
+
+    Antes subía por ``future.result()`` y cancelaba TODOS los nodos
+    pendientes: un 429 persistente en un nodo tiraba la fase entera. Import
+    diferido: el extra ``llm`` puede no estar instalado (stub_mode nunca
+    llega acá).
+    """
+    try:
+        import anthropic
+    except ImportError:  # pragma: no cover - con stub no hay APIError posible
+        return False
+    return isinstance(exc, anthropic.APIError)
 
 
 def _should_verify(mode: str, nt: NodeTranslation) -> bool:
@@ -835,10 +1323,44 @@ def _verify_once(caller, target: dict, code: str, nt: NodeTranslation):
     )
 
 
+def _verify_tramos(caller, target: dict, tramos: list[tuple[str, NodeTranslation]]):
+    """Verifica un nodo partido tramo a tramo, con veredicto agregado.
+
+    El verificador tiene el mismo techo de prompt que el traductor: el caso
+    que motivó el split (144 KB de SAS) se traducía en partes pero se
+    verificaba entero, así que justo los nodos más difíciles recibían la
+    revisión menos confiable. ``revise`` si CUALQUIER tramo lo pide; cada
+    issue lleva su tramo; la confianza es la mínima.
+    """
+    from sas_migrator.llm.contracts import TranslationVerdict, VerifyIssue
+
+    orden = [Confidence.LOW, Confidence.MEDIUM, Confidence.HIGH]
+    total = len(tramos)
+    issues: list[VerifyIssue] = []
+    verdict = "approve"
+    peor = Confidence.HIGH
+    for i, (trozo, parte) in enumerate(tramos, start=1):
+        v = _verify_once(caller, target, trozo, parte)
+        if v.verdict == "revise":
+            verdict = "revise"
+        issues.extend(
+            VerifyIssue(kind=iss.kind, detail=f"[tramo {i}/{total}] {iss.detail}")
+            for iss in v.issues
+        )
+        if orden.index(v.confidence) < orden.index(peor):
+            peor = v.confidence
+    return TranslationVerdict(
+        node_id=str(target.get("node_id")),
+        verdict=verdict, issues=issues, confidence=peor,
+    )
+
+
 def _verify_and_revise(
     caller, *, setup: TranslationSetup, target: dict, code: str,
     nt: NodeTranslation, review_note: str | None,
     dependencies_context: dict | None,
+    tramos: list[tuple[str, NodeTranslation]] | None = None,
+    on_reject: Callable[[int, NodeTranslation, list[str]], None] | None = None,
 ) -> tuple[NodeTranslation, dict]:
     """Verifica la traducción; con veredicto ``revise``, UNA re-traducción con
     los issues como nota y re-verificación. Devuelve (nt_final, registro).
@@ -860,11 +1382,27 @@ def _verify_and_revise(
             "revised": revised,
         }
 
+    def _verificar(nt_actual: NodeTranslation, tramos_actuales) -> object:
+        if tramos_actuales and len(tramos_actuales) > 1:
+            return _verify_tramos(caller, target, tramos_actuales)
+        return _verify_once(caller, target, code, nt_actual)
+
     try:
-        v = _verify_once(caller, target, code, nt)
+        v = _verificar(nt, tramos)
     except NeedsHuman as exc:
         rec = _record("unverified", [], nt.confidence, False)
         rec["issues"] = [{"kind": "other", "detail": f"verificador falló: {exc.reason}"}]
+        return nt, rec
+    except Exception as exc:
+        # El verificador es una red extra: un APIError suyo no puede tirar una
+        # traducción que ya pasó los chequeos — queda unverified, como
+        # cualquier otro fallo del verificador.
+        if not _is_api_error(exc):
+            raise
+        rec = _record("unverified", [], nt.confidence, False)
+        rec["issues"] = [
+            {"kind": "other", "detail": f"verificador falló: {type(exc).__name__}"}
+        ]
         return nt, rec
     if v.verdict == "approve":
         return nt, _record("approve", v.issues, v.confidence, False)
@@ -876,20 +1414,33 @@ def _verify_and_revise(
         + "\nRe-traducí el nodo completo corrigiéndolos."
     )
     try:
-        revised = _translate_checked(
+        revised, tramos_rev = _translate_checked(
             caller, system=setup.system, target=target, code=code,
             db_aliases=setup.db_aliases, iteration_note=nota,
             review_note=review_note, dependencies_context=dependencies_context,
             allowed_imports=setup.allowed,
+            max_code_chars=setup.max_code_chars,
+            max_retries=setup.max_retries,
+            known_tables=setup.known_tables,
+            temp_table_fallback=setup.temp_table_strategy,
+            on_reject=on_reject,
         )
     except NeedsHuman:
         # La revisión no mejoró: se conserva la traducción original con el
         # veredicto revise a la vista (audit medium) — no un notebook sin nodo.
         return nt, _record("revise", v.issues, v.confidence, False)
+    except Exception as exc:
+        if not _is_api_error(exc):
+            raise
+        return nt, _record("revise", v.issues, v.confidence, False)
     try:
-        v2 = _verify_once(caller, target, code, revised)
+        v2 = _verificar(revised, tramos_rev)
         return revised, _record(v2.verdict, v2.issues, v2.confidence, True)
     except NeedsHuman:
+        return revised, _record("unverified", v.issues, v.confidence, True)
+    except Exception as exc:
+        if not _is_api_error(exc):
+            raise
         return revised, _record("unverified", v.issues, v.confidence, True)
 
 
@@ -943,31 +1494,77 @@ def _translate_pending(
     trans_dir.mkdir(exist_ok=True)
     sidecar_lock = threading.Lock()
 
+    rejected_dir = trans_dir / "rejected"
+
+    def _guardar_rechazo(nid: str, etapa: str):
+        """Callback que deja en disco cada intento que el chequeo rechazó."""
+        def _guardar(intento: int, nt: NodeTranslation, motivos: list[str]) -> None:
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            _dump_json(
+                rejected_dir / f"{nid}-{etapa}{intento}.json",
+                {
+                    "node_id": nid,
+                    "etapa": etapa,  # t = traducción, r = ciclo revise del verificador
+                    "intento": intento,
+                    "motivos": motivos,
+                    "translation": json.loads(nt.model_dump_json()),
+                },
+            )
+        return _guardar
+
     def _do_node(nid: str) -> NodeTranslation | None:
         target = targets_by_id.get(nid)
         if target is None:
             return None
         code = _node_code(state_dir, nid)
-        deps_ctx = _deps_context(target, targets_by_id)
+        deps_ctx = _deps_context(
+            target, targets_by_id, setup.max_deps,
+            dep_variables=lambda dep: _dep_bound_names(trans_dir, dep),
+        )
+        caller_nodo = _NodeBudget(caller, nid, setup.max_calls_per_node)
         try:
-            nt = _translate_checked(
-                caller, system=setup.system, target=target,
+            nt, tramos = _translate_checked(
+                caller_nodo, system=setup.system, target=target,
                 code=code, db_aliases=setup.db_aliases,
                 iteration_note=iteration_note,
                 review_note=review_notes.get(nid),
                 dependencies_context=deps_ctx,
                 allowed_imports=setup.allowed,
+                escalation_model=setup.escalation_model,
+                max_code_chars=setup.max_code_chars,
+                max_retries=setup.max_retries,
+                user_note=_user_note(state_dir, nid),
+                known_tables=setup.known_tables,
+                temp_table_fallback=setup.temp_table_strategy,
+                data_root=setup.data_root,
+                on_reject=_guardar_rechazo(nid, "t"),
             )
         except NeedsHuman as exc:
             record_needs_human(
                 state_dir, phase=phase, task="translation", node_id=nid,
+                node_label=str(target.get("node_label") or ""),
                 reason=exc.reason, detail=exc.detail, attempts=exc.attempts,
+            )
+            return None
+        except Exception as exc:
+            # Un APIError tras los 8 reintentos del SDK es problema de ESTE
+            # nodo: registrado y a la cola — los demás pendientes siguen.
+            # Antes subía por future.result() y cancelaba la fase entera.
+            if not _is_api_error(exc):
+                raise
+            record_needs_human(
+                state_dir, phase=phase, task="translation", node_id=nid,
+                node_label=str(target.get("node_label") or ""),
+                reason="api_error",
+                detail=f"{type(exc).__name__}: {exc}",
+                attempts=caller_nodo.calls,
             )
             return None
         if _should_verify(setup.verify_mode, nt):
             nt, rec = _verify_and_revise(
-                caller, setup=setup, target=target, code=code, nt=nt,
+                caller_nodo, setup=setup, target=target, code=code, nt=nt,
                 review_note=review_notes.get(nid), dependencies_context=deps_ctx,
+                tramos=tramos, on_reject=_guardar_rechazo(nid, "r"),
             )
             with sidecar_lock:  # el sidecar es UN archivo: read-modify-write serializado
                 reviews[nid] = rec
@@ -985,8 +1582,18 @@ def _translate_pending(
     traducidos_ok: set[str] = set()
     pending = [nid for nid in pending_ids if nid in targets_by_id]
 
+    def _etiqueta(nid: str) -> str:
+        # El node_id (CodeTask-vRkhqURhrfdncIIr) es ilegible: el nombre que el
+        # usuario le puso al nodo en EG dice de qué se trata. Se conserva el id
+        # porque los labels de EG se repiten y es la clave de
+        # translations/<id>.json y de needs_human.
+        label = str(targets_by_id[nid].get("node_label") or "").strip()
+        return f"{label} ({nid})" if label else nid
+
+    tareas = ["translation"] + (["verify"] if setup.verify_mode != "off" else [])
+    caller.anunciar_config(*tareas)
     for nid, nt in _correr_con_progreso(
-        pending, _do_node, etiqueta=lambda nid: nid, max_workers=setup.max_workers
+        pending, _do_node, etiqueta=_etiqueta, max_workers=setup.max_workers
     ):
         if nt is not None:
             translations[nid] = nt
@@ -1001,6 +1608,7 @@ def _translate_pending(
         verdicts={
             nid: str(rec.get("verdict", "")) for nid, rec in reviews.items()
         },
+        known_tables=setup.known_tables,
     )
     for failure in failures:
         # El nodo YA está en el notebook, marcado como degradado: needs_human
@@ -1008,6 +1616,9 @@ def _translate_pending(
         nota = "" if failure.emitted else " — no emitible: la celda levanta NotImplementedError"
         record_needs_human(
             state_dir, phase=phase, task="assembly", node_id=failure.node_id,
+            node_label=str(
+                targets_by_id.get(failure.node_id, {}).get("node_label") or ""
+            ),
             reason="static_check_failed",
             detail=f"{failure.reason}: {failure.detail}{nota}",
         )
@@ -1035,25 +1646,81 @@ def _translate_pending(
     return translations, translated_now, len(failures)
 
 
+def _targets_en(plan: dict, pfd_ids: set[str] | None) -> list[dict]:
+    """Targets del plan que viven en esos flujos. ``None`` = todos (sin lotes)."""
+    return [
+        t
+        for t in plan.get("targets", [])
+        if pfd_ids is None or str(t.get("pfd_id") or "") in pfd_ids
+    ]
+
+
 def run_translation(state_dir: Path, output_dir: Path, workspace: Path) -> dict:
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
-    translations = _load_valid_translations(state_dir / "translations", setup.allowed)
+    translations, descartadas = _load_valid_translations(
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
+        setup.known_tables, _temp_strategy_by_id(plan), setup.data_root,
+        _dataset_files_by_id(plan), _created_tables_by_id(plan),
+    )
+    # El plan es el universo completo (el gate 5 lo exige); el lote decide qué
+    # se traduce AHORA. Las traducciones de lotes cerrados que siguen válidas no
+    # se tocan, así que el ensamblado reemite sus notebooks idénticos.
+    del_lote = _targets_en(plan, batches.current_pfd_ids(state_dir))
+    # Pero la cola es el scope ENTERO (cerrados ∪ abierto), no solo el lote
+    # abierto: una regla nueva del gate estático puede invalidar traducciones de
+    # un lote ya entregado, y esas quedan fuera de `translations`. Si nadie las
+    # re-traduce, el ensamblado reemite su notebook SIN esos nodos y la
+    # auditoría bloquea por "node sin mapping" — sin ningún camino a mano para
+    # salir. Pasó en Proc_Salidas_Gob_REV: 10 nodos del lote 1 con un bind
+    # dentro de un `SELECT … INTO #tmp` (regla nueva) se cayeron del NB-02 en
+    # la corrida del lote 2. Es lo que `in_scope_pfd_ids` ya promete: un lote
+    # nuevo revalida lo anterior.
+    en_scope = _targets_en(plan, batches.in_scope_pfd_ids(state_dir))
     pending = [
-        str(t.get("node_id"))
-        for t in plan.get("targets", [])
-        if str(t.get("node_id")) not in translations
+        str(t.get("node_id")) for t in en_scope if str(t.get("node_id")) not in translations
     ]
+    del_lote_ids = {str(t.get("node_id")) for t in del_lote}
+    revalidados = [nid for nid in pending if nid not in del_lote_ids]
+    if revalidados:
+        import sys
+
+        # Cuántos entran por traducción CAÍDA y no por no haberse traducido
+        # nunca: son dos causas distintas y la primera es la que sorprende (el
+        # lote estaba entregado y en verde).
+        obsoletas = sum(1 for nid in revalidados if nid in descartadas)
+        print(
+            f"  ⚠ {len(revalidados)} nodo(s) de lotes anteriores se re-traducen en "
+            f"esta corrida ({obsoletas} con traducción que el chequeo estático "
+            "vigente ya no acepta) — sin ellos el notebook de ese lote saldría "
+            "incompleto",
+            file=sys.stderr, flush=True,
+        )
     translations, _, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,
         plan=plan, pending_ids=pending, phase=6, iteration_note=None,
         translations=translations,
     )
+    lote = batches.current_batch(state_dir)
     return {
+        # `translated` es acumulado (las traducciones de lotes cerrados siguen
+        # cargadas, y el ensamblado las reemite) sobre el total del proyecto.
+        # Sirve para el avance global, pero como cifra de ESTA corrida engaña:
+        # de ahí las tres claves del lote.
         "translated": len(translations),
         "assembly_failures": assembly_failures,
         "targets": len(plan.get("targets", [])),
+        "batch_number": lote.number if lote is not None else None,
+        "batch_targets": len(del_lote),
+        "batch_translated": sum(
+            1 for t in del_lote if str(t.get("node_id")) in translations
+        ),
+        # Nodos de lotes ANTERIORES que esta corrida tuvo que re-traducir. Va
+        # aparte de `batch_*` a propósito: son trabajo real de la corrida que no
+        # es del lote, y sumarlo ahí haría que "10/10 del lote 2" mintiera al
+        # revés (20 nodos traducidos contados como 10).
+        "revalidated": len(revalidados),
     }
 
 
@@ -1072,7 +1739,29 @@ def retranslate_nodes(
     state_dir = Path(state_dir)
     plan = _load_json(state_dir / "translation_plan.json")
     setup = _translation_context(state_dir, plan)
-    translations = _load_valid_translations(state_dir / "translations", setup.allowed)
+    translations, _ = _load_valid_translations(
+        state_dir / "translations", setup.allowed, _macro_params_by_id(plan),
+        setup.known_tables, _temp_strategy_by_id(plan), setup.data_root,
+        _dataset_files_by_id(plan), _created_tables_by_id(plan),
+    )
+
+    # Mismo agujero que en la fase 6: lo que quedó obsoleto contra el gate de
+    # hoy no está en `translations`, y el re-ensamblado lo borraría del
+    # notebook. Va en una pasada APARTE y sin `iteration_note`: la instrucción
+    # de la iteración habla de los nodos afectados, aplicarla a un nodo de otro
+    # flujo que solo está viejo lo traduciría contra un pedido que no es suyo.
+    obsoletos = [
+        str(t.get("node_id"))
+        for t in _targets_en(plan, batches.in_scope_pfd_ids(state_dir))
+        if str(t.get("node_id")) not in translations
+        and str(t.get("node_id")) not in {str(n) for n in node_ids}
+    ]
+    if obsoletos:
+        translations, _, _ = _translate_pending(
+            state_dir, Path(output_dir), workspace,
+            plan=plan, pending_ids=obsoletos, phase=9, iteration_note=None,
+            translations=translations,
+        )
 
     translations, retranslated, assembly_failures = _translate_pending(
         state_dir, Path(output_dir), workspace,
@@ -1132,10 +1821,38 @@ def run_mismatch_diagnosis(
 
 # ── Fase 8: doc-writer ──────────────────────────────────────────────────────
 
+def _flujos_diferidos(state_dir: Path) -> list[str]:
+    """Nombres de los flujos que ningún lote tomó todavía."""
+    try:
+        return [
+            str(f.get("pfd_label") or f.get("pfd_id"))
+            for f in batches.pending_flows(state_dir)
+        ]
+    except Exception:
+        return []
+
+
+# Un documento por llamada (orden de escritura = orden de lectura del equipo).
+_DOC_SPECS = (
+    ("README.md", "readme"),
+    ("LINEAGE.md", "lineage"),
+    ("DECISIONS.md", "decisions"),
+    ("IMPROVEMENTS.md", "improvements"),
+    ("RUNBOOK.md", "runbook"),
+)
+
+
 def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
-    """Escribe los 5 documentos con el doc-writer LLM. Ante NeedsHuman cae al
-    template stub (gate 8 sigue verde en forma) y registra el item (gate 8
-    bloquea por needs_human) — nunca silencio, nunca docs vacíos."""
+    """Escribe los 5 documentos con el doc-writer LLM, UNO por llamada.
+
+    Los cinco en una sola llamada chocaban contra el max_tokens de la tarea
+    (default 16k) y el truncamiento aparecía como NeedsHuman(output_truncated)
+    en la última fase, con horas de corrida ya gastadas. De a uno, cada
+    documento tiene el tope entero para él; el contexto de la migración viaja
+    como bloque de system para que las llamadas 2-5 lo lean del cache.
+
+    Ante NeedsHuman registra el item con el documento culpable (gate 8
+    bloquea por needs_human) — los ya escritos quedan en disco."""
     state_dir = Path(state_dir)
     docs_dir = Path(output_dir) / "docs"
 
@@ -1146,7 +1863,12 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
         except Exception:
             return None
 
+    from sas_migrator.core.interview.initial import business_context
+
     context = {
+        # Lo que el usuario dictó en la Fase 1 — DECISIONS.md se escribía sin
+        # ver ninguna de las dos entrevistas.
+        "contexto_negocio_del_usuario": business_context(state_dir) or None,
         "flow_summary": _maybe("flow_summary.json"),
         "translation_plan": _maybe("translation_plan.json"),
         "sas_python_mapping": _maybe("sas_python_mapping.json"),
@@ -1155,6 +1877,9 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
             lambda p: yaml.safe_load(p.read_text(encoding="utf-8")),
         ),
         "validation_report": _maybe("validation_report.json"),
+        # Documentar 5 notebooks de 16 flujos sin decir que faltan 11 sería un
+        # README que miente por omisión.
+        "flujos_diferidos": _flujos_diferidos(state_dir),
         "db_connections_aliases": [
             c.get("alias")
             for c in (_maybe(
@@ -1163,36 +1888,41 @@ def run_docs(state_dir: Path, output_dir: Path, workspace: Path) -> bool:
             ) or {}).get("connections", [])
         ],
     }
-    head = prompt_builder.header_line(
-        {"project": (context.get("translation_plan") or {}).get("project_name", "")}
-    )
-    user = (
-        f"{head}\n\n## Contexto de la migración\n```json\n"
+    import sys
+
+    proyecto = (context.get("translation_plan") or {}).get("project_name", "")
+    # El contexto va en el SYSTEM: es idéntico entre los 5 documentos, así que
+    # el cliente le pone cache_control y las llamadas 2-5 lo leen del cache.
+    contexto = (
+        "## Contexto de la migración\n```json\n"
         + prompt_builder.json_excerpt(context, 60_000)
         + "\n```\n"
     )
     caller = runtime.get_caller(workspace)
-    try:
-        out = caller.call(
-            task="docs",
-            system_blocks=prompt_builder.build_docs_system(),
-            user_content=user,
-            output_model=DocsOut,
-        )
-    except NeedsHuman as exc:
-        record_needs_human(
-            state_dir, phase=8, task="docs", reason=exc.reason,
-            detail=exc.detail, attempts=exc.attempts,
-        )
-        return False
-
+    caller.anunciar_config("docs")
     docs_dir.mkdir(parents=True, exist_ok=True)
-    for name, text in (
-        ("README.md", out.readme),
-        ("LINEAGE.md", out.lineage),
-        ("DECISIONS.md", out.decisions),
-        ("IMPROVEMENTS.md", out.improvements),
-        ("RUNBOOK.md", out.runbook),
-    ):
-        fsio.atomic_write_text(docs_dir / name, text.strip() + "\n")
+    total = len(_DOC_SPECS)
+    for indice, (filename, key) in enumerate(_DOC_SPECS, start=1):
+        print(f"  → [{indice}/{total}] {filename} …", file=sys.stderr, flush=True)
+        head = prompt_builder.header_line({"project": proyecto, "doc": key})
+        user = (
+            f"{head}\n\nGenera SOLO el documento `{key}` — su alcance es la "
+            "sección homónima del system. Markdown completo, en español, "
+            "empezando por su `#` título."
+        )
+        try:
+            out = caller.call(
+                task="docs",
+                system_blocks=prompt_builder.build_docs_system() + [contexto],
+                user_content=user,
+                output_model=DocOut,
+            )
+        except NeedsHuman as exc:
+            record_needs_human(
+                state_dir, phase=8, task="docs", reason=exc.reason,
+                detail=f"[{key}] {exc.detail or ''}".strip(),
+                attempts=exc.attempts,
+            )
+            return False
+        fsio.atomic_write_text(docs_dir / filename, out.content.strip() + "\n")
     return True

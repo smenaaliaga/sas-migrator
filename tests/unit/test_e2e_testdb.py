@@ -42,12 +42,15 @@ def _fake_llm():
         head = json.loads(user.splitlines()[0])
         if head["node_id"] == "CodeTask-9":  # el nodo que escribe a la BD
             nt = fake_translation(user)
-            return nt.model_copy(update={"cells": [
-                "datos = pd.DataFrame({'region': ['N', 'S'], 'monto': [10.0, 20.0]})\n"
-                "with engine.begin() as conn:\n"
-                "    conn.exec_driver_sql('DELETE FROM RESUMEN_REGIONAL')\n"
-                "datos.to_sql('RESUMEN_REGIONAL', engine, index=False, if_exists='append')\n"
-            ]})
+            return nt.model_copy(update={
+                "imports": ["from sqlalchemy import text"],
+                "cells": [
+                    "datos = pd.DataFrame({'region': ['N', 'S'], 'monto': [10.0, 20.0]})\n"
+                    "with engine.begin() as conn:\n"
+                    "    conn.execute(text('DELETE FROM RESUMEN_REGIONAL'))\n"
+                    "datos.to_sql('RESUMEN_REGIONAL', engine, index=False, if_exists='append')\n"
+                ],
+            })
         return fake_translation(user)
 
     caller.responses["translation"] = translation

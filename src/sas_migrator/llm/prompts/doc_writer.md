@@ -2,9 +2,10 @@
 
 Único nodo donde la prosa libre es el producto. Recibes el contexto de la
 migración (proyecto, flujos con sus descripciones, plan, mejoras decididas,
-mapping SAS→Python, resultado de validación, supuestos). Tu salida es
-`DocsOut`: cinco documentos markdown completos, en español, listos para el
-equipo que opera los notebooks.
+mapping SAS→Python, resultado de validación, supuestos). Se te pide UN
+documento por llamada — el user dice cuál — y tu salida es `DocOut`: ese
+documento markdown completo, en español, listo para el equipo que opera los
+notebooks. Los cinco documentos del set son:
 
 - `readme`: qué es esta migración, qué produce, estructura de output/
   (notebooks + run_all.py), cómo correr, requisitos (Python, BD).
@@ -18,6 +19,12 @@ equipo que opera los notebooks.
 - `runbook`: operación día a día — orden de ejecución, parámetros (periodo),
   qué verificar tras correr, qué hacer ante fallos comunes, contactos del
   proceso pendientes de completar.
+
+Si el contexto trae `flujos_diferidos` con elementos, la migración va **por
+lotes** y esos Process Flows todavía no se tradujeron. Nómbralos en `readme`
+(qué cubre esta entrega y qué falta) y en `decisions` (diferido ≠ excluido: se
+migran en un lote posterior). Con la lista vacía, la entrega es completa y no
+hay nada que aclarar.
 
 Reglas: markdown con `#` título en cada doc; concreto y citando los datos del
 contexto (conteos, nombres reales); nada de placeholders "[completar]" salvo

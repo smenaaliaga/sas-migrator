@@ -1,0 +1,19 @@
+{
+  "node_id": "session-tmp-write",
+  "node_label": "Check analíticos con WORK temporal de sesión",
+  "strategy": "hybrid",
+  "imports": ["from sqlalchemy import text"],
+  "cells": [
+    "work_conn.execute(text(\"DROP TABLE IF EXISTS #ejec_cgr\"))\n# año interpolado como entero (no :param) para que la #tmp sobreviva\nsql_ejec_cgr = f\"\"\"\nSELECT *\nINTO #ejec_cgr\nFROM GOB.dbo.EJECUCION\nWHERE AÑO = {int(Year)}\n\"\"\"\nwork_conn.execute(text(sql_ejec_cgr))\n",
+    "sql_analit_faltante = \"\"\"\nSELECT t1.C_CUENTA, COUNT(*) AS n\nFROM #ejec_cgr t1\nLEFT JOIN GOB.dbo.CLASIF t2 ON t1.C_CUENTA = t2.C_CUENTA\nWHERE t2.C_ANALITICO IS NULL\nGROUP BY t1.C_CUENTA\n\"\"\"\nanalit_faltante = pd.read_sql(text(sql_analit_faltante), work_conn)\n"
+  ],
+  "traceability": {
+    "sas_construct": "PROC SQL: WORK temporal desde tabla de BD + LEFT JOIN de control",
+    "business_rule": "Cuentas del año sin clasificación asignada"
+  },
+  "confidence": "high",
+  "warnings": [
+    "EJEC_CGR se materializa como #ejec_cgr en la conexión de sesión (work_conn); el DROP TABLE IF EXISTS inicial reemplaza el drop final del SAS y hace re-ejecutable la celda",
+    "Year va interpolado como entero, igual que en todo el SQL del proyecto — y en el SELECT INTO además es obligatorio: un bind pasa por sp_prepexec y la #tmp no sobrevive al statement"
+  ]
+}

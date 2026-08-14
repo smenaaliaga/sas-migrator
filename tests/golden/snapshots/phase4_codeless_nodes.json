@@ -1,0 +1,38 @@
+[
+  {
+    "card_id": "B2-scope:codeless:CodeTask-vacio",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B2-scope",
+    "title": "Nodo sin código en el .egp: Salida_Actual",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B2-4-CodeTask-vacio",
+        "text": "El nodo 'Salida_Actual' (CodeTask-vacio) está declarado en el flujo pero el .egp no trae su código. ¿Lo excluimos, o lo traducimos a mano con tu descripción de lo que hace?",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Traducir a mano",
+          "Excluir de la migración"
+        ],
+        "source_finding": "",
+        "context": "",
+        "recommended_default": "Excluir de la migración",
+        "evidence": [
+          "nodes_index.json: CodeTask-vacio — tipo OTHER, 0 líneas, flujo Proceso Sit_Patri_MUN",
+          "el .egp declara el nodo pero no trae su code.sas: está vacío",
+          "sin datasets de entrada ni salida: ningún nodo depende de sus datos"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "free_text_answers": false,
+    "validation_error": null,
+    "invalid_question_id": "",
+    "progress": {
+      "index": 1,
+      "total": 1
+    }
+  }
+]

@@ -25,6 +25,15 @@ class FakeCaller:
     def __init__(self, responses: dict[str, Any] | None = None):
         self.responses = dict(responses or {})
         self.calls: list[dict[str, Any]] = []
+        self.anunciadas: list[str] = []
+
+    def anunciar_config(self, *tasks: str) -> None:
+        """No hay configuración que anunciar, pero el contrato es el contrato.
+
+        Se registra lo anunciado en vez de descartarlo: es lo que deja que un
+        test verifique que la fase declaró sus tareas antes de correr.
+        """
+        self.anunciadas.extend(tasks)
 
     def call(
         self,
@@ -34,6 +43,7 @@ class FakeCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         self.calls.append(
             {
@@ -41,6 +51,7 @@ class FakeCaller:
                 "system_blocks": list(system_blocks),
                 "user_content": user_content,
                 "output_model": output_model.__name__,
+                "model": model,
             }
         )
         if task not in self.responses:

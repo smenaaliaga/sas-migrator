@@ -26,7 +26,14 @@ TRACE_FILE = "llm_trace.jsonl"
 
 
 def _prompt_hash(system_blocks: list[str]) -> str:
-    digest = hashlib.sha256("\n".join(system_blocks).encode("utf-8"))
+    # El hash cubre los bloques system Y la revisión de las plantillas de
+    # user: un cambio en build_*_user era invisible al diff de trazas, y la
+    # promesa de "saber por qué el traductor anda peor" quedaba a medias.
+    from sas_migrator.llm.prompt_builder import USER_TEMPLATES_REV
+
+    digest = hashlib.sha256(
+        ("\n".join(system_blocks) + "\n" + USER_TEMPLATES_REV).encode("utf-8")
+    )
     return digest.hexdigest()[:12]
 
 
@@ -54,6 +61,18 @@ class TracingCaller:
         # serializan — dos workers no pueden intercalar media línea cada uno.
         self._lock = threading.Lock()
 
+    def anunciar_config(self, *tasks: str) -> None:
+        """Delega el anuncio al caller de adentro; no hay nada que trazar.
+
+        Sin esto el método sería inalcanzable en una corrida real: el caller
+        SIEMPRE viaja envuelto en este decorador, así que la fase que quisiera
+        adelantar su anuncio se comería un AttributeError. Los callers que no
+        lo implementan (los fakes viejos de un test) no rompen: se ignora.
+        """
+        anunciar = getattr(self._inner, "anunciar_config", None)
+        if anunciar is not None:
+            anunciar(*tasks)
+
     def _write(self, record: dict) -> None:
         self._trace_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
@@ -68,6 +87,7 @@ class TracingCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         from sas_migrator.llm import costs
 
@@ -91,7 +111,7 @@ class TracingCaller:
         try:
             result = self._inner.call(
                 task=task, system_blocks=system_blocks, user_content=user_content,
-                output_model=output_model, max_tokens=max_tokens,
+                output_model=output_model, max_tokens=max_tokens, model=model,
             )
             record["outcome"] = "ok"
             return result
@@ -109,6 +129,9 @@ class TracingCaller:
             last_model = getattr(self._inner, "last_model", None)
             if last_model:
                 record["model"] = last_model
+            repair = getattr(self._inner, "last_repair", None)
+            if repair:
+                record["repair"] = repair
             usage = getattr(self._inner, "last_usage", None)
             if usage:
                 record["usage"] = usage

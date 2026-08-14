@@ -74,6 +74,17 @@ quit;
 """
 
 
+# CodeTask-4 (opcional, flag second_flow): vive en PFD-2 y lee lo que produce
+# PFD-1 — el caso normal de dos flujos encadenados, que es el que hace visible
+# qué significa diferir uno.
+CODE_TASK_4_SAS = """
+proc means data=work.ventas_ord noprint;
+  var total;
+  output out=work.ventas_resumen sum=total_general;
+run;
+"""
+
+
 def _element(el_id: str, el_type: str, label: str, container: str = "") -> str:
     return (
         "<ElementWrapper><Element>"
@@ -96,6 +107,26 @@ def _process(el_id: str, deps: list[str]) -> str:
     )
 
 
+def _container(cid: str, label: str, processes: list[str]) -> str:
+    """Contenedor con su `<PFD>` adentro, como lo escribe EG.
+
+    El orden de los `<Process>` es el del diagrama, y el extractor lo usa para
+    ordenar los nodos del flujo — así que el wrapper tiene que llevarlos
+    adentro y no en una sección suelta.
+    """
+    return (
+        "<ElementWrapper><Element>"
+        f"<ID>{cid}</ID>"
+        "<Type>CONTAINER</Type>"
+        f"<Label>{label}</Label>"
+        "<Container></Container>"
+        "<InputIDs></InputIDs>"
+        "</Element>"
+        f"<PFD>{''.join(processes)}</PFD>"
+        "</ElementWrapper>"
+    )
+
+
 def build_egp(
     dest: Path,
     *,
@@ -105,6 +136,8 @@ def build_egp(
     unknown_dependency: bool = False,
     db_write_task: bool = False,
     query_log_only: bool = False,
+    second_flow: bool = False,
+    tree_order: list[str] | None = None,
 ) -> Path:
     """Construye un .egp sintético (ZIP + project.xml UTF-16) y devuelve su ruta.
 
@@ -116,9 +149,18 @@ def build_egp(
       que no existe en ``<Elements>``.
     - ``query_log_only``: ``Query-1`` sin payload pero con log de ejecución —
       el caso real de un Query Builder armado en la GUI.
+
+    ``second_flow`` no es una falla: agrega un segundo Process Flow
+    (``PFD-2``/``CodeTask-4``, colgado de ``CodeTask-2``) para poder ejercitar
+    la traducción por lotes, que necesita al menos dos flujos para que haya
+    algo que diferir.
+
+    ``tree_order``: IDs de contenedor para la sección ``<Containers>``, el
+    orden del árbol de proyecto que EG muestra en pantalla. Omitirlo deja el
+    .egp sin esa sección — un proyecto viejo, donde el único orden disponible
+    es el de declaración.
     """
     elements = [
-        _element("PFD-1", "CONTAINER", "Flujo Principal"),
         _element("CodeTask-1", "TASK", "Carga datos", "PFD-1"),
         _element("CodeTask-2", "TASK", "Ordena datos", "PFD-1"),
         _element("Query-1", "TASK", "Consulta clientes", "PFD-1"),
@@ -128,12 +170,16 @@ def build_egp(
         elements.append(_element("CodeTask-3", "TASK", "Sin codigo", "PFD-1"))
     if db_write_task:
         elements.append(_element("CodeTask-9", "TASK", "Carga a BD", "PFD-1"))
+    if second_flow:
+        elements.append(_element("CodeTask-4", "TASK", "Resume ventas", "PFD-2"))
 
     codetask2_deps = ["CodeTask-1"]
     if unknown_dependency:
         codetask2_deps.append("GhostTask-1")
 
+    # Orden del diagrama: EG lista TODA tarea del flujo, incluida la primera.
     processes = [
+        _process("CodeTask-1", []),
         _process("CodeTask-2", codetask2_deps),
         _process("Query-1", ["CodeTask-2"]),
         _process("ImportTask-1", ["Query-1"]),
@@ -141,17 +187,31 @@ def build_egp(
     if db_write_task:
         processes.append(_process("CodeTask-9", ["CodeTask-1"]))
 
+    containers = [_container("PFD-1", "Flujo Principal", processes)]
+    if second_flow:
+        # Depende de PFD-1: sin ninguna arista sería un nodo huérfano y la
+        # tarjeta B2 lo excluiría por default, que no es el caso que se quiere
+        # ejercitar. De paso deja un flujo que consume lo que produce el otro.
+        containers.append(
+            _container("PFD-2", "Flujo Secundario", [_process("CodeTask-4", ["CodeTask-2"])])
+        )
+
     xml_text = (
         '<?xml version="1.0" encoding="utf-16"?>'
         '<Project EGVersion="8.1">'
         "<Element><Label>Proyecto Demo</Label></Element>"
         "<Elements>"
+        + "".join(containers)
         + "".join(elements)
-        + "<ElementWrapper><PFD>"
-        + "".join(processes)
-        + "</PFD></ElementWrapper>"
-        "</Elements>"
-        "</Project>"
+        + "</Elements>"
+        + (
+            "<Containers>"
+            + "".join(f"<ID>{cid}</ID>" for cid in tree_order)
+            + "</Containers>"
+            if tree_order is not None
+            else ""
+        )
+        + "</Project>"
     )
 
     with zipfile.ZipFile(dest, "w") as zf:
@@ -166,6 +226,8 @@ def build_egp(
             zf.writestr("Query-1/code.sas", QUERY_1_SAS)
         if db_write_task:
             zf.writestr("CodeTask-9/code.sas", CODE_TASK_3_SAS)
+        if second_flow:
+            zf.writestr("CodeTask-4/code.sas", CODE_TASK_4_SAS)
         if orphan_code_entry:
             zf.writestr("CodeTask-99/code.sas", "data work.huerfano; x=1; run;")
     return dest

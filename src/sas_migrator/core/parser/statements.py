@@ -17,6 +17,7 @@ IMPORT/EXPORT, data= / out= de PROCs). Casos que el v1 perdía y aquí se cubren
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,89 @@ _FILE_AS_TARGET = re.compile(r"create\s+table\s*['\"]", re.IGNORECASE)
 # Palabras que siguen a FROM/JOIN pero no son datasets.
 _SQL_STOPWORDS = {"connection", "select", "where", "on", "as", "dual"}
 
+# ── Aliases de tabla en la cláusula FROM/JOIN ────────────────────────────────
+# El alias no siempre viene pegado a la palabra FROM: el Query Builder de EG
+# escribe el join implícito como una lista separada por comas —
+# `FROM GOBGENER.EJECUCION t1, GOBGENER.CR18_T_SCN_2 t3, GOBGENER.CR18_APERTURA t2`
+# — y ahí solo `t1` sigue a FROM. Leer la cláusula entera y partirla por comas
+# recupera `t2` y `t3`; si no, `t2.ACTIVIDAD` se lee como LIBREF.TABLA y la
+# entrevista termina preguntando por una base de datos llamada T2.
+_FROM_CLAUSE = re.compile(
+    r"\b(?:FROM|JOIN)\b(.*?)"
+    r"(?=\b(?:WHERE|GROUP|ORDER|HAVING|ON|USING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|"
+    r"NATURAL|UNION|EXCEPT|INTERSECT|SELECT|CREATE|INSERT|UPDATE|DELETE|"
+    r"QUIT|RUN|PROC|DATA)\b|;|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALIAS_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,7}")
+# Palabras que pueden quedar en la posición del alias sin serlo. Los stopwords
+# de FROM/JOIN más las de la SQL pass-through (`FROM CONNECTION TO ORACLE`).
+_ALIAS_STOPWORDS = _SQL_STOPWORDS | {
+    "to", "group", "order", "having", "using", "inner", "outer", "left",
+    "right", "full", "cross", "join", "union", "distinct",
+}
+
+
+def sql_table_aliases(code: str) -> set[str]:
+    """Aliases de tabla declarados en FROM/JOIN, en MAYÚSCULAS.
+
+    Espera el código ya enmascarado (``mask_noncode``): un FROM citado dentro
+    de un string no declara nada.
+    """
+    aliases: set[str] = set()
+    for clause in _FROM_CLAUSE.finditer(code):
+        for item in clause.group(1).split(","):
+            parts = _DS_OPTS.sub(" ", item).split()
+            if len(parts) < 2:
+                continue
+            if parts[1].lower() == "as":
+                candidate = parts[2] if len(parts) > 2 else ""
+            else:
+                candidate = parts[1]
+            if _ALIAS_TOKEN.fullmatch(candidate) and candidate.lower() not in _ALIAS_STOPWORDS:
+                aliases.add(candidate.upper())
+    return aliases
+
+
+# Tablas nombradas por el nodo. Sin alias, SAS deja calificar una columna con el
+# NOMBRE de la tabla — `DELETE FROM EST_M WHERE EXISTS(SELECT 1 FROM ... WHERE
+# C_CUENTA = EST_M.C_CUENTA)` — y ese `EST_M.` no es un libref: es la misma tabla
+# WORK que el nodo acaba de crear.
+_TABLE_HEADS = re.compile(
+    r"\b(?:CREATE\s+(?:TABLE|VIEW)|DELETE\s+FROM|INSERT\s+INTO|UPDATE|APPEND\s+BASE\s*=|"
+    r"DATA|SET|MERGE|OUT\s*=|DATA\s*=)\s+([A-Za-z_][\w.&]*)",
+    re.IGNORECASE,
+)
+
+
+def sql_table_qualifiers(code: str) -> set[str]:
+    """Todo lo que puede preceder a un punto sin ser un libref: aliases de
+    FROM/JOIN y nombres de tabla del propio nodo, en MAYÚSCULAS.
+
+    Espera el código ya enmascarado (``mask_noncode``).
+    """
+    names: set[str] = set()
+    for clause in _FROM_CLAUSE.finditer(code):
+        for item in clause.group(1).split(","):
+            parts = _DS_OPTS.sub(" ", item).split()
+            if parts:
+                names.add(parts[0])
+    names.update(m.group(1) for m in _TABLE_HEADS.finditer(code))
+
+    qualifiers = sql_table_aliases(code)
+    for name in names:
+        table = name.rsplit(".", 1)[-1]          # el libref no califica columnas
+        # El tope de 8 caracteres de _ALIAS_TOKEN es el mismo de un libref: un
+        # nombre más largo no se confunde con uno, no hace falta filtrarlo.
+        if _ALIAS_TOKEN.fullmatch(table) and table.lower() not in _ALIAS_STOPWORDS:
+            qualifiers.add(table.upper())
+    return qualifiers
+
+# Opciones de PROC IMPORT que cambian cómo se lee el archivo. El resto
+# (SERVER_NAME=, SERVERUSER=, SERVERPASS= del bridge PC Files Server) no se
+# traduce: en Python el archivo se lee por su ruta, sin servidor intermedio.
+_IMPORT_OPTIONS = {"sheet", "range", "getnames", "datarow"}
+
 
 @dataclass
 class DatasetRef:
@@ -114,8 +198,28 @@ class DatasetRef:
     libref: str  # "WORK" si no calificado
     table: str
     raw: str
-    statement_kind: str  # data | set | merge | sql_from | sql_join | sql_create | ...
+    statement_kind: str  # data | set | merge | sql_from | sql_join | sql_create |
+                         # sql_write | sql_delete_from | append_base/data | ...
     macro_dependent: bool = False
+
+
+@dataclass
+class FileImport:
+    """Un ``PROC IMPORT`` con las opciones que deciden cómo se lee el archivo.
+
+    El ``DATAFILE=`` ya viajaba en ``file_reads``, pero solo la ruta: el resto
+    quedaba en el código y el traductor tenía que adivinar de qué hoja leer.
+    Las opciones no están en el statement del PROC —SAS las separa por ``;``—,
+    así que se juntan acá recorriendo hasta el ``RUN;``.
+    """
+
+    path: str = ""          # DATAFILE=, sin comillas
+    dbms: str = ""          # XLSX | XLSB | EXCEL | EXCELCS | CSV | ...
+    out: str = ""           # dataset destino, "LIBREF.TABLA"
+    sheet: str = ""         # SHEET="TCONS"
+    cell_range: str = ""    # RANGE="Hoja1$A1:D100"
+    getnames: str = ""      # YES | NO
+    datarow: str = ""       # el número, como string
 
 
 @dataclass
@@ -137,6 +241,7 @@ class NodeParse:
     has_sql_expressible_logic: bool = False  # asignaciones, if-then, subsetting if
     procedural_evidence: list[str] = field(default_factory=list)
     dataset_files: list[str] = field(default_factory=list)  # rutas .sas7bdat citadas
+    file_imports: list[FileImport] = field(default_factory=list)  # PROC IMPORT con sus opciones
     statements_total: int = 0
 
 
@@ -237,18 +342,37 @@ def _parse_sql_statement(stmt: str, parse: NodeParse) -> None:
         elif ref:
             parse.macro_refs.append(ref.table)
 
+    # El destino de un DELETE FROM matchea TAMBIÉN el "from" de abajo, y quedaba
+    # anotado como lectura. Sigue en `inputs` —el orden entre el nodo que llena
+    # la tabla y el que le borra filas es una dependencia real— pero con su
+    # propio kind: `TABLAS.SIFMI` borrada por el mismo nodo que la crea no es
+    # una tabla que el flujo LEA, y de esa diferencia depende saber si la crea.
+    destinos_delete = {tok for tok, kw in _tok_after("delete from") if kw == "delete"}
+
     for tok, kw in _tok_after("from", "join"):
         if tok.lower() in _SQL_STOPWORDS or tok.startswith("("):
             continue
-        ref = _to_ref(tok, f"sql_{kw}")
+        kind = "sql_delete_from" if kw == "from" and tok in destinos_delete \
+            else f"sql_{kw}"
+        ref = _to_ref(tok, kind)
         if ref and not ref.macro_dependent:
             parse.inputs.append(ref)
         elif ref:
             parse.macro_refs.append(ref.table)
 
 
-def parse_sas_code(code: str) -> NodeParse:
-    """Parsea el código SAS de un nodo y devuelve inputs/outputs/evidencia."""
+def parse_sas_code(
+    code: str, dataset_tables: Mapping[str, str] | None = None
+) -> NodeParse:
+    """Parsea el código SAS de un nodo y devuelve inputs/outputs/evidencia.
+
+    ``dataset_tables`` (``ruta → ALIAS.TABLA``) es la decisión B4e ya resuelta
+    (``core.dataset_files``): un ``.sas7bdat`` citado por ruta que el usuario
+    declaró tabla de la base entra como DatasetRef —igual que cualquier
+    ``TABLAS.X``— en vez de como lectura de archivo. Sin el argumento el
+    comportamiento es el histórico: la ruta es un archivo y el nodo que la toca
+    no puede correr entero en la base.
+    """
     # Los code.sas de un .egp real traen BOM UTF-8; pegado al primer token
     # rompía el head del primer statement (bug cazado por el harness).
     code = code.replace("﻿", "")
@@ -258,6 +382,9 @@ def parse_sas_code(code: str) -> NodeParse:
 
     in_sql = False
     in_data_step = False
+    # El PROC IMPORT abierto: sus opciones (SHEET=, RANGE=, ...) llegan como
+    # statements sueltos hasta el RUN;, así que hay que recordar a quién van.
+    in_import: FileImport | None = None
 
     for stmt in statements:
         toks = words(stmt)
@@ -274,7 +401,17 @@ def parse_sas_code(code: str) -> NodeParse:
                 continue
             parse.dataset_files.append(path)
             escribe = head == "data" or bool(_FILE_AS_TARGET.search(stmt))
-            (parse.file_writes if escribe else parse.file_reads).append(path)
+            tabla = (dataset_tables or {}).get(path)
+            if tabla:
+                # Declarado tabla por el usuario: es una referencia a datos como
+                # cualquier otra. La ruta sigue en `dataset_files` (es la
+                # evidencia de dónde salió), pero NO en file_reads/file_writes:
+                # ahí es donde el clasificador lee "esto es un archivo".
+                ref = _to_ref(tabla, "dataset_file")
+                if ref is not None:
+                    (parse.outputs if escribe else parse.inputs).append(ref)
+            else:
+                (parse.file_writes if escribe else parse.file_reads).append(path)
 
         # bloques PROC SQL
         if head == "proc" and len(toks) > 1:
@@ -282,10 +419,14 @@ def parse_sas_code(code: str) -> NodeParse:
             parse.procs.append(proc_name)
             in_data_step = False
             in_sql = proc_name == "sql"
+            # Un PROC nuevo cierra el IMPORT anterior aunque no haya RUN;
+            # (es legal en SAS cuando otro PROC lo sigue).
+            in_import = None
             # data= / out= genéricos de PROCs — sobre el statement crudo,
             # porque words() destruye los '=' (era código muerto en el primer
             # borrador; el test de PROC SORT lo protege ahora).
             clean = _DS_OPTS.sub(" ", stmt)
+            out_ref: DatasetRef | None = None
             for m in re.finditer(r"\b(data|out|outdata|base)\s*=\s*([\w&.]+)", clean,
                                  flags=re.IGNORECASE):
                 kind_key = m.group(1).lower()
@@ -297,21 +438,47 @@ def parse_sas_code(code: str) -> NodeParse:
                     parse.macro_refs.append(ref.table)
                 else:
                     target.append(ref)
+                    if kind_key == "out":
+                        out_ref = ref
             # IMPORT/EXPORT: archivos
             if proc_name in ("import", "export"):
                 m = re.search(r"(datafile|outfile)\s*=\s*(\"[^\"]+\"|'[^']+'|\S+)", stmt,
                               flags=re.IGNORECASE)
-                if m:
-                    path = m.group(2).strip("\"'")
+                path = m.group(2).strip("\"'") if m else ""
+                if path:
                     if proc_name == "import":
                         parse.file_reads.append(path)
                     else:
                         parse.file_writes.append(path)
+                if proc_name == "import":
+                    dbms = re.search(r"\bdbms\s*=\s*(\w+)", stmt, flags=re.IGNORECASE)
+                    in_import = FileImport(
+                        path=path,
+                        dbms=dbms.group(1).upper() if dbms else "",
+                        out=f"{out_ref.libref}.{out_ref.table}" if out_ref else "",
+                    )
+                    parse.file_imports.append(in_import)
+            continue
+
+        # Opciones del PROC IMPORT abierto. Se leen del statement CRUDO porque
+        # words() reemplaza los strings por un marcador.
+        if in_import is not None and head in _IMPORT_OPTIONS:
+            m = re.match(rf"\s*{head}\s*=\s*(\"[^\"]*\"|'[^']*'|\S+)", stmt,
+                         flags=re.IGNORECASE)
+            if m:
+                value = m.group(1).strip("\"'")
+                if head == "range":
+                    in_import.cell_range = value
+                elif head == "getnames":
+                    in_import.getnames = value.upper()
+                else:
+                    setattr(in_import, head, value)
             continue
 
         if head in ("quit", "run"):
             in_sql = False
             in_data_step = False
+            in_import = None
             continue
 
         if in_sql:

@@ -55,6 +55,11 @@
           "title": "Ignored Count",
           "type": "integer"
         },
+        "deferred_count": {
+          "default": 0,
+          "title": "Deferred Count",
+          "type": "integer"
+        },
         "mappings_total": {
           "default": 0,
           "title": "Mappings Total",
@@ -137,6 +142,20 @@
     },
     "summary": {
       "$ref": "#/$defs/NodeTranslationAuditSummary"
+    },
+    "ignored_nodes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Ignored Nodes",
+      "type": "array"
+    },
+    "deferred_nodes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Deferred Nodes",
+      "type": "array"
     },
     "issues": {
       "items": {

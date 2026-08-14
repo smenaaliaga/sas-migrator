@@ -18,7 +18,9 @@
 | `FIRST.k` / `LAST.k` | `~df.duplicated("k")` / `~df.duplicated("k", keep="last")` (tras ordenar) |
 | `RETAIN acum; acum + v;` | `df["acum"] = df["v"].cumsum()` (por grupo: `groupby(...)["v"].cumsum()`) |
 | `LAG(v)` | `df["v"].shift(1)` (por grupo: `groupby(...)["v"].shift(1)`) |
-| `PROC IMPORT DATAFILE= DBMS=XLSX` | `pd.read_excel(ruta, sheet_name=...)` |
+| `PROC IMPORT DATAFILE= DBMS=XLSX/XLS/XLSB/EXCEL/EXCELCS` | `pd.read_excel(ruta, sheet_name=...)` — si el header trae `file_imports`, la hoja, el rango y el resto salen de ahí: **no los inventes ni los deduzcas del SAS**. `sheet` → `sheet_name=`; `getnames=NO` → `header=None`; `datarow=n` → `skiprows=n-1`; `range="Hoja1$A1:D100"` → `sheet_name="Hoja1"` + `usecols="A:D"` + `nrows` |
+| `DBMS=XLSB` (Excel binario) | `pd.read_excel(ruta, engine="pyxlsb", ...)` — pandas no infiere el engine del `.xlsb` |
+| `DBMS=EXCELCS` con `SERVER_NAME=`/`SERVERUSER=`/`SERVERPASS=` | es el bridge PC Files Server de SAS: en Python el archivo se lee **directo por su ruta** (la UNC del `DATAFILE=`). No hay servidor intermedio que traducir y las credenciales no se replican |
 | `PROC IMPORT DBMS=CSV` | `pd.read_csv(ruta, encoding="utf-8")` |
 | `PROC EXPORT` | `df.to_excel(...)` / `df.to_csv(..., index=False)` — nunca to_parquet |
 | `INPUT(x, best.)` / `PUT(x, fmt.)` | `pd.to_numeric(x, errors="coerce")` / `x.astype(str)` o format spec |

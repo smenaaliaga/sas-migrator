@@ -71,6 +71,10 @@ class NeedsHumanItem(BaseModel):
     phase: int
     task: str  # "analysis_reviews" | "matching" | "translation" | "assembly"
     node_id: str | None = None
+    # Nombre que el nodo tiene en EG. No es identidad (los labels se repiten):
+    # es lo único que hace legible la lista que bloquea el gate — un
+    # `CodeTask-vRkhqURhrfdncIIr` no le dice a nadie qué hay que arreglar.
+    node_label: str = ""
     reason: str  # "validation_retries_exhausted" | "refusal" | "static_check_failed"
     detail: str = ""
     attempts: int = 0

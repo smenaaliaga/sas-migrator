@@ -1,0 +1,38 @@
+{
+  "card_id": "B2-scope:queries",
+  "interview_type": "post_analysis",
+  "phase": 4,
+  "block_id": "B2-scope",
+  "title": "Consultas de inspección de Enterprise Guide (2)",
+  "transition": "Se armaron en la GUI de EG; ninguna alimenta a otro nodo.",
+  "questions": [
+    {
+      "id": "Q-B2-4Q",
+      "text": "¿Qué hacemos con las 2 consultas de inspección?",
+      "question_type": "single_choice",
+      "required": true,
+      "options": [
+        "Excluir todas",
+        "Migrar todas a un notebook aparte",
+        "Revisar una por una"
+      ],
+      "source_finding": "",
+      "context": "",
+      "recommended_default": "Excluir todas",
+      "evidence": [
+        "nodes_index.json: 2 nodos marcados query_preview",
+        "reparto por flujo: Salidas 1 · Traspasos 1",
+        "ninguna de sus salidas la lee otro nodo: excluirlas no corta la cadena",
+        "el SQL de cada una está en state/nodes/<id>.json"
+      ]
+    }
+  ],
+  "allow_free_text": true,
+  "free_text_answers": false,
+  "validation_error": null,
+  "invalid_question_id": "",
+  "progress": {
+    "index": 1,
+    "total": 1
+  }
+}

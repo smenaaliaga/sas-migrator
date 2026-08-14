@@ -73,6 +73,29 @@ def test_e2e_stub_run_completes_all_gates(tmp_path: Path) -> None:
     assert (ws / "output" / "docs" / "README.md").exists()
 
 
+def test_fase6_avisa_por_los_notebooks_que_el_plan_ya_no_nombra(
+    tmp_path: Path, capsys
+) -> None:
+    """`NB-NN` es posicional: excluir un flujo renumera a los siguientes y los
+    archivos viejos quedan en output/. Nadie los borra —el ensamblador solo
+    escribe— y run_all los levanta por glob: ejecutaría código de un plan
+    anterior sin decir nada."""
+    from sas_migrator.graph.nodes import phase6_generation
+
+    ws, egp = make_workspace(tmp_path)
+    state = initial_state(ws, egp)
+    build_graph().invoke(state)
+    (ws / "output" / "NB-99_flujo_de_un_plan_viejo.ipynb").write_text(
+        json.dumps({"cells": []}), encoding="utf-8"
+    )
+
+    capsys.readouterr()
+    phase6_generation({**state, "stub_mode": True})
+    err = capsys.readouterr().err
+    assert "NB-99_flujo_de_un_plan_viejo.ipynb" in err
+    assert "run_all.py los va a ejecutar igual" in err
+
+
 def test_migration_state_is_written_by_runtime(tmp_path: Path) -> None:
     ws, egp = make_workspace(tmp_path)
     build_graph().invoke(initial_state(ws, egp))
@@ -144,14 +167,14 @@ def _artifact_snapshot(ws: Path) -> dict[str, object]:
 
 
 def test_two_runs_produce_identical_artifacts(tmp_path: Path) -> None:
-    from sas_migrator.core.reset import reset_workspace
+    from sas_migrator.core.utils.workspace_reset import apply_reset, plan_reset
 
     ws, egp = make_workspace(tmp_path)
 
     build_graph().invoke(initial_state(ws, egp))
     first = _artifact_snapshot(ws)
 
-    reset_workspace(ws)
+    apply_reset(plan_reset(ws))
     build_graph().invoke(initial_state(ws, egp))
     second = _artifact_snapshot(ws)
 

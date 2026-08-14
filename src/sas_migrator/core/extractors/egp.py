@@ -33,16 +33,18 @@ from sas_migrator.core.models.graph import (
     SASNode,
 )
 from sas_migrator.core.parser.statements import parse_sas_code
+from sas_migrator.core.parser.tokenizer import mask_comments
+from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import dump_node
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _classify_code(code: str) -> NodeType:
     """Classify SAS code into a NodeType based on leading keywords."""
-    stripped = code.replace('\ufeff', '')  # remove BOM
-    stripped = re.sub(r'/\*.*?\*/', '', stripped, flags=re.DOTALL)  # remove block comments
-    stripped = re.sub(r'\*[^;]*;', '', stripped)  # remove line comments
-    stripped = stripped.strip().upper()
+    # El `re.sub(r'\*[^;]*;')` que hab\u00eda ac\u00e1 es el bug que documenta el
+    # tokenizer: se com\u00eda `monto = a * b;` entero. mask_comments aplica la
+    # sem\u00e1ntica real de SAS (`*` es comentario solo si abre un statement).
+    stripped = mask_comments(code.replace('\ufeff', '')).strip().upper()
 
     # Match leading keyword first
     if re.match(r'PROC\s+SQL\b', stripped):
@@ -90,7 +92,7 @@ def _detect_constructs(code: str) -> list[str]:
     CodeTask con DATA step + PROC SQL reporta ambos. Se guarda en
     ``node.metadata["sas_constructs"]``.
     """
-    cleaned = re.sub(r'/\*.*?\*/', '', code.replace('﻿', ''), flags=re.DOTALL)
+    cleaned = mask_comments(code.replace('﻿', ''))
     constructs: list[str] = []
     for m in _CONSTRUCT_PATTERN.finditer(cleaned):
         if m.group(1):
@@ -221,6 +223,51 @@ def _mark_preview_queries(nodes: list[SASNode]) -> None:
             node.metadata["requires_manual_review"] = True
 
 
+def _task_ranks(elements_section, container_order: list[str]) -> dict[str, tuple[int, int]]:
+    """Posición de cada tarea en el .egp: (qué flujo, qué lugar dentro del flujo).
+
+    El `<PFD>` de un contenedor lista sus `<Process>` en el orden del diagrama
+    de EG. Ese orden es el que hay que conservar: es el que el usuario ve y —en
+    los .egp reales— ya respeta las dependencias, así que el orden topológico
+    lo confirma en vez de reordenarlo.
+
+    ``container_order`` fija en qué orden se recorren los flujos (el del árbol
+    de proyecto). Un `<PFD>` suelto —sin contenedor identificable, que es como
+    lo arma el builder sintético— se recorre al final: pierde el orden ENTRE
+    flujos, nunca el orden DENTRO de uno.
+    """
+    if elements_section is None:
+        return {}
+
+    por_contenedor: dict[str, Any] = {}
+    sueltos: list[Any] = []
+    for el_wrapper in elements_section:
+        pfd_elem = el_wrapper.find("PFD")
+        if pfd_elem is None:
+            continue
+        inner = el_wrapper.find("Element")
+        cid = (inner.findtext("ID") or "").strip() if inner is not None else ""
+        if cid:
+            por_contenedor[cid] = pfd_elem
+        else:
+            sueltos.append(pfd_elem)
+
+    secuencia = [por_contenedor[c] for c in container_order if c in por_contenedor]
+    secuencia += [p for c, p in por_contenedor.items() if c not in container_order]
+    secuencia += sueltos
+
+    ranks: dict[str, tuple[int, int]] = {}
+    for flow_pos, pfd_elem in enumerate(secuencia):
+        for proc_pos, process in enumerate(pfd_elem):
+            p_inner = process.find("Element")
+            if p_inner is None:
+                continue
+            p_id = (p_inner.findtext("ID") or "").strip()
+            if p_id and p_id not in ranks:
+                ranks[p_id] = (flow_pos, proc_pos)
+    return ranks
+
+
 # ── Process Flow inventory ──────────────────────────────────────────────────
 
 def _slugify(label: str) -> str:
@@ -278,7 +325,9 @@ def build_flow_summary(graph: FlowGraph) -> FlowSummary:
             container_type=ctype,
             migratable_candidate=migratable,
             node_count=len(pfd_nodes),
-            node_ids=sorted(n.id for n in pfd_nodes),
+            # Sin ordenar: `pfd_nodes` ya viene en el orden del diagrama de EG
+            # (ver `_task_ranks`). Alfabetizar acá lo perdía otra vez.
+            node_ids=[n.id for n in pfd_nodes],
             node_types=dict(sorted(node_types.items())),
             input_datasets=sorted(inputs),
             output_datasets=sorted(outputs),
@@ -435,9 +484,28 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
                     other_task_ids.add(el_id)
 
         # ── Build PFD index (container ID → label) ─────────────────────
+        # El ORDEN de este dict es el que el usuario ve: manda la lista de
+        # flujos de la entrevista de alcance y la numeración NB-NN del plan.
+        # `<Elements>` declara los contenedores por antigüedad (coincide con
+        # su `CreatedOn`), que NO es lo que muestra EG: el árbol de proyecto
+        # se reordena a mano y ese orden vive en `<Containers>`, al final del
+        # archivo. En Proc_Salidas_Gob_REV la diferencia era visible —
+        # "Proceso Sit_Patri_MUN" salía segundo por ser de 2017 cuando en EG
+        # está noveno, y los tres procesos de ejecución no quedaban juntos.
+        containers_elem = root.find("Containers")
+        tree_order = [
+            (child.text or "").strip()
+            for child in (containers_elem if containers_elem is not None else [])
+        ]
         pfds: dict[str, str] = {}
+        for el_id in tree_order:
+            info = element_index.get(el_id)
+            if info is not None and info["type"] == "CONTAINER":
+                pfds[el_id] = info["label"]
+        # Lo que `<Containers>` no lista —proyectos viejos sin el elemento, o
+        # un contenedor que quedó fuera— conserva el orden de declaración.
         for el_id, info in element_index.items():
-            if info["type"] == "CONTAINER":
+            if info["type"] == "CONTAINER" and el_id not in pfds:
                 pfds[el_id] = info["label"]
 
         # ── Extract code.sas for each CodeTask ─────────────────────────
@@ -613,6 +681,17 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
 
         _mark_preview_queries(nodes)
 
+        # ── Orden de los nodos: el que EG muestra dentro de cada flujo ──
+        # Cada contenedor trae su `<PFD>` con los `<Process>` en el orden del
+        # diagrama. En Proc_Salidas_Gob_REV los 178 nodos aparecen ahí y la
+        # secuencia respeta las dependencias, flujo por flujo. Materializarlos
+        # por ID alfabético —y encima todos los CodeTask antes que los Query—
+        # tiraba ese orden a la basura y dejaba que el desempate del orden
+        # topológico lo decidiera el azar del identificador.
+        task_rank = _task_ranks(elements_section, list(pfds))
+        sin_rango = (len(task_rank) + 1, 0)  # no listado en ningún <PFD>: al final
+        nodes.sort(key=lambda n: task_rank.get(n.id, sin_rango))
+
         # ── Build edges from PFD Dependencies ──────────────────────────
         # Toda arista descartada queda registrada en el residuo con su razón:
         # endpoint_unknown (ID que no existe en project.xml → inexplicado) o
@@ -737,12 +816,13 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
         os.makedirs(out, exist_ok=True)
         os.makedirs(out / "nodes", exist_ok=True)
 
-        # flow_graph.json (without per-node code to keep it manageable)
+        # flow_graph.json (without per-node code to keep it manageable).
+        # Escritores atómicos de fsio: estos tres eran los únicos artefactos
+        # que quedaban fuera de la invariante (temp + os.replace, siempre LF).
         graph_dict = graph.model_dump(mode="json")
         for n in graph_dict["nodes"]:
             n.pop("code", None)
-        with open(out / "flow_graph.json", "w", encoding="utf-8") as f:
-            json.dump(graph_dict, f, indent=2, ensure_ascii=False)
+        dump_json(out / "flow_graph.json", graph_dict)
 
         # flow_summary.json — inventario de Process Flows (un flujo = un notebook candidato).
         # Una re-extracción NO debe borrar las descripciones de negocio que el
@@ -751,8 +831,7 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
         summary_dict = _merge_flow_descriptions(
             flow_summary.model_dump(mode="json"), out / "flow_summary.json"
         )
-        with open(out / "flow_summary.json", "w", encoding="utf-8") as f:
-            json.dump(summary_dict, f, indent=2, ensure_ascii=False)
+        dump_json(out / "flow_summary.json", summary_dict)
 
         # Individual node files (with code). Igual que arriba: la extracción es
         # la fuente de verdad de la topología y el código, pero NO puede pisar
@@ -763,7 +842,6 @@ def extract_egp(egp_path: str | Path, output_dir: str | Path | None = None) -> F
             dump_node(node_path, node_dict)
 
         # extraction_residue.json — cuadratura .egp ↔ nodos (gate de Fase 2)
-        with open(out / "extraction_residue.json", "w", encoding="utf-8") as f:
-            json.dump(residue.model_dump(mode="json"), f, indent=2, ensure_ascii=False)
+        dump_json(out / "extraction_residue.json", residue.model_dump(mode="json"))
 
     return graph

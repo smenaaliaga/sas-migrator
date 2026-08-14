@@ -37,8 +37,9 @@ vigilan y un ADR que la explica:
    posición, escritores atómicos con formato pineado, orden de ensamblado por
    plan.
 5. **Frontera `core/`.** `core/` no importa `langgraph`, `anthropic`, `graph/`
-   ni `llm/` — hay un test de arquitectura que lo impide. Todo lo determinista
-   es testeable sin API key.
+   ni `llm/` — `tests/unit/test_architecture.py` lo impide (también vigila la
+   dirección de capas y que `llm/` no importe el orquestador). Todo lo
+   determinista es testeable sin API key.
 6. **Lo específico del cliente vive en config.** `project_config.yaml`
    (estricto: clave desconocida = error con nombre) y `.env` para credenciales.
    El código no trae defaults de infraestructura ajena.
@@ -162,10 +163,10 @@ usan el MISMO ensamblador. El pipeline completo corre sin API key.
 | Archivo | Qué hace |
 |---|---|
 | `extractors/egp.py` | Abre el `.egp` (zip XML), extrae los nodos de código SAS, flujos (PFDs), edges, metadata; escribe `state/nodes/*.json`, `flow_graph.json`, `flow_summary.json` y el **residuo de extracción** (todo lo que no supo interpretar queda declarado). Validado con `.egp` reales de 84 y 175 nodos. |
-| `parser/tokenizer.py` | Semántica SAS real: `/* */`, `* …;` solo si abre statement (el bug v1 destruía `a * b`), strings con comillas escapadas, split por statements. `mask_noncode()` devuelve el fuente con comentarios/strings blanqueados manteniendo la longitud — así los offsets de un regex valen sobre el original (lo usa el split de nodos grandes). |
-| `parser/statements.py` | Parsers dirigidos: `DATA a b;` (ambos outputs), `SET/MERGE`, `CREATE TABLE`, JOINs, `INSERT/DELETE/UPDATE`, LIBNAME, `CONNECT TO`, PROC IMPORT/EXPORT, `&lib..tabla`. `DEFAULT_DB_ENGINES` (~30 engines SAS/ACCESS) + `resolve_db_engines()` con extras/ignores de config. |
+| `parser/tokenizer.py` | Semántica SAS real: `/* */`, `* …;` solo si abre statement (el bug v1 destruía `a * b`), strings con comillas escapadas, split por statements. `mask_noncode()` devuelve el fuente con comentarios/strings blanqueados manteniendo la longitud — así los offsets de un regex valen sobre el original. Es la vista de los detectores de **sintaxis** (`LIBREF.TABLA`, `LIBNAME`, `CONNECT TO`, el split de nodos grandes); `mask_comments()` blanquea solo los comentarios y es la de los detectores del **dato citado** (URLs, rutas y credenciales hardcodeadas, macro vars). |
+| `parser/statements.py` | Parsers dirigidos: `DATA a b;` (ambos outputs), `SET/MERGE`, `CREATE TABLE`, JOINs, `INSERT/DELETE/UPDATE`, LIBNAME, `CONNECT TO`, PROC IMPORT/EXPORT (con sus opciones `DBMS=`/`SHEET=`/`RANGE=`/`GETNAMES=`/`DATAROW=`, que llegan hasta el prompt del traductor), `&lib..tabla`. `DEFAULT_DB_ENGINES` (~30 engines SAS/ACCESS) + `resolve_db_engines()` con extras/ignores de config. |
 | `parser/placement.py` | Clasifica cada nodo: `sql_passthrough / sql_pushdown / pandas / hybrid / utility / ambiguous`, derivado de la estructura (origen BD/WORK/archivo de cada dataset), con evidencia. Regla: replica la localidad que SAS tenía; lo ambiguo va a entrevista B4b, jamás se adivina. |
-| `parser/enrich.py` | Corre en fase 2 tras los índices: agrega placement/razones/macro_refs a `nodes_index.json`. |
+| `parser/enrich.py` | Corre en fase 2 tras los índices: agrega placement/razones/macro_refs y, si el nodo importa archivos, `file_imports` a `nodes_index.json`. |
 
 ### 6.2 Análisis e índices
 
@@ -180,14 +181,15 @@ usan el MISMO ensamblador. El pipeline completo corre sin API key.
 
 | Archivo | Qué hace |
 |---|---|
-| `interview/*.py` | Builders de todas las tarjetas (B1 inicial; fase 4: mapping, alcance, preprocesamiento, ambigüedades, B4b con resolución de placement por causa raíz, B4c una tarjeta por host HTTP, fichas M-xxx una a la vez, cierre; aprobación del plan; fase 7: tarjeta de ejecución con evidencia y default NO ejecutar). `validate.py` (semántica de respuestas), `apply.py` (escritores atómicos: `approved_improvements.yaml`, `db_connections.yaml`, `api_connections.yaml`, `placement_decisions.yaml`, `ignored_nodes.yaml`). |
+| `interview/*.py` | Builders de todas las tarjetas (B1 inicial; fase 4: mapping, alcance, preprocesamiento, B4 valores de las macro vars sin declarar, B4b con resolución de placement por causa raíz, B4d motor de ejecución + estrategia de temporales — global con excepciones por nodo, ADR-0011 —, B4c una tarjeta por host HTTP, fichas M-xxx una a la vez, cierre; aprobación del plan; fase 7: tarjeta de ejecución con evidencia y default NO ejecutar). `validate.py` (semántica de respuestas), `apply.py` (escritores atómicos: `approved_improvements.yaml`, `db_connections.yaml`, `api_connections.yaml`, `placement_decisions.yaml`, `ignored_nodes.yaml`, `macro_params.yaml`). |
 | `models/interview.py` | `InterviewCard` (payload de UN interrupt), `CardAnswers`, `Question` con `recommended_default` y `evidence`. |
 
 ### 6.4 Plan, ensamblado y auditoría
 
 | Archivo | Qué hace |
 |---|---|
-| `planning.py` | `build(state)`: join mecánico de los artefactos de fases 2-4 → `translation_plan.json`. Un `TranslationTarget` por nodo: strategy desde el placement efectivo (overrides B4b ganan), `input/output_datasets` (vista v2 del parser), `output_tables` (no-WORK calificadas — lo que valida la cascada), mejoras asignadas, dependencias del DAG, `macro_params` (credenciales filtradas — jamás a la celda de parámetros). Supuestos VISIBLES en `assumptions`. |
+| `planning.py` | `build(state)`: join mecánico de los artefactos de fases 2-4 → `translation_plan.json`. Un `TranslationTarget` por nodo: strategy desde el placement efectivo (overrides B4b ganan), `input/output_datasets` (vista v2 del parser), `output_tables` (no-WORK calificadas — lo que valida la cascada), mejoras asignadas, dependencias del DAG, `macro_params` (credenciales filtradas — jamás a la celda de parámetros), `temp_table_strategy` (global + por target relevante, override por nodo ya resuelto — ADR-0011). Supuestos VISIBLES en `assumptions`, uno por macro var sin valor declarado. |
+| `macro_params.py` | Qué macro vars necesitan valor del proyecto y de dónde sale: la regla la comparten la entrevista B4, `doctor` y el planner, y tres copias eran tres respuestas que podían divergir. `macro_params_of_code()` (fuera credenciales y `%LET` propias), `pending_macro_vars()` (las que quedarían en `None`, acotables por lote), `declared_values()` (`run.macro_params` + `state/macro_params.yaml`, la entrevista gana). |
 | `assembly/notebook.py` | **El ensamblador**: único escritor de notebooks. `check_node_translation_all()` = todos los chequeos estáticos (ver tabla abajo); `assemble_notebooks()` agrupa por notebook, dedupe imports en la celda de configuración, celda `parameters` (convención papermill) con las macro vars y fail-fast de faltantes, chequeo de nombres sin definir con acumulación en orden de ejecución, `cell_index/cell_count` calculados al ensamblar → `sas_python_mapping.json` correcto por construcción; emite `output/requirements.txt` (terceros realmente usados). |
 | `audit.py` | Auditoría semántica placement-aware post-ensamblado → `node_translation_audit.json` (+ `.md`). Coverage (nodo sin mapping = high), traceability, deriva de origen **inferida del propio SAS** (host del `URL=`, tabla destino de APPEND/INSERT/CREATE): detecta endpoint cambiado o llamada HTTP reemplazada por un SELECT de la tabla que debía poblar. Consciente de B4c: un host con `mode=sdk` no exige aparecer en el Python, pero el paquete ausente es medium. Refleja los `revise` del verificador LLM como `verification` medium (no bloquea). |
 | `gen_run_all.py` | `output/run_all.py` + descubrimiento de notebooks. |
@@ -206,7 +208,10 @@ imprime/loguea/pasa) · `self_assignment` · `empty_frame_guard` · `sql_no_op`
 `# sas-migrator: permitir-loop-filas — <motivo>`) · `import_in_cell` ·
 `unresolvable_import` (stdlib ∪ `translation.allowed_imports`; NO valida
 contra el entorno del migrador) · `undefined_name` (al ensamblar, con el
-notebook entero) · `strategy_mismatch`.
+notebook entero) · `strategy_mismatch` · `temp_table_wrong_conn` (SQL sobre
+`#` con `engine` — la #tmp muere al cambiar de conexión del pool; va por
+`work_conn`) · `temp_table_forbidden` (`#`/`work_conn` bajo estrategia
+dataframe).
 
 ### 6.5 Ejecución y validación (fase 7)
 
@@ -226,6 +231,7 @@ notebook entero) · `strategy_mismatch`.
 
 | Archivo | Qué hace |
 |---|---|
+| `batches.py` | Loader único de `state/translation_batches.yaml` (traducción por lotes). Un lote es un subconjunto de Process Flows que se traduce, valida y documenta ahora; el resto queda diferido. `current_pfd_ids` (lote abierto), `in_scope_pfd_ids` (cerrados ∪ abierto), `out_of_scope_node_ids` (diferidos), `pending_flows`, `open_next`/`close_current`. **Sin el archivo devuelve `None` = "todo en scope"**: es lo que deja intactos los workspaces previos, el stub mode y los golden. Un archivo corrupto levanta `BatchesError` — degradar a "traducilo todo" sería justo lo contrario de lo pedido. |
 | `utils/fsio.py` | Lectura tolerante + **escritura atómica** (temp en el mismo directorio + `os.replace`) — única implementación; un test grepea que no reaparezcan copias. |
 | `utils/needs_human.py` | La cola: upsert por clave natural `(phase, task, node_id, reason)` sobre no-resueltos, IDs `NH-{max+1}`, lock de proceso. |
 | `utils/schema_validation.py` | `check_gate(fase, state)`: valida artefactos contra los JSON Schemas del paquete + chequeos de sustancia + bloqueo por needs_human. JSON corrupto = gate bloqueado con motivo, no traceback. |
@@ -332,13 +338,17 @@ sequenceDiagram
 
 ## 10. Calidad y observabilidad
 
-- **~460 tests unitarios** + golden de determinismo (byte a byte) + snapshots
-  del UX de entrevistas + eval set de traducción (12 casos recorded SIEMPRE en
-  CI; live con `ANTHROPIC_API_KEY`) + harness `.egp` real
-  (`SASMIG_REAL_EGP`, `tests/integration/`) + test LocalDB/SQL Server en CI
-  windows. Patrón exigido: **cada regla nueva con su falso positivo curado**.
-- **CI** (GitHub Actions, windows-latest, py3.11/3.12): ruff + pytest;
-  **nightly** con evals live y harness `.egp` por dispatch.
+- Suite unitaria amplia (sin conteos acá: cambian solos) + golden de
+  determinismo (byte a byte) + snapshots del UX de entrevistas + eval set de
+  traducción (casos recorded SIEMPRE en CI; live con `ANTHROPIC_FOUNDRY_API_KEY`) +
+  harness `.egp` real (`SASMIG_REAL_EGP`, `tests/integration/`) + test
+  LocalDB/SQL Server en CI windows. Patrón exigido: **cada regla nueva con su
+  falso positivo curado**. Tests de contrato: toda pregunta de entrevista
+  declara su consumidor (`test_interview_contract.py`) y la deriva docs↔código
+  rompe el build (`test_docs_drift.py`).
+- **CI** (GitHub Actions, windows-latest, py3.11/3.12): ruff + pytest con
+  umbral de cobertura (fijado apenas debajo del real: solo bloquea
+  regresiones); **nightly** con evals live y harness `.egp` por dispatch.
 - **Trazas**: `llm_trace.jsonl` local, sin servicios externos — "el traductor
   anda peor" es un diff de trazas, no una anécdota.
 
@@ -353,7 +363,7 @@ La referencia canónica de claves es el template
 db:            # default_server/port/driver, trust_server_certificate, connection_url
 audit:         # env_secret_markers, runtime_df_checks
 llm:
-  provider: anthropic | foundry
+  provider: foundry          # unico backend
   model: claude-opus-5
   models_by_task: {translation: ..., matching: ...}
   max_tokens: 16000
@@ -373,6 +383,10 @@ run:
   macro_params: {ANIO: 2026, TRIM: 1}   # jamás credenciales
 ```
 
+Los valores que el usuario dicta en la entrevista B4 van a
+`state/macro_params.yaml` (decisión humana, vive en `state/` como el resto) y le
+ganan a `run.macro_params`: es lo último que dijo.
+
 ## 12. Índice de ADRs
 
 | ADR | Invariante |
@@ -387,17 +401,25 @@ run:
 | 0008 | Observabilidad y harness real |
 | 0009 | Fase 7 en sub-nodos (el interrupt vive solo) |
 | 0010 | Economía de la corrida (presupuesto, paralelismo, descartes) |
+| 0011 | Temporales de sesión (estrategia del usuario; `work_conn` AUTOCOMMIT por notebook) |
 
 ## 13. Deuda declarada
 
-- **Split mecánico de módulos gigantes** (`core/audit.py` ~790 líneas,
-  `core/extractors/egp.py` ~770, `planning.build` ~200): diferido a
-  propósito — son refactors sin cambio de conducta con riesgo de churn alto y
-  cero efecto funcional; hacerlos amerita una sesión propia con la suite como
-  red.
+- **Split mecánico de módulos gigantes** (`core/audit.py::run_audit`,
+  `core/extractors/egp.py::extract_egp`, `core/planning.py::build`,
+  `core/assembly/notebook.py`, `llm/phases.py::_translate_pending`): diferido
+  a propósito — son refactors sin cambio de conducta con riesgo de churn alto
+  y cero efecto funcional; hacerlos amerita una sesión propia con la suite
+  como red y un test de caracterización previo por función.
+- **Registro central de nombres de artefactos**: los loaders ya son únicos
+  por artefacto (`batches.py`, `macro_params.py`, `db/connections.py`,
+  `api/connections.py`), pero los NOMBRES de archivo siguen como literales en
+  muchos módulos. El paso pendiente es constantes en
+  `core/models/artifacts.py` + un test que prohíba literales sueltos —
+  migración mecánica sin cambiar ningún nombre.
 - **`main()` argparse de módulos core**: siguen existiendo como CLIs de
   diagnóstico standalone (`python -m sas_migrator.core.db.verify_tables`);
   se retiran cuando dejen de usarse, no antes.
-- Los 2 tests de credenciales que fallan solo con `--basetemp` dentro del
+- Los tests de credenciales que fallan solo con `--basetemp` dentro del
   repo (el `.env` real contamina la búsqueda hacia arriba): correr la suite
   con basetemp fuera del repo, o aislar `_consulted` en esos tests.

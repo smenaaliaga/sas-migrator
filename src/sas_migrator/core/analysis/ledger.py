@@ -73,7 +73,12 @@ def cmd_init(state_dir: Path, *, quiet: bool = False) -> int:
         nodes.append(
             {
                 "node_id": node_id,
+                # El nombre del nodo en EG viaja con la entrada por la misma
+                # razón que `batch_label`: sin él, `status` devuelve una lista
+                # de ids opacos que obliga a cruzar con nodes_index a mano.
+                "node_label": n.get("label", "") or "",
                 "batch": n.get("pfd_id", "") or "",
+                "batch_label": n.get("pfd_label", "") or "",
                 "status": prior.get("status", "pending"),
                 "note": prior.get("note", ""),
                 "reviewed_at": prior.get("reviewed_at"),
@@ -151,7 +156,14 @@ def cmd_status(state_dir: Path) -> int:
     pending_by_batch: dict[str, list[str]] = {}
     for n in ledger.get("nodes", []):
         if n.get("status") != "reviewed":
-            pending_by_batch.setdefault(n.get("batch", "") or "(sin flujo)", []).append(n["node_id"])
+            # Clave legible: el pfd_id solo obliga a cruzar con nodes_index.
+            flujo = n.get("batch_label") or n.get("batch") or "(sin flujo)"
+            # Y el valor igual: el id se conserva entre paréntesis porque es lo
+            # que recibe `mark --nodes` y los labels de EG se repiten.
+            etiqueta = n.get("node_label") or ""
+            pending_by_batch.setdefault(flujo, []).append(
+                f"{etiqueta} ({n['node_id']})" if etiqueta else n["node_id"]
+            )
     print(
         json.dumps(
             {

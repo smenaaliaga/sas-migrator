@@ -150,6 +150,19 @@ def test_parse_answer_accepts_number_text_and_default() -> None:
     assert parse_answer(q, "otra cosa") is None  # → texto libre (contrapropuesta)
 
 
+def test_la_etiqueta_del_prompt_no_arrastra_el_id_de_eg() -> None:
+    """`Q-B2-4-CodeTask-vRkhqURhrfdncIIr >` era ruido puro para tipear al
+    lado; el id completo sigue viajando en el payload."""
+    from sas_migrator.cli.render import short_question_label
+
+    assert short_question_label("Q-B2-4-CodeTask-vRkhqURhrfdncIIr") == "Q-B2-4"
+    assert short_question_label("Q-B2-4-Query-1") == "Q-B2-4"
+    # los que no llevan id de nodo quedan como están
+    assert short_question_label("Q-B4b-R-GOB") == "Q-B4b-R-GOB"
+    assert short_question_label("Q-B4c-api.host.cl") == "Q-B4c-api.host.cl"
+    assert short_question_label("Q-PLAN-1") == "Q-PLAN-1"
+
+
 def test_parse_answer_and_note_splits_option_from_note() -> None:
     q = {"id": "Q", "question_type": "single_choice", "options": ["a", "b"],
          "recommended_default": "b"}

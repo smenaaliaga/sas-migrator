@@ -4,7 +4,10 @@
 This script checks:
 1) Structural coverage: every non-ignored node has a mapping, notebook exists,
    cell exists. Nodes excluded by the user (state/ignored_nodes.yaml or
-   translation_plan.ignored_nodes) are reported but never block coverage.
+   translation_plan.ignored_nodes) are reported but never block coverage, y lo
+   mismo vale para los diferidos a un lote posterior
+   (state/translation_batches.yaml) — con su propia sección, porque "no lo
+   quiero" y "todavía no" no son lo mismo.
 2) Traceability anchors: notebook contains node label or homolog marker.
 3) Semantic heuristics for high-risk constructs (e.g. PROC HTTP). Los valores
    contra los que se compara se infieren del propio SAS — el host del URL= y la
@@ -30,10 +33,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sas_migrator.core import batches
 from sas_migrator.core.http_evidence import extract_http_hosts  # noqa: F401  (re-export histórico)
 from sas_migrator.core.models.validation import NodeTranslationIssueCategory as Cat
+from sas_migrator.core.parser.tokenizer import mask_comments
 from sas_migrator.core.utils.fsio import atomic_write_text, dump_json
 from sas_migrator.core.utils.node_io import load_node
+from sas_migrator.core.utils.pysource import strip_comments
 
 
 @dataclass
@@ -55,22 +61,37 @@ class Issue:
     detail: str
 
 
+# Reexport del único load_json del proyecto (fsio) con el contrato que la
+# auditoría espera: acá los artefactos los garantizan los gates previos.
 def load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    from sas_migrator.core.utils.fsio import load_json as _load
+
+    return _load(path, required=True)
 
 
 # Lo que el proyecto declara. Los valores que se pueden LEER del SAS (hosts que
 # consulta, tablas que puebla) no viven acá: se infieren nodo por nodo, para que
 # las reglas de deriva corran en cualquier proyecto sin configurar nada. Acá
 # queda solo lo que el SAS no dice: política de secretos y qué DataFrames vigilar.
-DEFAULT_HEURISTICS: dict[str, list[str]] = {
-    "env_secret_markers": ["os.environ", "dotenv"],
-    "runtime_df_checks": [],
-}
+#
+# Se DERIVA de `AuditConfig`, que es el esquema: escribir los mismos valores en
+# los dos lados dejaba que se separaran en silencio —cambiar el default en el
+# esquema no cambiaba el de la auditoría—. De paso, el juego de claves
+# overrideables pasa a ser el de la sección, sin lista que mantener.
+def _defaults_del_esquema() -> dict[str, list[str]]:
+    from sas_migrator.core.config import AuditConfig
+
+    seccion = AuditConfig()
+    return {name: list(getattr(seccion, name)) for name in AuditConfig.model_fields}
+
+
+DEFAULT_HEURISTICS: dict[str, list[str]] = _defaults_del_esquema()
 
 
 def load_heuristics(state_dir: Path) -> dict[str, list[str]]:
-    heuristics = dict(DEFAULT_HEURISTICS)
+    # Copia por clave: el shallow copy compartía las listas con la constante de
+    # módulo, así que un caller que mutara la suya cambiaba el default global.
+    heuristics = {key: list(value) for key, value in DEFAULT_HEURISTICS.items()}
 
     # Capa 1: project_config.yaml del workspace (sección audit).
     try:
@@ -207,6 +228,52 @@ def py_reads_table(py_text: str, tables: list[str]) -> bool:
     return False
 
 
+def _bare_table(name: str) -> str:
+    """``TABLAS.dbo.BD_CTSI`` → ``bd_ctsi`` (el esquema cambia, la tabla no)."""
+    return name.split(".")[-1].strip("[]\"'`").lower()
+
+
+_DELETE_FROM = re.compile(r"\bdelete\s+from\s+([\w.\[\]\"'`]+)", re.IGNORECASE)
+_SELECT_INTO_TMP = re.compile(
+    r"\bselect\b[\s\S]{0,600}?\binto\s+(#\w+)\s+from\s+([\w.\[\]\"'`]+)", re.IGNORECASE
+)
+_INSERT_FROM_TMP = re.compile(
+    r"\binsert\s+into\s+([\w.\[\]\"'`]+)[\s\S]{0,600}?\bfrom\s+(#\w+)", re.IGNORECASE
+)
+
+
+def delete_is_table_rewrite(py_text: str) -> bool:
+    """¿Cada ``DELETE FROM t`` del texto reescribe ``t`` con sus propias filas?
+
+    El idioma es ``SELECT * INTO #tmp FROM t`` → ``DELETE FROM t`` →
+    ``INSERT INTO t SELECT * FROM #tmp``: la tabla termina con lo mismo que
+    tenía. Es la traducción de un DATA step que se pisa a sí mismo
+    (``DATA tablas.BD_CTSI (COMPRESS=YES); SET tablas.BD_CTSI; RUN;``), no la
+    idempotencia por periodo que el chequeo de abajo existe para atajar. Sin
+    esta excepción, S2_05_Ptmos bloqueaba el gate 6 de Síntesis_M_CR18 con dos
+    HIGH por un DELETE que no borra nada.
+
+    Exige el viaje de ida y vuelta COMPLETO y para TODAS las tablas borradas:
+    un DELETE suelto en el mismo texto vuelve a marcar el nodo. Lee el código
+    sin comentarios en las dos direcciones — un comentario no borra nada, y
+    tampoco puede hacer pasar por reescritura a un DELETE que sí borra.
+    """
+    py_text = strip_comments(py_text)
+    borradas = {_bare_table(t) for t in _DELETE_FROM.findall(py_text)}
+    if not borradas:
+        return False
+    copiadas = {
+        (_bare_table(origen), tmp.lower())
+        for tmp, origen in _SELECT_INTO_TMP.findall(py_text)
+    }
+    restituidas = {
+        (_bare_table(destino), tmp.lower())
+        for destino, tmp in _INSERT_FROM_TMP.findall(py_text)
+    }
+    ida_y_vuelta = {tabla for tabla, _ in copiadas & restituidas}
+    return borradas <= ida_y_vuelta
+
+
 def find_features_sas(sas_code: str, heuristics: dict[str, list[str]]) -> dict[str, bool]:
     return {
         "proc_http": bool(re.search(r"\bPROC\s+HTTP\b", sas_code, flags=re.IGNORECASE)),
@@ -230,14 +297,20 @@ def find_features_sas(sas_code: str, heuristics: dict[str, list[str]]) -> dict[s
 
 def find_features_py(py_text: str, heuristics: dict[str, list[str]]) -> dict[str, bool]:
     low = py_text.lower()
+    # La semántica de ESCRITURA se lee sobre el código sin comentarios: un
+    # comentario que explica por qué NO se hace un DELETE FROM no es un DELETE
+    # FROM. Mismo criterio que el chequeo estático con los patrones prohibidos.
+    # Las demás señales son marcadores a propósito (una nota que dice "homólogo
+    # SAS" cuenta), y siguen leyendo el texto crudo.
+    sql = strip_comments(py_text).lower()
     return {
         "requests_like": ("requests." in low) or ("httpx." in low) or ("urllib" in low),
         "env_secret": any(marker in low for marker in heuristics["env_secret_markers"]),
         "read_file": ("read_excel(" in low) or ("read_csv(" in low),
-        "delete_from": "delete from" in low,
-        "append_write": ('if_exists="append"' in low) or ("if_exists='append'" in low)
-        or ("insert into" in low),
-        "select_into": bool(re.search(r"\bselect\b[\s\S]*\binto\s+[\w.\[\]]+", low)),
+        "delete_from": "delete from" in sql,
+        "append_write": ('if_exists="append"' in sql) or ("if_exists='append'" in sql)
+        or ("insert into" in sql),
+        "select_into": bool(re.search(r"\bselect\b[\s\S]*\binto\s+[\w.\[\]]+", sql)),
         "compare_like": (
             ("compare" in low)
             or ("assert" in low)
@@ -293,7 +366,6 @@ def _placement_issues(
 
     Heurísticas sobre la(s) celda(s) mapeadas del nodo:
     - sql_pushdown: full-table read (read_sql sin WHERE) + pandas pesado = high;
-    - pandas: SQL dinámico (f-string/.format) dentro de read_sql = high;
     - hybrid: el extract debe filtrar en el WHERE = medium;
     - utility: no debería tener I/O de datos = low.
     """
@@ -314,13 +386,6 @@ def _placement_issues(
                 "sql_pushdown: full-table read (read_sql sin WHERE) con groupby/merge "
                 "pesado en pandas — el cómputo debe ir en el SQL",
             )]
-    elif placement == "pandas":
-        if has_read_sql and ('f"' in text or "f'" in text or ".format(" in text):
-            return [issue(
-                "high",
-                "pandas: SQL dinámico (f-string/.format) en read_sql — un nodo pandas "
-                "no arma SQL dinámico",
-            )]
     elif placement == "hybrid":
         if has_read_sql and not has_where:
             return [issue(
@@ -335,6 +400,68 @@ def _placement_issues(
                 "es correcto",
             )]
     return []
+
+
+# Referencia a una tabla temporal del server dentro del texto mapeado, y el
+# patrón exacto del bug de NB-02 (to_sql('#...', engine)). Texto, no AST: la
+# auditoría corre sobre celdas ya emitidas — incluso degradadas — y es la
+# segunda red detrás del chequeo estático del ensamblador.
+_TMP_SQL_REF = re.compile(r"(?i)\b(?:from|join|into|update|table|exists)\s+#")
+_TMP_TO_SQL_ENGINE = re.compile(r"to_sql\(\s*['\"]#[^'\"]*['\"]\s*,\s*engine\b")
+
+
+def _temp_table_issues(
+    strategy: str, nid: str, node_label: str, nb_rel: str, mapped_text: str
+) -> list[Issue]:
+    """La traducción debe respetar la estrategia de temporales del plan
+    (decisión B4d:temp-tables, override por nodo ya resuelto en el target).
+
+    - dataframe: cualquier `#`/work_conn = high (el plan dijo memoria);
+    - session_sql: `to_sql('#...', engine)` = high (la #tmp muere al devolver
+      la conexión al pool); `#` sin work_conn a la vista = medium (puede ser
+      un `with engine.begin()` autocontenido — funciona, pero el scope no se
+      puede verificar por texto);
+    - siempre: el código generado no gestiona conexiones (engine.connect() o
+      re-asignar work_conn dentro de un nodo) = medium.
+    """
+    text = mapped_text or ""
+    if not strategy or not text:
+        return []
+
+    def issue(severity: str, detail: str) -> Issue:
+        return Issue(severity, Cat.PLACEMENT, nid, node_label, nb_rel, detail)
+
+    issues: list[Issue] = []
+    usa_tmp = bool(_TMP_SQL_REF.search(text)) or "to_sql('#" in text or 'to_sql("#' in text
+    if strategy == "dataframe":
+        if usa_tmp or "work_conn" in text:
+            return [issue(
+                "high",
+                "temp_table_strategy=dataframe: el nodo usa temporales del "
+                "server ('#' o work_conn) — el plan dijo DataFrames en memoria",
+            )]
+        return []
+    if _TMP_TO_SQL_ENGINE.search(text):
+        issues.append(issue(
+            "high",
+            "session_sql: to_sql('#...', engine) — la #tmp muere al devolver "
+            "la conexión al pool y el SELECT siguiente da 'Invalid object "
+            "name'; va por work_conn",
+        ))
+    elif usa_tmp and "work_conn" not in text:
+        issues.append(issue(
+            "medium",
+            "session_sql: el nodo toca tablas '#' sin work_conn a la vista — "
+            "revisar el scope de conexión (una #tmp no sobrevive el cambio "
+            "de conexión del pool)",
+        ))
+    if "engine.connect(" in text or re.search(r"\bwork_conn\s*=[^=]", text):
+        issues.append(issue(
+            "medium",
+            "el código generado no gestiona conexiones: engine y work_conn "
+            "los define la celda de configuración del notebook",
+        ))
+    return issues
 
 
 def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
@@ -360,6 +487,19 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
 
     placement_overrides = load_placement_overrides(state_dir)
 
+    # Estrategia de temporales por nodo, desde el plan (decisión B4d con el
+    # override ya resuelto en cada target relevante; "" = no aplica al nodo).
+    temp_by_node: dict[str, str] = {}
+    plan_path = state_dir / "translation_plan.json"
+    if plan_path.exists():
+        try:
+            for t in load_json(plan_path).get("targets", []):
+                estrategia = str(t.get("temp_table_strategy") or "")
+                if estrategia:
+                    temp_by_node[str(t.get("node_id"))] = estrategia
+        except Exception:
+            pass  # sin plan legible no hay estrategia que auditar
+
     nodes = nodes_index.get("nodes", [])
     mappings = mapping_doc.get("mappings", mapping_doc if isinstance(mapping_doc, list) else [])
 
@@ -369,10 +509,17 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     issues: list[Issue] = []
 
     # Los nodos ignorados por el usuario (entrevista B2) no exigen mapping,
-    # pero se listan en el reporte para auditoría humana.
+    # pero se listan en el reporte para auditoría humana. Los diferidos a un
+    # lote posterior tampoco lo exigen — y son otra cosa: el usuario los quiere
+    # migrados, solo que todavía no. Cada grupo con su nombre; ninguno en
+    # silencio.
     ignored_present = sorted(ignored & set(node_by_id))
+    deferred_present = sorted(
+        (batches.out_of_scope_node_ids(state_dir) & set(node_by_id)) - ignored
+    )
+    fuera = ignored | set(deferred_present)
     missing_mapping = sorted(
-        [nid for nid in node_by_id if nid not in map_by_id and nid not in ignored]
+        [nid for nid in node_by_id if nid not in map_by_id and nid not in fuera]
     )
     extra_mapping = sorted([nid for nid in map_by_id if nid not in node_by_id])
 
@@ -462,15 +609,20 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         return nb_cache[key]
 
     # Cache del código SAS por nodo: se lee en el pre-pass y se reusa en el loop.
+    # Se cachea YA enmascarado — todo consumidor de acá son reglas de deriva por
+    # regex, y un `/* PROC HTTP ... */` comentado no es una fuente que el Python
+    # esté obligado a respetar. `mask_comments` deja los strings, así que las
+    # URLs y las rutas siguen legibles.
     sas_by_id: dict[str, str] = {}
 
     def _sas_code(node_id: str) -> str:
         if node_id not in sas_by_id:
             node_file = state_dir / "nodes" / f"{node_id}.json"
             try:
-                sas_by_id[node_id] = str((load_node(node_file) or {}).get("code", ""))
+                raw = str((load_node(node_file) or {}).get("code", ""))
             except Exception:
-                sas_by_id[node_id] = ""
+                raw = ""
+            sas_by_id[node_id] = mask_comments(raw)
         return sas_by_id[node_id]
 
     # Pre-pass: qué tablas puebla el flujo a partir de una llamada HTTP. Se mira
@@ -573,6 +725,9 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             node.get("placement") if node else None
         )
         issues.extend(_placement_issues(placement, nid, node_label, nb_rel, mapped_text))
+        issues.extend(_temp_table_issues(
+            temp_by_node.get(nid, ""), nid, node_label, nb_rel, mapped_text
+        ))
 
         node_file = state_dir / "nodes" / f"{nid}.json"
         if not node_file.exists():
@@ -695,7 +850,14 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             )
 
         # Semántica de escritura: la traducción replica la del SAS — no inventa.
-        if sas_f["db_append"] and not sas_f["db_delete"] and py_f_cell["delete_from"]:
+        # La reescritura en sitio (copia a #tmp → DELETE → re-INSERT) no cuenta:
+        # la tabla queda con las mismas filas, ver `delete_is_table_rewrite`.
+        if (
+            sas_f["db_append"]
+            and not sas_f["db_delete"]
+            and py_f_cell["delete_from"]
+            and not delete_is_table_rewrite(mapped_text)
+        ):
             issues.append(
                 Issue(
                     severity="high",
@@ -813,8 +975,9 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         "generated_at": datetime.now(UTC).isoformat(),
         "summary": {
             "nodes_total": len(node_by_id),
-            "nodes_in_scope": len(node_by_id) - len(ignored_present),
+            "nodes_in_scope": len(node_by_id) - len(ignored_present) - len(deferred_present),
             "ignored_count": len(ignored_present),
+            "deferred_count": len(deferred_present),
             "mappings_total": len(map_by_id),
             "missing_mapping_count": len(missing_mapping),
             "extra_mapping_count": len(extra_mapping),
@@ -822,6 +985,7 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
             "issues_by_severity": sev_counts,
         },
         "ignored_nodes": ignored_present,
+        "deferred_nodes": deferred_present,
         "issues": [asdict(i) for i in issues],
     }
 
@@ -836,7 +1000,10 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
     lines.append("")
     s = report["summary"]
     lines.append(f"- Nodes total: {s['nodes_total']}")
-    lines.append(f"- Nodes in scope: {s['nodes_in_scope']} (ignored by user: {s['ignored_count']})")
+    lines.append(
+        f"- Nodes in scope: {s['nodes_in_scope']} (ignored by user: {s['ignored_count']}, "
+        f"deferred to a later batch: {s['deferred_count']})"
+    )
     lines.append(f"- Mappings total: {s['mappings_total']}")
     lines.append(f"- Missing mapping: {s['missing_mapping_count']}")
     lines.append(f"- Extra mapping: {s['extra_mapping_count']}")
@@ -851,6 +1018,17 @@ def run_audit(state_dir: Path, output_dir: Path, *, quiet: bool = False) -> int:
         for nid in ignored_present:
             label = node_by_id.get(nid, {}).get("label", "")
             lines.append(f"- {nid} ({label})")
+        lines.append("")
+    if deferred_present:
+        # No es lo mismo que ignorado: estos nodos SE VAN a migrar, en otro
+        # lote. Sin esta sección, "falta el 60% de los nodos" se leería como
+        # una migración incompleta en vez de una en curso.
+        lines.append("## Deferred nodes (flujos que este lote no traduce todavía)")
+        lines.append("")
+        for nid in deferred_present:
+            n = node_by_id.get(nid, {})
+            flujo = n.get("pfd_label") or n.get("pfd_id") or "?"
+            lines.append(f"- {nid} ({n.get('label', '')}) — flujo {flujo}")
         lines.append("")
     lines.append(_issue_list_to_md(issues))
 

@@ -1,7 +1,9 @@
 # Rol: code-analyst de migración SAS → Python
 
 Recibes los nodos de UN Process Flow de SAS Enterprise Guide (id, label, tipo
-y código SAS). Tu salida es un objeto estructurado `PfdAnalysisOut`.
+y código SAS). La primera línea del user es un JSON compacto con el `pfd_id`
+y los `node_ids` esperados. Tu salida es un objeto estructurado
+`PfdAnalysisOut`.
 
 Reglas:
 

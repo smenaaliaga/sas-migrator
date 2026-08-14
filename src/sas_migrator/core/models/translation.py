@@ -44,6 +44,29 @@ class TranslationTarget(BaseModel):
     # Variables macro que el nodo usa (&ANIO): suben a la celda de parámetros
     # del notebook. Sin este campo en el modelo, validar el plan las borraba.
     macro_params: list[str] = Field(default_factory=list)
+    # Opciones de cada PROC IMPORT del nodo (path, dbms, out, sheet, range,
+    # getnames, datarow) tal como las leyó el parser. Es un pass-through hacia
+    # el prompt y por eso viaja como dict: un modelo anidado obligaría a
+    # versionar el schema del plan cada vez que se soporte una opción más.
+    file_imports: list[dict[str, str]] = Field(default_factory=list)
+    # Veredicto por bloque del parser (index/offset/kind/placement/reasons),
+    # presente SOLO en nodos mixtos. Mismo criterio pass-through que
+    # file_imports: el prompt lo consume tal cual.
+    placement_segments: list[dict] = Field(default_factory=list)
+    # Estrategia de temporales del nodo (decisión B4d:temp-tables, con el
+    # override por nodo ya resuelto). Presente SOLO en nodos con datasets
+    # WORK y lado SQL; "" = no aplica.
+    temp_table_strategy: str = ""
+    # Los `.sas7bdat` que el nodo cita por RUTA y que la decisión B4e declaró
+    # tablas de la base ([{path, table}]). Presente SOLO en esos nodos; sin él
+    # el traductor volvería a leer la ruta como un archivo de disco.
+    dataset_file_tables: list[dict[str, str]] = Field(default_factory=list)
+    # Tablas de librería que ESTE nodo crea de cero — nadie las leyó antes en
+    # el flujo (``core.planning.created_tables``). El notebook las CREA
+    # (``if_exists="replace"`` / ``SELECT ... INTO``) en vez de asumirlas y
+    # hacerles DELETE + append, que la primera corrida revienta. Presente SOLO
+    # en esos nodos.
+    created_tables: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
@@ -61,6 +84,9 @@ class TranslationPlan(BaseModel):
     # Decisión B5b de la entrevista: logging liviano por celda (`_log` +
     # output/log/<notebook>.log). Traductor y ensamblador la leen de acá.
     cell_logging: bool = False
+    # Decisión B4d:temp-tables (global): cómo se materializan los WORK que
+    # nacen de la base ("session_sql" | "dataframe").
+    temp_table_strategy: str = "session_sql"
     ignored_nodes: list[str] = Field(default_factory=list)
     global_improvements: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
@@ -116,14 +142,20 @@ class NodeTranslation(BaseModel):
     cells: list[str] = Field(
         min_length=1,
         description=(
-            "1..n celdas de código Python SIN headers ni anclas. Un nodo sin "
+            "1..n celdas de código Python SIN headers ni anclas. Los comentarios "
+            "del SAS que dicen qué hace o por qué se copian como comentario "
+            "Python arriba del código que los implementa. Un nodo sin "
             "código traducible NO devuelve cells vacías: devuelve una celda con "
             "raise NotImplementedError('<qué falta>') y el motivo en warnings."
         ),
     )
     traceability: Traceability = Field(
         default_factory=Traceability,
-        description="Construct SAS dominante y regla de negocio en 1 línea.",
+        description=(
+            "Construct SAS dominante y regla de negocio en 1 línea. La regla "
+            "encabeza el nodo en el notebook: se lee sola, en lenguaje de "
+            "negocio y sin nombres de PROCs."
+        ),
     )
     confidence: Confidence = Field(
         default=Confidence.LOW,

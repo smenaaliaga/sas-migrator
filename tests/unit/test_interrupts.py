@@ -84,7 +84,9 @@ def test_full_pipeline_driven_by_interrupts(tmp_path: Path) -> None:
 
     card_ids = [c["card_id"] for c in cards]
     assert card_ids[0] == "B1-initial"
-    assert "B2-scope:flows" in card_ids
+    # El fixture tiene UN flujo: sin lote que elegir ni huérfanos, la tarjeta
+    # de alcance desaparece entera (Q-B2-3 se eliminó por no tener consumidor).
+    assert "B2-scope:flows" not in card_ids
     assert "B2-scope:native:ImportTask-1" in card_ids
     assert "B4b:step1" in card_ids
     assert "B4b:resolve:SRC" in card_ids

@@ -17,14 +17,16 @@ que no es el mismo entre familias: Haiku 4.5 no piensa si no se lo piden,
 Sonnet 5 y Opus 4.7+ piensan por default. Dejar eso implícito hacía que cambiar
 el ID del modelo cambiara el comportamiento en silencio.
 
-El backend se elige con `llm.provider` (`anthropic` | `foundry`); las
-credenciales salen del entorno o de un `.env` (ver `llm/env.py`), nunca del
-YAML. Un proveedor que no sea Claude implicaría una clase nueva que cumpla
-`StructuredCaller`, no un parámetro más acá: el contrato es la frontera.
+El backend es uno solo: Azure AI Foundry (`llm.provider: foundry`), servido por
+la clase `AnthropicFoundry` del SDK de Anthropic. Las credenciales salen del
+entorno o de un `.env` (ver `llm/env.py`), nunca del YAML. Un proveedor que no
+sea Claude implicaría una clase nueva que cumpla `StructuredCaller`, no un
+parámetro más acá: el contrato es la frontera.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -33,6 +35,21 @@ from sas_migrator.core.config import LlmConfig
 from sas_migrator.llm.errors import NeedsHuman
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass(frozen=True)
+class TaskConfig:
+    """Los cuatro parámetros que la config resuelve POR TAREA.
+
+    Existe para que el request y el anuncio no puedan divergir: los dos salen
+    de `_resolver_tarea`, así que adelantar el anuncio a antes de la primera
+    llamada no lo convierte en un cálculo aparte que puede quedar viejo.
+    """
+
+    model: str
+    max_tokens: int
+    thinking: str | None
+    effort: str | None
 
 
 class StructuredCaller(Protocol):
@@ -44,7 +61,10 @@ class StructuredCaller(Protocol):
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T: ...
+
+    def anunciar_config(self, *tasks: str) -> None: ...
 
 
 class AnthropicCaller:
@@ -74,8 +94,10 @@ class AnthropicCaller:
         self._tls = threading.local()
         # Tareas cuya configuración ya se anunció (una vez por corrida, no por
         # llamada). Se comparte entre threads a propósito: con max_workers>1 el
-        # anuncio de `translation` tiene que salir una sola vez, no ocho.
+        # anuncio de `translation` tiene que salir una sola vez, no ocho — y el
+        # lock es lo que lo garantiza, porque el test-and-set no es atómico.
         self._config_anunciada: set[str] = set()
+        self._anuncio_lock = threading.Lock()
         self._client = self._build_client(anthropic, self.config)
         # "auto" arranca nativo y degrada a tool en el primer rechazo del
         # backend; el modo resuelto se conserva para el resto de la corrida.
@@ -97,6 +119,20 @@ class AnthropicCaller:
     def last_model(self, value: str | None) -> None:
         self._tls.model = value
 
+    @property
+    def last_repair(self) -> str | None:
+        """Qué reparó ``_validate_repairing`` en la última llamada, si algo.
+
+        Una reparación silenciosa degrada campos a su default (``confidence``
+        cae a low) sin que nadie lo sepa: se declara acá para el trace y en
+        los ``warnings`` del objeto para el revisor.
+        """
+        return getattr(self._tls, "repair", None)
+
+    @last_repair.setter
+    def last_repair(self, value: str | None) -> None:
+        self._tls.repair = value
+
     @staticmethod
     def _build_client(anthropic: Any, config: LlmConfig) -> Any:
         """Instancia el cliente del proveedor configurado.
@@ -107,54 +143,35 @@ class AnthropicCaller:
         """
         import os
 
-        if config.provider == "anthropic":
-            # Sin pre-chequeo de ANTHROPIC_API_KEY: el SDK resuelve la credencial
-            # por varias vías (API key, ANTHROPIC_AUTH_TOKEN, perfil de `ant auth
-            # login`). Exigir la variable rechazaría setups válidos; que decida el
-            # SDK y traducimos su error a uno accionable.
-            try:
-                return anthropic.Anthropic(max_retries=config.max_transport_retries)
-            except Exception as exc:
-                from sas_migrator.llm.env import describe_sources
-
-                raise RuntimeError(
-                    "No se pudo autenticar contra la API de Anthropic "
-                    f"({exc}). Definí ANTHROPIC_API_KEY en <workspace>/.env o "
-                    "en el entorno. Para usar Azure: llm.provider: foundry en "
-                    f"project_config.yaml.\n{describe_sources()}"
-                ) from exc
-
-        if config.provider == "foundry":
-            client_cls = getattr(anthropic, "AnthropicFoundry", None)
-            if client_cls is None:  # pragma: no cover - depende de la versión del SDK
-                raise RuntimeError(
-                    "El SDK instalado no expone AnthropicFoundry. Actualizá: "
-                    "pip install -U anthropic"
-                )
-            api_key = os.environ.get("ANTHROPIC_FOUNDRY_API_KEY")
-            if not api_key:
-                from sas_migrator.llm.env import describe_sources, user_env_hint
-
-                raise RuntimeError(
-                    "Falta ANTHROPIC_FOUNDRY_API_KEY. Es la key del recurso de "
-                    "Azure AI Foundry (portal → Keys and Endpoint).\n"
-                    f"{describe_sources()}\n{user_env_hint()}"
-                )
-            resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.foundry_resource
-            if not resource:
-                raise RuntimeError(
-                    "Falta el recurso de Foundry: llm.foundry_resource en "
-                    "project_config.yaml, o ANTHROPIC_FOUNDRY_RESOURCE en el "
-                    "entorno. Es el <resource> de "
-                    "https://<resource>.services.ai.azure.com"
-                )
-            return client_cls(
-                api_key=api_key, resource=resource,
-                max_retries=config.max_transport_retries,
+        # Foundry es el único backend: `AnthropicFoundry` es la clase del propio
+        # SDK de Anthropic que apunta al recurso de Azure. La API directa
+        # (`anthropic.Anthropic`) salió del proyecto.
+        client_cls = getattr(anthropic, "AnthropicFoundry", None)
+        if client_cls is None:  # pragma: no cover - depende de la versión del SDK
+            raise RuntimeError(
+                "El SDK instalado no expone AnthropicFoundry. Actualizá: "
+                "pip install -U anthropic"
             )
+        api_key = os.environ.get("ANTHROPIC_FOUNDRY_API_KEY")
+        if not api_key:
+            from sas_migrator.llm.env import describe_sources, user_env_hint
 
-        raise RuntimeError(  # pragma: no cover - Literal lo impide en config válida
-            f"llm.provider desconocido: {config.provider!r} (anthropic | foundry)"
+            raise RuntimeError(
+                "Falta ANTHROPIC_FOUNDRY_API_KEY. Es la key del recurso de "
+                "Azure AI Foundry (portal → Keys and Endpoint).\n"
+                f"{describe_sources()}\n{user_env_hint()}"
+            )
+        resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.foundry_resource
+        if not resource:
+            raise RuntimeError(
+                "Falta el recurso de Foundry: llm.foundry_resource en "
+                "project_config.yaml, o ANTHROPIC_FOUNDRY_RESOURCE en el "
+                "entorno. Es el <resource> de "
+                "https://<resource>.services.ai.azure.com"
+            )
+        return client_cls(
+            api_key=api_key, resource=resource,
+            max_retries=config.max_transport_retries,
         )
 
     # El API admite hasta 4 breakpoints de cache por request.
@@ -167,22 +184,26 @@ class AnthropicCaller:
         # (≤4). Con uno solo en el último bloque, cambiar el bloque final
         # (contexto del proyecto) invalidaba también el prefijo compartido
         # (contrato + patrones + few-shot). Lo volátil viaja en el user.
+        cache: dict[str, Any] = {"type": "ephemeral"}
+        ttl = getattr(self.config, "cache_ttl", "5m")
+        if ttl and ttl != "5m":
+            # 5m es el default del API: no se manda, para no cambiar la forma
+            # del request de quien no pidió otra cosa.
+            cache["ttl"] = ttl
         blocks: list[dict[str, Any]] = [{"type": "text", "text": b} for b in system_blocks]
         for block in blocks[-self.MAX_CACHE_BREAKPOINTS:]:
-            block["cache_control"] = {"type": "ephemeral"}
+            block["cache_control"] = dict(cache)
         return blocks
 
     TOOL_NAME = "responder"
-    # Sobre este tope de salida, AMBOS caminos (nativo y tool use) pasan a
-    # streaming. 16000 es el máximo probado no-streaming en producción; por
-    # encima, el SDK veta el request ("Streaming is required for operations
-    # that may take longer than 10 minutes") antes de llamar a la API, y el
-    # timeout HTTP por conexión ociosa deja de ser teórico.
-    STREAM_THRESHOLD_TOKENS = 16000
 
-    @classmethod
-    def _needs_stream(cls, max_tokens: int) -> bool:
-        return max_tokens > cls.STREAM_THRESHOLD_TOKENS
+    def _needs_stream(self, max_tokens: int) -> bool:
+        # Sobre este tope de salida, AMBOS caminos (nativo y tool use) pasan a
+        # streaming. 16000 es el máximo probado no-streaming en producción;
+        # por encima, el SDK veta el request ("Streaming is required for
+        # operations that may take longer than 10 minutes") antes de llamar a
+        # la API. Configurable: llm.stream_threshold_tokens.
+        return max_tokens > int(self.config.stream_threshold_tokens)
 
     @staticmethod
     def _is_structured_unsupported(exc: Exception) -> bool:
@@ -266,27 +287,52 @@ class AnthropicCaller:
                 thinking=thinking, effort=effort,
             )
 
-    def _anunciar_config(
-        self,
-        task: str,
-        model: str,
-        max_tokens: int,
-        thinking: str | None,
-        effort: str | None,
-    ) -> None:
-        """Dice con qué se está llamando, la primera vez que se usa cada tarea.
+    def _resolver_tarea(
+        self, task: str, max_tokens: int | None = None, model: str | None = None
+    ) -> TaskConfig:
+        """Modelo, tope de salida, razonamiento y esfuerzo de una tarea.
 
-        Sale de las MISMAS variables resueltas que viajan en el request, así que
-        no puede mentir: si alguien cambia la resolución por tarea, el anuncio
-        cambia solo. Y vive acá y no en cada fase porque así cubre las siete
-        tareas sin que ninguna tenga que acordarse de anunciarse.
-
-        Una vez por tarea, no por llamada: la fase 6 son cientos de llamadas con
-        la misma configuración.
+        Punto ÚNICO de resolución: lo consume el request y lo consume el
+        anuncio. Mientras siga así, el anuncio no puede describir una llamada
+        distinta de la que se hace. ``model`` es el override por llamada (la
+        escalada de un nodo terco); el trace registra el modelo real vía
+        ``last_model``.
         """
-        if task in self._config_anunciada:
-            return
-        self._config_anunciada.add(task)
+        return TaskConfig(
+            model=model or self.config.models_by_task.get(task) or self.config.model,
+            max_tokens=(
+                max_tokens
+                or self.config.max_tokens_by_task.get(task)
+                or self.config.max_tokens
+            ),
+            # Con modelos mezclados, mandarle `effort` al que no lo soporta es
+            # un 400: por eso también se resuelven por tarea.
+            thinking=self.config.thinking_by_task.get(task) or self.config.thinking,
+            effort=self.config.effort_by_task.get(task) or self.config.effort,
+        )
+
+    def anunciar_config(self, *tasks: str) -> None:
+        """Declara con qué se va a llamar a cada tarea. Una vez por tarea.
+
+        Público y variádico para que una fase ADELANTE el anuncio de las tareas
+        que sabe que va a usar, antes de abrir su bloque de progreso. Sin eso el
+        anuncio salía dentro del primer item —indentado bajo él— y se leía como
+        una propiedad de ESE item y no de la fase entera; con max_workers>1 era
+        peor, porque el de `verify` aterrizaba en medio del progreso paralelo,
+        pegado a una línea con la que no tiene nada que ver.
+
+        Adelantarlo no lo desacopla del request: sale de `_resolver_tarea`, el
+        mismo que arma la llamada. Y `call` sigue anunciando lo que nadie
+        adelantó — ninguna tarea puede correr sin declarar con qué corre.
+        """
+        for task in tasks:
+            self._anunciar(task, self._resolver_tarea(task))
+
+    def _anunciar(self, task: str, cfg: TaskConfig) -> None:
+        with self._anuncio_lock:
+            if task in self._config_anunciada:
+                return
+            self._config_anunciada.add(task)
 
         import sys
 
@@ -294,15 +340,16 @@ class AnthropicCaller:
         # decide distinto (Haiku 4.5 no piensa, Sonnet 5 sí). Escribir un valor
         # concreto que no mandamos sería inventar.
         partes = [
-            model,
-            f"max_tokens {max_tokens:,}",
-            f"thinking {thinking or '—'}",
-            f"effort {effort or '—'}",
+            cfg.model,
+            f"max_tokens {cfg.max_tokens:,}",
+            f"thinking {cfg.thinking or '—'}",
+            f"effort {cfg.effort or '—'}",
         ]
-        print(f"    LLM · {task}: " + " · ".join(partes), file=sys.stderr, flush=True)
+        # Dos espacios: es hermano de las líneas de progreso de la fase, no
+        # hijo de ninguna. La sangría de cuatro lo colgaba del item de al lado.
+        print(f"  LLM · {task}: " + " · ".join(partes), file=sys.stderr, flush=True)
 
-    @staticmethod
-    def _validate_repairing(payload: Any, output_model: type[T]) -> T:
+    def _validate_repairing(self, payload: Any, output_model: type[T]) -> T:
         """Valida, y ante un campo contenedor entregado como string JSON, repara.
 
         Bug conocido de modelos chicos: devuelven ``cells`` (u otra lista) como
@@ -329,7 +376,7 @@ class AnthropicCaller:
             if not isinstance(payload, dict):
                 raise
             repaired = dict(payload)
-            cambio = False
+            claves: list[str] = []
             for key, value in payload.items():
                 if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
                     try:
@@ -341,10 +388,26 @@ class AnthropicCaller:
                             continue
                     if isinstance(parsed, (list, dict)):
                         repaired[key] = parsed
-                        cambio = True
-            if not cambio:
+                        claves.append(str(key))
+            if not claves:
                 raise
-            return output_model.model_validate(repaired)
+            obj = output_model.model_validate(repaired)
+            # La reparación se DECLARA: en el trace (last_repair) y, si el
+            # contrato tiene warnings, en el propio objeto — los campos
+            # sepultados tras una cola XML toman su default sin que nadie lo
+            # vea, y eso es exactamente lo que el revisor tiene que saber.
+            detalle = (
+                "contrato reparado: " + ", ".join(claves) + " llegó/llegaron "
+                "como string JSON; campos sepultados (si los hubo) tomaron su "
+                "default"
+            )
+            self.last_repair = detalle
+            if "warnings" in getattr(output_model, "model_fields", {}):
+                avisos = list(getattr(obj, "warnings", []) or [])
+                if detalle not in avisos:
+                    avisos.append(detalle)
+                obj = obj.model_copy(update={"warnings": avisos})
+            return obj
 
     def _extract(self, response: Any, output_model: type[T]) -> T:
         """Objeto validado desde la respuesta, según el modo que la produjo."""
@@ -357,8 +420,11 @@ class AnthropicCaller:
         parsed = response.parsed_output
         if parsed is None:
             raise ValueError("respuesta sin parsed_output")
-        return output_model.model_validate(
-            parsed if isinstance(parsed, dict) else parsed.model_dump()
+        # El camino nativo también repara: el bug del campo-como-string no
+        # distingue modos, y sin esto la misma respuesta se curaba en tool
+        # mode y quemaba los reintentos en native.
+        return self._validate_repairing(
+            parsed if isinstance(parsed, dict) else parsed.model_dump(), output_model
         )
 
     def call(
@@ -369,6 +435,7 @@ class AnthropicCaller:
         user_content: str,
         output_model: type[T],
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> T:
         system = self._system_param(system_blocks)
         messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
@@ -378,24 +445,18 @@ class AnthropicCaller:
         # Sin reset, una llamada que falla en transporte deja el usage de la
         # llamada ANTERIOR y el trace le atribuye tokens que no consumió.
         self.last_usage = None
-        resolved_max_tokens = (
-            max_tokens
-            or self.config.max_tokens_by_task.get(task)
-            or self.config.max_tokens
-        )
-        # Modelo por tarea; last_model queda expuesto para que el trace (y el
-        # costo) registren el modelo REAL de cada llamada, no el default.
-        resolved_model = self.config.models_by_task.get(task) or self.config.model
+        self.last_repair = None
+        cfg = self._resolver_tarea(task, max_tokens, model)
+        resolved_max_tokens = cfg.max_tokens
+        resolved_model = cfg.model
+        resolved_thinking = cfg.thinking
+        resolved_effort = cfg.effort
+        # last_model queda expuesto para que el trace (y el costo) registren el
+        # modelo REAL de cada llamada, no el default.
         self.last_model = resolved_model
-        # Razonamiento y esfuerzo, con la misma resolución por tarea: con
-        # modelos mezclados, mandarle `effort` al que no lo soporta es un 400.
-        resolved_thinking = (
-            self.config.thinking_by_task.get(task) or self.config.thinking
-        )
-        resolved_effort = self.config.effort_by_task.get(task) or self.config.effort
-        self._anunciar_config(
-            task, resolved_model, resolved_max_tokens, resolved_thinking, resolved_effort
-        )
+        # Red de seguridad: la fase pudo no adelantar esta tarea, y nada corre
+        # sin declarar con qué corre.
+        self._anunciar(task, cfg)
 
         for attempts in range(1, retries + 1):
             try:
@@ -434,6 +495,18 @@ class AnthropicCaller:
                         usage, "cache_creation_input_tokens", None
                     ),
                 }
+                # Desglose por TTL (la escritura 1h se factura 2×, la 5m 1.25×):
+                # sin él, el costo de una corrida con cache 1h se subestima.
+                creation = getattr(usage, "cache_creation", None)
+                if creation is not None:
+                    self.last_usage["cache_creation"] = {
+                        "ephemeral_5m_input_tokens": getattr(
+                            creation, "ephemeral_5m_input_tokens", None
+                        ),
+                        "ephemeral_1h_input_tokens": getattr(
+                            creation, "ephemeral_1h_input_tokens", None
+                        ),
+                    }
 
             stop_reason = getattr(response, "stop_reason", None)
             if stop_reason == "refusal":

@@ -68,4 +68,4 @@
 `test_needs_human_gate.py` (gates), `test_assembly.py` (estáticos),
 `test_llm_nodes.py` (gates reales con FakeCaller + pipeline completo),
 `test_audit_placement.py`, y `tests/evals/` (recorded en CI, live con
-ANTHROPIC_API_KEY).
+ANTHROPIC_FOUNDRY_API_KEY).

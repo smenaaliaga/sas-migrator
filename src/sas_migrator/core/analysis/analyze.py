@@ -25,9 +25,15 @@ import re
 import sys
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
-from sas_migrator.core.parser.statements import DEFAULT_DB_ENGINES, resolve_db_engines
+from sas_migrator.core.parser.statements import (
+    DEFAULT_DB_ENGINES,
+    resolve_db_engines,
+    sql_table_qualifiers,
+)
+from sas_migrator.core.parser.tokenizer import mask_comments, mask_noncode
 from sas_migrator.core.utils.fsio import dump_json
 from sas_migrator.core.utils.node_io import decode_node_code, dump_node
 
@@ -39,7 +45,7 @@ if hasattr(sys.stdout, "reconfigure"):
 DEFAULT_STATE = Path("state")
 NOW = datetime.now(UTC).isoformat()
 
-FILE_EXTENSIONS = {"XLSX", "XLS", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
+FILE_EXTENSIONS = {"XLSX", "XLS", "XLSB", "CSV", "TXT", "PDF", "HTML", "SAS7BDAT"}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -53,6 +59,73 @@ def load_nodes(nodes_dir: Path) -> dict[str, dict]:
     return nodes
 
 
+@lru_cache(maxsize=512)
+def _visible(code: str) -> str:
+    """Código del nodo con los comentarios blanqueados (strings intactos).
+
+    La vista para los detectores del DATO citado —smells (rutas, credenciales,
+    fechas hardcodeadas), macro vars, números mágicos, duplicación—: la prosa
+    de un comentario no es evidencia de nada, pero lo que está entre comillas
+    sí. Como el enmascarado conserva la longitud, los offsets de un match
+    siguen valiendo sobre el código original y ``line_hint`` puede seguir
+    citando el texto real.
+
+    Para los detectores de SINTAXIS está :func:`_code_only`.
+
+    Cacheado porque cada nodo se recorre por varias reglas y el código de un
+    nodo grande pasa los 100 KB.
+    """
+    return mask_comments(code)
+
+
+@lru_cache(maxsize=512)
+def _code_only(code: str) -> str:
+    """Código del nodo con los comentarios Y los strings blanqueados.
+
+    La vista para los detectores de SINTAXIS —``LIBREF.TABLA``, ``LIBNAME``—:
+    un string es dato y puede parecerse a cualquier sintaxis sin serlo. El caso
+    testigo es ``SERVER_NAME="SRVSPCFILES.BCCH.LOCAL"``, que hacía aparecer el
+    libref fantasma ``BCCH`` en los 8 nodos que copiaron el mismo PROC IMPORT.
+
+    Cacheado por la misma razón que :func:`_visible`.
+    """
+    return mask_noncode(code)
+
+
+def visible_code(node: dict) -> str:
+    """El código del nodo tal como lo ven los detectores (sin comentarios)."""
+    return _visible(node.get("code", ""))
+
+
+def code_only(node: dict) -> str:
+    """El código del nodo sin comentarios ni strings (detectores de sintaxis)."""
+    return _code_only(node.get("code", ""))
+
+
+def macro_vars_in_code(code: str) -> set[str]:
+    """Macro variables (``&Year``) que el código referencia.
+
+    Sobre la vista VISIBLE y no sobre ``code_only``: en SAS un string con
+    comillas dobles resuelve macro vars (``"&Password_PASSWORD"``), y perder
+    una la convierte en literal en la celda de parámetros.
+
+    Vive acá y la usan el análisis, el planner y el preflight: cada uno tenía
+    que contestar "¿qué macro vars usa este nodo?" y una segunda copia de la
+    regex es una respuesta que puede divergir de la primera.
+    """
+    return set(re.findall(r"&(\w+)", _visible(code)))
+
+
+def macro_vars_declared_in_code(code: str) -> set[str]:
+    """Macro variables que el propio código declara con ``%LET``.
+
+    No son parámetros del notebook: su valor está en el nodo y se traduce a una
+    asignación Python. Pedírselas al proyecto en ``run.macro_params`` sería
+    pedir un dato que el .egp ya tiene.
+    """
+    return set(re.findall(r"%let\s+(\w+)\s*=", _visible(code), re.IGNORECASE))
+
+
 def sink_node_ids(nodes: dict, flow_graph: dict) -> set[str]:
     """Nodos sumidero del DAG: nadie consume sus salidas."""
     with_outgoing = {e.get("source") for e in flow_graph.get("edges", []) if e.get("source")}
@@ -60,23 +133,19 @@ def sink_node_ids(nodes: dict, flow_graph: dict) -> set[str]:
 
 
 def sql_aliases_in_code(code: str) -> set[str]:
-    """Aliases declarados en FROM/JOIN (ej: `FROM tabla t1`, `JOIN x AS t2`)."""
-    aliases = set()
-    for m in re.finditer(
-        r"\b(?:FROM|JOIN)\s+[\w.&]+\s+(?:AS\s+)?([A-Z][A-Z0-9_]{0,7})\b",
-        code.upper(),
-    ):
-        alias = m.group(1)
-        if alias not in ("ON", "WHERE", "GROUP", "ORDER", "LEFT", "RIGHT",
-                         "INNER", "OUTER", "FULL", "JOIN", "AS", "USING"):
-            aliases.add(alias)
-    return aliases
+    """Calificadores que no son librefs: aliases de FROM/JOIN (incluidos los de
+    la lista por comas del join implícito) y nombres de tabla del propio nodo."""
+    return sql_table_qualifiers(code)
 
 
 def db_librefs_in_code(code: str) -> set[str]:
     """Referencias `LIBREF.TABLA` en el código, excluyendo WORK, extensiones de
-    archivo, formatos SAS (`COMMAX12.2`) y aliases SQL (`T1.CAMPO`)."""
-    upper = code.upper()
+    archivo, formatos SAS (`COMMAX12.2`), aliases SQL (`T1.CAMPO`), comentarios
+    y contenido de strings.
+
+    Recibe el código CRUDO: enmascara adentro (`_code_only`), así que pasarle
+    una vista ya enmascarada solo duplica entradas del caché."""
+    upper = _code_only(code).upper()
     aliases = sql_aliases_in_code(upper)
     refs = set()
     for m in re.finditer(r"\b([A-Z][A-Z0-9_]{1,7})\.([A-Z0-9_]+)\b", upper):
@@ -97,12 +166,14 @@ def declared_db_engines(nodes: dict, db_engines: frozenset[str] | None = None) -
     Debe coincidir con `declared_libnames` de build_indexes.py: es la misma
     pregunta ("¿este libref es realmente una base de datos?") y dos respuestas
     distintas dejarían a code-analyst e interviewer con inventarios divergentes.
-    Ambos usan el mismo set (parser.statements + config del proyecto).
+    Ambos usan el mismo set (parser.statements + config del proyecto) y la
+    misma vista del código (`mask_noncode`): si una cambia de vista, la otra
+    también, o los inventarios vuelven a divergir.
     """
     engines = db_engines if db_engines is not None else DEFAULT_DB_ENGINES
     declared: dict[str, str] = {}
     for node in nodes.values():
-        upper = node.get("code", "").upper()
+        upper = code_only(node).upper()
         for m in re.finditer(r"\bLIBNAME\s+([A-Z][A-Z0-9_]{0,7})\s+(\w+)?", upper):
             libref, engine = m.group(1), (m.group(2) or "")
             if engine in engines:
@@ -119,7 +190,10 @@ def classify_node(node: dict, sinks: set[str]) -> dict:
     """
     ntype = node.get("node_type", "OTHER")
     label = node.get("label", "").upper()
-    code = node.get("code", "")
+    # `code` es lo que el nodo hace: los comentarios no clasifican ni puntúan
+    # complejidad. `raw` solo para medir el tamaño del fuente.
+    raw = node.get("code", "")
+    code = visible_code(node)
     outputs = node.get("outputs", [])
     inputs = node.get("inputs", [])
 
@@ -145,7 +219,7 @@ def classify_node(node: dict, sinks: set[str]) -> dict:
     # Complexity
     n_in = len(inputs)
     n_out = len(outputs)
-    code_len = len(code)
+    code_len = len(raw)
     has_macro_vars = bool(re.search(r'&\w+', code))
     n_joins = len(re.findall(r'\bJOIN\b', code, re.I))
     n_case = len(re.findall(r'\bCASE\b', code, re.I))
@@ -166,7 +240,7 @@ def classify_node(node: dict, sinks: set[str]) -> dict:
     # Migration priority — derivada del DAG y de dependencias de BD. Con la
     # vista v2 todo input viene calificado (WORK explícito), así que "tiene
     # punto" ya no significa "no-WORK": hay que excluir WORK. del criterio.
-    has_db_dep = bool(db_librefs_in_code(code)) or any(
+    has_db_dep = bool(db_librefs_in_code(raw)) or any(
         "." in x and not x.upper().startswith("WORK.") for x in inputs
     )
     writes_db = any("." in x and not x.upper().startswith("WORK.") for x in outputs) or bool(
@@ -209,8 +283,11 @@ SMELL_RULES = [
     ("select_star", "info", "quality",
      r"SELECT\s+\*",
      "SELECT * — columnas implícitas dificultan mantenimiento"),
+    # El patrón traía un `(?!/\*)` para no marcar un IF seguido de comentario.
+    # Ya no aplica —las reglas corren sobre el código enmascarado— y tampoco
+    # correspondía: un comentario explica el IF, no le agrega el ELSE.
     ("implicit_missing", "warning", "quality",
-     r"\bIF\b[^;]+\bTHEN\s+\w+\s*=[^;]+;\s*(?!/\*)",
+     r"\bIF\b[^;]+\bTHEN\s+\w+\s*=[^;]+;",
      "IF sin ELSE puede producir missing values implícitos en DATA step"),
     ("no_proc_quit", "info", "quality",
      r"PROC\s+SQL\b(?!.*QUIT)",
@@ -222,7 +299,7 @@ def find_repeated_magic_numbers(nodes: dict, min_nodes: int = 3) -> dict[str, li
     """Números literales ≥3 dígitos que se repiten en varios nodos (constantes candidatas)."""
     number_nodes: dict[str, set[str]] = defaultdict(set)
     for nid, node in nodes.items():
-        for m in re.finditer(r"(?<![\w.])(\d{3,})(?![\w.])", node.get("code", "")):
+        for m in re.finditer(r"(?<![\w.])(\d{3,})(?![\w.])", visible_code(node)):
             val = m.group(1)
             if val.startswith(("19", "20")) and len(val) in (4, 8):
                 continue  # probablemente años/fechas, cubiertos por date_hardcoded
@@ -232,13 +309,20 @@ def find_repeated_magic_numbers(nodes: dict, min_nodes: int = 3) -> dict[str, li
 
 def detect_smells(node: dict, magic_numbers: dict[str, list[str]]) -> list[dict]:
     global _smell_counter
-    code = node.get("code", "")
+    # Las reglas corren sobre el código sin comentarios; el fragmento de
+    # `line_hint` se recorta del ORIGINAL — el enmascarado conserva la longitud,
+    # así que los offsets del match valen en los dos.
+    # `visible_code` y NO `code_only`: `hardcoded_path`, `credential_leak` y
+    # `date_hardcoded` viven enteras dentro de un string. Acá el string es el
+    # hallazgo, no ruido.
+    raw = node.get("code", "")
+    code = visible_code(node)
     nid = node["id"]
     label = node.get("label", "")
     smells = []
     for stype, severity, category, pattern, desc in SMELL_RULES:
         for m in re.finditer(pattern, code, re.I | re.S):
-            fragment = code[max(0, m.start()-30):m.end()+30].strip().replace("\n", " ")[:120]
+            fragment = raw[max(0, m.start()-30):m.end()+30].strip().replace("\n", " ")[:120]
             _smell_counter += 1
             smells.append({
                 "id": f"CS-{_smell_counter:04d}",
@@ -325,7 +409,7 @@ def build_lineage(nodes: dict, flow_graph: dict) -> list[dict]:
             if tgt_type == "PROC_SORT":                   ttype = "reshape"
             elif tgt_type in ("PROC_MEANS", "PROC_FREQ"): ttype = "aggregate"
             elif tgt_type == "PROC_TRANSPOSE":            ttype = "reshape"
-            elif "JOIN" in tgt.get("code", "").upper():   ttype = "join"
+            elif "JOIN" in visible_code(tgt).upper():     ttype = "join"
             elif tgt_type == "DATA_STEP":                 ttype = "derive"
             else:                                          ttype = "pass_through"
 
@@ -348,17 +432,25 @@ def build_lineage(nodes: dict, flow_graph: dict) -> list[dict]:
 # Evidencia para fichas M-xxx (datos, sin redacción)
 # ─────────────────────────────────────────────────────────────
 def _normalize_block(text: str) -> str:
-    """Normaliza un bloque de código para detectar duplicación."""
-    t = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    t = re.sub(r"\s+", " ", t).strip().upper()
-    return t
+    """Normaliza un bloque de código para detectar duplicación.
+
+    El texto llega ya enmascarado por ``visible_code``; acá solo se colapsan
+    blancos. (Antes se quitaban los ``/* */`` con un ``re.sub`` propio, que no
+    respetaba strings y se partía al cortar por ``;`` un comentario que
+    contuviera uno.)
+    """
+    return re.sub(r"\s+", " ", text).strip().upper()
 
 
 def find_duplicated_blocks(nodes: dict, min_len: int = 60, min_nodes: int = 3) -> list[dict]:
-    """Statements normalizados que se repiten literalmente en ≥min_nodes nodos."""
+    """Statements normalizados que se repiten literalmente en ≥min_nodes nodos.
+
+    Dos bloques que solo difieren en sus comentarios son el mismo bloque
+    duplicado: el enmascarado se aplica al código entero antes de cortar.
+    """
     stmt_nodes: dict[str, set[str]] = defaultdict(set)
     for nid, node in nodes.items():
-        for stmt in node.get("code", "").split(";"):
+        for stmt in visible_code(node).split(";"):
             norm = _normalize_block(stmt)
             if len(norm) >= min_len:
                 stmt_nodes[norm].add(nid)
@@ -373,7 +465,7 @@ def find_repeated_expressions(nodes: dict, min_nodes: int = 5) -> list[dict]:
     """Expresiones CASE WHEN / cálculos que se repiten en varios nodos."""
     expr_nodes: dict[str, set[str]] = defaultdict(set)
     for nid, node in nodes.items():
-        code = node.get("code", "")
+        code = visible_code(node)
         for m in re.finditer(r"CASE\s+WHEN\b.{10,200}?\bEND\b", code, re.I | re.S):
             expr_nodes[_normalize_block(m.group(0))].add(nid)
         for m in re.finditer(r"\b\w+\s*\*\s*\w+\s*/\s*\d+\b", code):
@@ -388,13 +480,21 @@ def find_repeated_expressions(nodes: dict, min_nodes: int = 5) -> list[dict]:
 def build_evidence(nodes: dict, all_smells: list[dict],
                    magic_numbers: dict[str, list[str]],
                    db_engines: frozenset[str] | None = None) -> dict:
-    # Macro variables por frecuencia
+    # Macro variables por frecuencia. Esto es EVIDENCIA para leer —el prompt
+    # del análisis y la entrevista—, así que va recortada: las 20 más
+    # frecuentes, con 20 nodos de muestra cada una. Nadie puede derivar de acá
+    # qué macro vars usa un nodo: `node_ids` es una muestra y `node_count` dice
+    # cuántos quedaron afuera. El planner las saca del código de cada nodo
+    # (`macro_vars_in_code`), que es completo; leer este recorte le dejaba
+    # `macro_params: []` a 75 de los 95 nodos que usaban `&Year`, y el
+    # traductor —al que se le decía que el nodo no tenía parámetros— inventaba
+    # un `Year = 2024` distinto en cada celda.
     mv_nodes: dict[str, set[str]] = defaultdict(set)
     for nid, node in nodes.items():
-        for mv in set(re.findall(r'&(\w+)', node.get("code", ""))):
+        for mv in macro_vars_in_code(node.get("code", "")):
             mv_nodes[mv].add(nid)
     macro_variables = sorted(
-        ({"variable": mv, "node_count": len(nids), "node_ids": sorted(nids)[:20]}
+        ({"variable": mv, "node_count": len(nids), "node_ids_sample": sorted(nids)[:20]}
          for mv, nids in mv_nodes.items()),
         key=lambda m: -m["node_count"],
     )[:20]
@@ -478,6 +578,11 @@ def main(state_dir: Path | None = None):
     # mismo proceso deben producir IDs idénticos (garantía de determinismo).
     global _smell_counter
     _smell_counter = 0
+    # El caché de enmascarado es por texto, así que no afecta al determinismo;
+    # se vacía igual para no arrastrar el código de otro workspace en memoria
+    # cuando el proceso corre varias migraciones.
+    _visible.cache_clear()
+    _code_only.cache_clear()
     state = Path(state_dir) if state_dir is not None else DEFAULT_STATE
     nodes_dir = state / "nodes"
     # project_config.yaml vive en el workspace (padre de state/).

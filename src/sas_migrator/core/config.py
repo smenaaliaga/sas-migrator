@@ -70,22 +70,34 @@ class LlmConfig(_StrictSection):
     sampling: los modelos actuales los removieron del API; el determinismo se
     persigue con structured outputs y prompts, no con temperature.
 
-    ``provider`` elige el backend: ``anthropic`` (API directa) o ``foundry``
-    (Claude servido por Microsoft Foundry / Azure AI Foundry). Las credenciales
-    NUNCA viven acá — este archivo se commitea. Van por entorno o ``.env``:
-    ``ANTHROPIC_API_KEY``, o ``ANTHROPIC_FOUNDRY_API_KEY`` para Foundry.
-    ``foundry_resource`` sí va acá: es el nombre del recurso de Azure
+    ``provider`` tiene un solo valor: ``foundry`` (Claude servido por Microsoft
+    / Azure AI Foundry). La API directa de Anthropic salió del proyecto. La
+    clave sobrevive para que un config que la declara siga cargando, y para que
+    sumar otro backend vuelva a ser agregar un valor al ``Literal``.
+
+    Las credenciales NUNCA viven acá — este archivo se commitea. Van por
+    entorno o ``.env``: ``ANTHROPIC_FOUNDRY_API_KEY``. ``foundry_resource`` sí
+    va acá: es el nombre del recurso de Azure
     (``https://<resource>.services.ai.azure.com``), infraestructura, no secreto.
     """
 
-    provider: Literal["anthropic", "foundry"] = "anthropic"
-    model: str = "claude-opus-5"
+    provider: Literal["foundry"] = "foundry"
+    # El default del schema ES la configuración recomendada de la plantilla de
+    # `init` (la que sobrevivió una migración real): base barata para analizar
+    # y documentar, modelo fuerte para traducir, verificar y diagnosticar.
+    # Antes el schema decía claude-opus-5 y la plantilla claude-haiku-4-5:
+    # dos fuentes de verdad que ya habían divergido.
+    model: str = "claude-haiku-4-5"
     # Modelo POR TAREA (translation, verify, analysis_reviews, improvements,
     # matching, mismatch_diagnosis, docs). Un solo modelo para todo es el
     # anti-patrón medido en producción (haiku-para-todo): la traducción y el
     # verificador ameritan el modelo fuerte; matching o docs pueden ir en un
     # tier menor. Ausente la clave, rige `model`.
-    models_by_task: dict[str, str] = Field(default_factory=dict)
+    models_by_task: dict[str, str] = Field(default_factory=lambda: {
+        "translation": "claude-sonnet-5",
+        "verify": "claude-sonnet-5",
+        "mismatch_diagnosis": "claude-sonnet-5",
+    })
     # Razonamiento del modelo antes de responder: "adaptive" (el modelo decide
     # cuánto pensar) o "disabled". None NO significa "sin pensar": significa que
     # el parámetro no se manda y rige el default del modelo — y ese default NO
@@ -121,12 +133,49 @@ class LlmConfig(_StrictSection):
     # que un matching. Ausente la clave, rige max_tokens.
     max_tokens_by_task: dict[str, int] = Field(default_factory=dict)
     max_validation_retries: int = 3
+    # TTL del prompt cache: "1h" (default) o "5m". Con max_workers 1 y nodos de
+    # varios minutos, el TTL de 5m expiraba entre nodos consecutivos y el
+    # prefijo (contrato + patrones + few-shot) se re-pagaba entero como
+    # escritura. La escritura 1h cuesta 2× el input (la de 5m, 1.25×) y la
+    # lectura 0.1×: con tres o más llamadas por corrida ya amortiza, y una
+    # corrida real son cientos. "5m" vuelve al comportamiento anterior.
+    cache_ttl: Literal["5m", "1h"] = "1h"
     # Reintentos de TRANSPORTE (429, 5xx, 529 Overloaded) que hace el SDK con
     # backoff exponencial. Su default es 2, pensado para una petición suelta:
     # una fase que traduce decenas de nodos durante horas atraviesa ventanas de
     # sobrecarga del proveedor, y un 529 sin reintentar corta la corrida entera.
     # No tiene nada que ver con max_validation_retries (respuestas mal formadas).
     max_transport_retries: int = 8
+    # Tope de llamadas LLM por NODO en la traducción (0 = sin tope). Sin él,
+    # el peor caso de un nodo terco era ~20 llamadas de 128k de salida (3
+    # intentos × 3 reintentos de validación + verify + ciclo de revise) y el
+    # único freno era el presupuesto GLOBAL — que corta la corrida entera, no
+    # el nodo que la quema. Al agotarse, el nodo cae a
+    # needs_human(node_budget_exhausted) y los demás siguen.
+    max_calls_per_node: int = 10
+    # Modelo de ESCALADA por tarea (opcional). Agotados los reintentos de la
+    # tarea con su modelo base, UN intento más con este modelo antes de
+    # needs_human — formaliza el "Sonnet para los nodos tercos" que se hacía a
+    # mano con rewind -n. Ojo: el prompt cache es POR MODELO, así que el
+    # intento escalado paga el prefijo frío.
+    #   escalation_by_task: {translation: claude-sonnet-5}
+    escalation_by_task: dict[str, str] = Field(default_factory=dict)
+    # Extracto de código POR NODO en el prompt de análisis (el recorte se
+    # anuncia dentro del prompt) y techo del prompt de un PFD ENTERO: si
+    # N nodos × extracto lo excede, el extracto se reparte en partes iguales.
+    #
+    # Los valores viejos (20k/200k) dejaban al analista sin ver el 30% del SAS
+    # de un proyecto real —hasta el 50% en los flujos de 17-22 nodos, donde el
+    # reparto daba ~10k por nodo sobre nodos de 15k—, y el recorte no lo
+    # causaba el modelo: 200k caracteres son ~50k tokens, un cuarto de la
+    # ventana de Haiku 4.5. El techo actual (~125k tokens) deja margen para el
+    # system y para un flujo más grande que los medidos; subirlo más arriesga
+    # pasarse de los 200k del modelo de análisis, que es el más chico en uso.
+    analysis_excerpt_chars: int = 40_000
+    analysis_total_chars: int = 500_000
+    # Sobre este tope de salida, ambos caminos (nativo y tool use) pasan a
+    # streaming — el SDK veta requests no-streaming largos.
+    stream_threshold_tokens: int = 16_000
     # Cómo se obtiene el objeto estructurado:
     #   native → output_config.format (structured outputs del API)
     #   tool   → tool use no-strict + validación Pydantic local
@@ -198,6 +247,7 @@ class TranslationConfig(_StrictSection):
             "openpyxl",
             "pandas",
             "pyreadstat",
+            "pyxlsb",
             "requests",
             "scipy",
             "sqlalchemy",
@@ -226,6 +276,51 @@ class TranslationConfig(_StrictSection):
     # ejecutaba ese UPDATE en la base. Se puede volver a `pandas` por proyecto
     # (p. ej. flujos que en realidad trabajan sobre .sas7bdat en disco).
     default_target: Literal["sql", "pandas"] = "sql"
+    # ¿Cómo se materializan los datasets WORK que nacen de la base y vuelven a
+    # cruzarse con ella en SQL?
+    #   session_sql → tabla temporal #tmp en la MISMA conexión de sesión del
+    #                 notebook (work_conn) — espejo de la sesión WORK de SAS.
+    #   dataframe   → pd.read_sql una vez y pandas de ahí en adelante; el SQL
+    #                 posterior inlinea la fuente o cruza en pandas.
+    # Este flag es la RECOMENDACIÓN; la decisión que manda es la de la
+    # entrevista B4d (state/placement_decisions.yaml → temp_table_strategy),
+    # vía config.effective_temp_table_strategy.
+    temp_table_strategy: Literal["session_sql", "dataframe"] = "session_sql"
+    # ¿Qué es un dataset SAS citado por RUTA (`FROM '/x/BD_CIERRE.sas7bdat'`)?
+    #   db_table → la migración de datos ya lo subió: hoy es una tabla de la
+    #              base y se consulta como tal (no hay archivo que leer).
+    #   file     → sigue siendo un archivo en disco: el nodo lo ingesta con
+    #              pandas y por eso no puede correr entero en la base.
+    # Igual que el anterior, esto es la RECOMENDACIÓN que la tarjeta B4e le
+    # ofrece al usuario; la decisión que manda es la suya, y sin respuesta el
+    # mapeo queda vacío y todo se comporta como `file`.
+    dataset_file_strategy: Literal["db_table", "file"] = "db_table"
+    # Techo de caracteres de SAS por prompt de traducción: por encima, el nodo
+    # se parte entre bloques PROC/DATA (cada tramo con su aviso). El techo no
+    # lo fija la ventana de contexto sino la resistencia de SALIDA del modelo:
+    # un nodo de 144k entra entero y vuelve abreviado sin que ningún
+    # stop_reason lo diga. Si un bloque indivisible supera el techo, el nodo
+    # va a needs_human(node_code_too_large).
+    max_code_chars: int = 40_000
+    # Reintentos de traducción por fallo del chequeo estático (el modelo
+    # recibe el motivo exacto del rechazo — no es la misma tirada otra vez).
+    max_retries: int = 2
+    # Carpeta del workspace donde viven los archivos que los notebooks LEEN
+    # (Excel/CSV que en el SAS colgaban de rutas absolutas de un share). Es la
+    # convención única: la declara el prompt de traducción y la aplica el
+    # autofix `relativize_absolute_paths`, que reescribe
+    # `/samba/…/INFO_AUX/x.xlsx` a `Path("data") / "INFO_AUX" / "x.xlsx"`.
+    # Sin una raíz declarada cada nodo inventaba la suya ("data" en uno,
+    # "datos" en el de al lado) y el mismo notebook quedaba con dos árboles.
+    data_root: str = "data"
+    # Dependencias listadas en el contexto de un nodo; más allá del techo el
+    # prompt crece sin que el modelo pueda usarlas, y el recorte se anuncia.
+    max_deps_in_context: int = 12
+    # Estrategia de un nodo cuyo libref quedó SIN resolver en la entrevista
+    # B4b (placement ambiguous). El default pandas siempre ejecuta, pero con
+    # default_target: sql falla hacia el lado caro: baja tablas de servidor
+    # enteras a memoria. El plan lo declara nodo por nodo en assumptions.
+    ambiguous_strategy: Literal["pandas", "hybrid", "sql_pushdown"] = "pandas"
 
     @field_validator("verify", mode="before")
     @classmethod
@@ -304,3 +399,48 @@ def load_project_config(workspace: Path | str | None = None) -> ProjectConfig:
                 "válidas es el archivo comentado que escribe `sas-migrator init`."
             ) from exc
         raise
+
+
+def effective_default_target(workspace: Path | str | None) -> str:
+    """``translation.default_target`` EFECTIVO del proyecto.
+
+    La decisión de la entrevista B4d (``execution_target`` en
+    ``state/placement_decisions.yaml``) gana sobre ``project_config.yaml`` —
+    mismo patrón que ``run.macro_params`` vs la entrevista B4: el config da el
+    default y lo último que dijo el usuario manda. Todo lector de
+    ``default_target`` que afecte al placement debe pasar por acá; leer el
+    config directo ignora la respuesta del usuario.
+    """
+    if workspace is not None:
+        doc = (
+            yaml.safe_load(
+                (Path(workspace) / "state" / "placement_decisions.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            if (Path(workspace) / "state" / "placement_decisions.yaml").exists()
+            else None
+        ) or {}
+        objetivo = str(doc.get("execution_target") or "")
+        if objetivo in ("sql", "pandas"):
+            return objetivo
+    return load_project_config(workspace).translation.default_target
+
+
+def effective_temp_table_strategy(workspace: Path | str | None) -> str:
+    """``translation.temp_table_strategy`` EFECTIVO del proyecto.
+
+    Mismo contrato que ``effective_default_target``: la respuesta de la
+    entrevista B4d (``temp_table_strategy`` en
+    ``state/placement_decisions.yaml``) gana sobre ``project_config.yaml``.
+    Todo lector que afecte al placement o al ensamblado debe pasar por acá.
+    """
+    if workspace is not None:
+        ruta = Path(workspace) / "state" / "placement_decisions.yaml"
+        doc = (
+            yaml.safe_load(ruta.read_text(encoding="utf-8")) if ruta.exists() else None
+        ) or {}
+        estrategia = str(doc.get("temp_table_strategy") or "")
+        if estrategia in ("session_sql", "dataframe"):
+            return estrategia
+    return load_project_config(workspace).translation.temp_table_strategy

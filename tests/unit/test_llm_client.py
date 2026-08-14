@@ -81,14 +81,19 @@ def _install_fake_sdk(monkeypatch, script: list, stream_calls: list | None = Non
             native_streams.append(kwargs)
             return _FakeStream(script.pop(0))
 
-    class Anthropic:
+    class AnthropicFoundry:
         def __init__(self, **_kw):
             self.messages = _Messages()
 
     mod.APIError = APIError
     mod.RateLimitError = RateLimitError
-    mod.Anthropic = Anthropic
+    mod.AnthropicFoundry = AnthropicFoundry
     monkeypatch.setitem(sys.modules, "anthropic", mod)
+    # Foundry es el único backend y su cliente exige las dos: sin ellas,
+    # `_build_client` corta antes de lo que cada test quiere probar. Los tests
+    # que prueban justamente su ausencia las borran después.
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "recurso-de-test")
     return mod, calls
 
 
@@ -102,9 +107,12 @@ def test_success_first_try_returns_validated_model(monkeypatch) -> None:
         output_model=Demo,
     )
     assert result == Demo(x=7)
-    assert calls[0]["model"] == "claude-opus-5"
-    # prompt caching: breakpoint en el último bloque system
-    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral"}
+    # el default del schema es la config recomendada: base haiku, y "demo" no
+    # es una de las tareas con override a sonnet
+    assert calls[0]["model"] == "claude-haiku-4-5"
+    # prompt caching: breakpoint en el último bloque system, con TTL 1h (el
+    # de 5m expiraba entre nodos consecutivos y el prefijo se re-pagaba).
+    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     # sin parámetros de sampling ni thinking
     assert "temperature" not in calls[0] and "thinking" not in calls[0]
 
@@ -117,7 +125,9 @@ def test_cache_escalonado_un_breakpoint_por_bloque(monkeypatch) -> None:
     caller.call(task="t", system_blocks=["contrato", "fewshot", "proyecto"],
                 user_content="c", output_model=Demo)
     system = calls[0]["system"]
-    assert all(b.get("cache_control") == {"type": "ephemeral"} for b in system)
+    assert all(
+        b.get("cache_control") == {"type": "ephemeral", "ttl": "1h"} for b in system
+    )
 
     # más bloques que breakpoints permitidos: los ÚLTIMOS 4 los llevan
     caller.call(task="t", system_blocks=["a", "b", "c", "d", "e"],
@@ -125,6 +135,29 @@ def test_cache_escalonado_un_breakpoint_por_bloque(monkeypatch) -> None:
     system = calls[1]["system"]
     assert "cache_control" not in system[0]
     assert all("cache_control" in b for b in system[1:])
+
+
+def test_cache_ttl_5m_no_manda_el_parametro(monkeypatch) -> None:
+    """5m es el default del API: no se manda, y el request queda con la forma
+    de siempre para quien vuelve al comportamiento anterior."""
+    _, calls = _install_fake_sdk(monkeypatch, [_ok(1)])
+    caller = AnthropicCaller(LlmConfig(cache_ttl="5m"))
+    caller.call(task="t", system_blocks=["contrato"], user_content="c",
+                output_model=Demo)
+    assert calls[0]["system"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_la_escritura_de_cache_1h_se_factura_al_doble() -> None:
+    """Sin el desglose por TTL, una corrida con cache 1h se subestimaba: la
+    tarifa de la tabla (input × 1.25) es la de 5m; la de 1h es input × 2."""
+    from sas_migrator.llm.costs import usage_cost
+
+    usage_5m = {"input_tokens": 0, "output_tokens": 0,
+                "cache_creation_input_tokens": 1_000_000}
+    usage_1h = dict(usage_5m, cache_creation={"ephemeral_1h_input_tokens": 1_000_000})
+
+    assert usage_cost("claude-haiku-4-5", usage_5m) == pytest.approx(1.25)
+    assert usage_cost("claude-haiku-4-5", usage_1h) == pytest.approx(2.0)
 
 
 def test_retry_bounded_then_needs_human(monkeypatch) -> None:
@@ -272,7 +305,7 @@ def _add_create(mod, script: list, calls: list, stream_calls: list | None = None
     stream_log = stream_calls if stream_calls is not None else []
     _Stream = _FakeStream
 
-    class _Messages(mod.Anthropic().messages.__class__):
+    class _Messages(mod.AnthropicFoundry().messages.__class__):
         def create(self, **kwargs):
             calls.append(kwargs)
             item = script.pop(0)
@@ -284,11 +317,11 @@ def _add_create(mod, script: list, calls: list, stream_calls: list | None = None
             stream_log.append(kwargs)
             return _Stream(script.pop(0))
 
-    class Anthropic:
+    class AnthropicFoundry:
         def __init__(self, **_kw):
             self.messages = _Messages()
 
-    mod.Anthropic = Anthropic
+    mod.AnthropicFoundry = AnthropicFoundry
     return mod
 
 
@@ -381,6 +414,42 @@ def test_tool_mode_repara_json_con_cola_xml_pegada(monkeypatch) -> None:
                          output_model=DemoLista)
     assert result.xs == ["a", "b"]
     assert len(create_calls) == 1, "reparado en el acto, sin gastar reintentos"
+
+
+def test_native_mode_tambien_repara_y_lo_declara(monkeypatch) -> None:
+    """La reparación corría solo en tool mode: la MISMA respuesta con la lista
+    entregada como string se curaba en un camino y quemaba los reintentos en
+    el otro. Y toda reparación se declara en last_repair (→ trace)."""
+    from types import SimpleNamespace
+
+    _, calls = _install_fake_sdk(monkeypatch, [
+        SimpleNamespace(stop_reason="end_turn", parsed_output={"xs": '["a", "b"]'}),
+    ])
+    caller = AnthropicCaller(LlmConfig())
+    result = caller.call(task="t", system_blocks=[], user_content="c",
+                         output_model=DemoLista)
+    assert result.xs == ["a", "b"]
+    assert len(calls) == 1, "reparado en el acto, sin gastar reintentos"
+    assert "contrato reparado" in (caller.last_repair or "")
+
+
+class DemoConWarnings(BaseModel):
+    xs: list[str]
+    warnings: list[str] = []
+
+
+def test_la_reparacion_queda_declarada_en_los_warnings_del_contrato(monkeypatch) -> None:
+    """Los campos sepultados tras la cola XML toman su default en silencio
+    (confidence caía a low sin que nadie lo viera): si el contrato tiene
+    warnings, la reparación queda escrita ahí, a la vista del revisor."""
+    mod, _ = _install_fake_sdk(monkeypatch, [])
+    _add_create(mod, [_tool_response(xs='["a"]')], [])
+
+    caller = AnthropicCaller(LlmConfig(structured_mode="tool"))
+    result = caller.call(task="t", system_blocks=[], user_content="c",
+                         output_model=DemoConWarnings)
+    assert result.xs == ["a"]
+    assert any("contrato reparado" in w for w in result.warnings)
 
 
 def test_tool_mode_string_irreparable_sigue_agotando_reintentos(monkeypatch) -> None:
@@ -500,15 +569,18 @@ def test_tool_mode_refusal_is_still_needs_human(monkeypatch) -> None:
     assert exc.value.reason == "refusal"
 
 
-# ── selección de proveedor / credenciales ───────────────────────────────────
+# ── credenciales de Foundry, el único backend ───────────────────────────────
 
 def _add_foundry(mod, recorder: dict):
-    class AnthropicFoundry:
+    """Envuelve el cliente del fake para registrar con qué se lo construyó."""
+    base = mod.AnthropicFoundry
+
+    class Recording(base):
         def __init__(self, **kw):
             recorder.update(kw)
-            self.messages = mod.Anthropic().messages
+            super().__init__(**kw)
 
-    mod.AnthropicFoundry = AnthropicFoundry
+    mod.AnthropicFoundry = Recording
     return mod
 
 
@@ -563,34 +635,20 @@ def test_foundry_missing_resource_is_explicit(monkeypatch) -> None:
 
 
 def test_foundry_on_old_sdk_says_to_upgrade(monkeypatch) -> None:
-    _install_fake_sdk(monkeypatch, [])  # SDK sin AnthropicFoundry
+    mod, _ = _install_fake_sdk(monkeypatch, [])
+    monkeypatch.delattr(mod, "AnthropicFoundry")  # SDK viejo: no expone la clase
     monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "k")
 
     with pytest.raises(RuntimeError, match="AnthropicFoundry"):
         AnthropicCaller(LlmConfig(provider="foundry", foundry_resource="r"))
 
 
-def test_anthropic_provider_does_not_require_the_env_var(monkeypatch) -> None:
-    """El SDK resuelve credenciales por varias vías (token, perfil de `ant auth
-    login`): exigir ANTHROPIC_API_KEY rechazaría setups válidos."""
-    _install_fake_sdk(monkeypatch, [_ok(5)])
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-    caller = AnthropicCaller(LlmConfig())
-
-    assert caller.call(task="t", system_blocks=[], user_content="c",
-                       output_model=Demo) == Demo(x=5)
-
-
-def test_auth_failure_is_translated_to_actionable_error(monkeypatch) -> None:
-    mod, _ = _install_fake_sdk(monkeypatch, [])
-
-    def _boom(**_kw):
-        raise Exception("could not resolve authentication method")
-
-    mod.Anthropic = _boom
-    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
-        AnthropicCaller(LlmConfig())
+def test_la_api_directa_ya_no_es_un_backend_posible() -> None:
+    """`anthropic` salió del proyecto: un config que lo pide falla al VALIDAR,
+    no en la primera llamada de la fase 2 con el plan ya aprobado."""
+    with pytest.raises(Exception) as exc:
+        LlmConfig(provider="anthropic")
+    assert "provider" in str(exc.value)
 
 
 def test_env_loader_precedence(tmp_path, monkeypatch) -> None:
@@ -679,7 +737,13 @@ def test_config_estricta_nombra_la_clave_desconocida(tmp_path) -> None:
 
 
 def test_llm_config_defaults_and_yaml(tmp_path) -> None:
-    assert ProjectConfig().llm.model == "claude-opus-5"
+    """El default del schema y la plantilla de `init` son LA MISMA config
+    recomendada — eran dos fuentes de verdad y ya habían divergido."""
+    cfg = ProjectConfig().llm
+    assert cfg.model == "claude-haiku-4-5"
+    assert cfg.models_by_task["translation"] == "claude-sonnet-5"
+    assert cfg.models_by_task["verify"] == "claude-sonnet-5"
+    assert cfg.models_by_task["mismatch_diagnosis"] == "claude-sonnet-5"
     (tmp_path / "project_config.yaml").write_text(
         "llm:\n  model: claude-sonnet-5\n  max_validation_retries: 2\n",
         encoding="utf-8",
@@ -700,16 +764,20 @@ def test_reintentos_de_transporte_configurables_y_altos_por_defecto() -> None:
 
     capturado = {}
 
-    class _FakeAnthropic:
+    class _FakeFoundry:
         def __init__(self, **kwargs):
             capturado.update(kwargs)
 
     class _FakeSDK:
-        Anthropic = _FakeAnthropic
+        AnthropicFoundry = _FakeFoundry
 
-    AnthropicCaller._build_client(
-        _FakeSDK, LlmConfig(provider="anthropic", max_transport_retries=7)
-    )
+    os.environ["ANTHROPIC_FOUNDRY_API_KEY"] = "k"
+    try:
+        AnthropicCaller._build_client(
+            _FakeSDK, LlmConfig(foundry_resource="r", max_transport_retries=7)
+        )
+    finally:
+        del os.environ["ANTHROPIC_FOUNDRY_API_KEY"]
     assert capturado["max_retries"] == 7
 
 
@@ -854,7 +922,7 @@ def test_sobreviven_a_la_degradacion_a_tool_use(monkeypatch) -> None:
                 content=[SimpleNamespace(type="tool_use", input={"x": 3})],
             )
 
-    mod.Anthropic = lambda **_kw: SimpleNamespace(messages=_Messages())
+    mod.AnthropicFoundry = lambda **_kw: SimpleNamespace(messages=_Messages())
     cfg = LlmConfig(thinking="adaptive", effort="high", structured_mode="auto")
     result = AnthropicCaller(cfg).call(
         task="translation", system_blocks=["s"], user_content="c", output_model=Demo

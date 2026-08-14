@@ -13,7 +13,7 @@ import sas_migrator.core.analysis.analyze as ga
 import sas_migrator.core.audit as audit_mod
 from sas_migrator.core.config import AuditConfig, ProjectConfig, load_project_config
 from sas_migrator.core.db.engine import connection_string, resolve_server
-from sas_migrator.core.reset import reset_workspace
+from sas_migrator.core.utils.workspace_reset import apply_reset, plan_reset
 
 # ── project_config ───────────────────────────────────────────────────────────
 
@@ -27,6 +27,18 @@ def test_config_defaults_are_neutral() -> None:
 
 def test_config_missing_file_yields_defaults(tmp_path: Path) -> None:
     assert load_project_config(tmp_path).db.default_server == ""
+
+
+def test_los_techos_del_llm_se_configuran_por_proyecto() -> None:
+    """Eran constantes del fuente: el mensaje de needs_human decía «subí
+    MAX_CODE_CHARS» y no había ninguna clave que subir sin editar el código."""
+    cfg = ProjectConfig()
+    assert cfg.translation.max_code_chars == 40_000
+    assert cfg.translation.max_retries == 2
+    assert cfg.translation.max_deps_in_context == 12
+    assert cfg.llm.analysis_excerpt_chars == 40_000
+    assert cfg.llm.analysis_total_chars == 500_000
+    assert cfg.llm.stream_threshold_tokens == 16_000
 
 
 def test_config_loads_from_workspace(tmp_path: Path) -> None:
@@ -118,7 +130,10 @@ def test_resolve_server_without_any_source_raises() -> None:
 def test_connection_string_does_not_trust_certificate_by_default() -> None:
     cs = connection_string({"server": "s.local", "database": "DB1"})
     assert "TrustServerCertificate=no" in cs
-    assert "SERVER=tcp:s.local,1433" in cs
+    assert "SERVER=s.local,1433" in cs
+    # work_conn intercala lecturas pandas con statements #tmp en la misma
+    # conexión: sin MARS, SQL Server corta con "Connection is busy".
+    assert "MARS_Connection=Yes" in cs
 
 
 def test_connection_string_trusts_certificate_only_on_optin() -> None:
@@ -164,27 +179,32 @@ def test_audit_heuristics_state_yaml_overrides_project_config(tmp_path: Path) ->
 
 
 # ── reset con workspace explícito ────────────────────────────────────────────
+# Una sola implementación de reset: la de utils/workspace_reset (la que usa el
+# CLI). core/reset.py tenía una segunda copia que solo usaban estos tests, sin
+# la defensa de "esto es un workspace de verdad".
 
 def test_reset_cleans_given_workspace(tmp_path: Path) -> None:
+    (tmp_path / "input" / "egp").mkdir(parents=True)
     state = tmp_path / "state"
     (state / "nodes").mkdir(parents=True)
     (state / "migration_state.json").write_text("{}", encoding="utf-8")
-    (state / ".gitkeep").write_text("", encoding="utf-8")
     out = tmp_path / "output"
     out.mkdir()
     (out / "NB-01_x.ipynb").write_text("{}", encoding="utf-8")
 
-    counts = reset_workspace(tmp_path)
+    plan = plan_reset(tmp_path)
+    vaciados = apply_reset(plan)
 
-    assert counts["state"] == 1 and counts["output"] == 1
-    assert (state / ".gitkeep").exists(), ".gitkeep debe sobrevivir al reset"
-    assert (state / "nodes").is_dir(), "state/nodes/ debe recrearse"
-    assert not (out / "NB-01_x.ipynb").exists()
+    assert "state" in vaciados and "output" in vaciados
+    assert state.is_dir() and not any(state.iterdir())
+    assert out.is_dir() and not (out / "NB-01_x.ipynb").exists()
 
 
-def test_reset_missing_workspace_raises(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError):
-        reset_workspace(tmp_path / "no-existe")
+def test_reset_fuera_de_un_workspace_rebota(tmp_path: Path) -> None:
+    """La única defensa real contra correr el reset parado en la carpeta
+    equivocada: sin input/egp/ esto no es un workspace."""
+    with pytest.raises(ValueError):
+        plan_reset(tmp_path)
 
 
 # ── analyze con state_dir explícito ──────────────────────────────────────────

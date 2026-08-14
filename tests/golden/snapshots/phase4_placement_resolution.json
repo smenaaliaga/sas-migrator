@@ -9,11 +9,12 @@
     "questions": [
       {
         "id": "Q-B4b-R-SRC",
-        "text": "'SRC' se usa como LIBREF.TABLA pero ningún LIBNAME lo declara. ¿Es una base de datos, o una ruta de archivos?",
+        "text": "'SRC' se usa como LIBREF.TABLA pero ningún LIBNAME lo declara. ¿De dónde salen esos datos?",
         "question_type": "single_choice",
         "required": true,
         "options": [
           "Es una base de datos",
+          "Es un archivo Excel",
           "Es una ruta de archivos (no BD)",
           "No sé"
         ],
@@ -27,7 +28,9 @@
       }
     ],
     "allow_free_text": true,
+    "free_text_answers": false,
     "validation_error": null,
+    "invalid_question_id": "",
     "progress": {
       "index": 1,
       "total": 1

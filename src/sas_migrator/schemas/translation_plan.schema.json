@@ -152,6 +152,46 @@
           "title": "Macro Params",
           "type": "array"
         },
+        "file_imports": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "File Imports",
+          "type": "array"
+        },
+        "placement_segments": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Placement Segments",
+          "type": "array"
+        },
+        "temp_table_strategy": {
+          "default": "",
+          "title": "Temp Table Strategy",
+          "type": "string"
+        },
+        "dataset_file_tables": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": "Dataset File Tables",
+          "type": "array"
+        },
+        "created_tables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Created Tables",
+          "type": "array"
+        },
         "notes": {
           "default": "",
           "title": "Notes",
@@ -202,6 +242,11 @@
       "default": false,
       "title": "Cell Logging",
       "type": "boolean"
+    },
+    "temp_table_strategy": {
+      "default": "session_sql",
+      "title": "Temp Table Strategy",
+      "type": "string"
     },
     "ignored_nodes": {
       "items": {

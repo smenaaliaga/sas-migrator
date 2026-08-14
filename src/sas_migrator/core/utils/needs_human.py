@@ -50,6 +50,7 @@ def record(
     task: str,
     reason: str,
     node_id: str | None = None,
+    node_label: str = "",
     detail: str = "",
     attempts: int = 0,
 ) -> NeedsHumanItem:
@@ -60,6 +61,11 @@ def record(
     duplicar la cola — el gate cuenta items, y 40 duplicados leen como 40
     problemas. Un item ya resuelto con la misma clave no se toca: si el fallo
     reaparece tras resolverse, eso ES un item nuevo (la historia se conserva).
+
+    ``node_label`` no entra en la clave —los nombres de EG se repiten entre
+    nodos—: solo acompaña al id para que la cola se pueda leer. El upsert lo
+    completa si venía vacío, así una corrida nueva le pone nombre a los items
+    que quedaron de una versión anterior.
     """
     with _LOCK:
         queue = load_queue(state_dir)
@@ -67,6 +73,7 @@ def record(
         for item in queue.items:
             if not item.resolved and (item.phase, item.task, item.node_id, item.reason) == key:
                 item.detail = detail or item.detail
+                item.node_label = node_label or item.node_label
                 item.attempts = max(item.attempts, attempts)
                 _save(state_dir, queue)
                 return item
@@ -75,6 +82,7 @@ def record(
             phase=phase,
             task=task,
             node_id=node_id,
+            node_label=node_label,
             reason=reason,
             detail=detail,
             attempts=attempts,

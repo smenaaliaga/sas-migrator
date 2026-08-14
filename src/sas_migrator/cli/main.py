@@ -27,13 +27,16 @@ import typer
 import yaml
 
 from sas_migrator.cli.render import (
-    FREE_TEXT_HINT,
+    BODY,
     PHASE_NAMES,
     answers_from_script,
+    free_text_hint,
     parse_answer_and_note,
     render_card_header,
     render_phases,
     render_question,
+    retained_answers,
+    short_question_label,
 )
 
 # Códigos de salida, estables para scripts y CI.
@@ -193,30 +196,62 @@ def _echo_messages(result) -> None:
             typer.echo(msg)
 
 
-def _prompt_card(card: dict) -> dict:
+def _prompt_card(card: dict, previous: dict | None = None) -> dict:
     """Pregunta una tarjeta en terminal; Enter = default recomendado.
 
     De a una: cada pregunta se muestra pegada a su prompt. Volcar la tarjeta
     entera y después encadenar los prompts deja al usuario emparejando IDs
     (`Q-B2-1 >`) con enunciados que quedaron pantallas más arriba.
+
+    `previous` es el intento que el grafo rechazó. Lo que ahí ya era válido se
+    conserva y solo se re-pregunta la culpable (ver `retained_answers`).
     """
     typer.echo("")
     typer.echo(render_card_header(card))
     if card.get("allow_free_text"):
-        typer.echo(FREE_TEXT_HINT)
-    answers: list[dict] = []
+        typer.echo(free_text_hint(card))
+
+    answers: list[dict] = list(retained_answers(card, previous))
     free_parts: list[str] = []
+    ya_respondidas = {a["question_id"] for a in answers}
+    if ya_respondidas:
+        typer.secho(
+            f"{BODY}↩ Se conservan {', '.join(sorted(ya_respondidas))}; "
+            f"solo hay que corregir {card['invalid_question_id']}.",
+            fg=typer.colors.CYAN,
+        )
+        # El texto libre viajaba con las respuestas conservadas: descartarlo
+        # perdería una contrapropuesta que el usuario ya escribió.
+        if previous and previous.get("free_text"):
+            free_parts.append(str(previous["free_text"]))
+
     questions = card.get("questions", [])
     for i, q in enumerate(questions, start=1):
+        if q["id"] in ya_respondidas:
+            continue
         typer.echo("")
+        # La numeración es la de la tarjeta, no la del reintento: en un
+        # reintento parcial "2/3" sigue diciendo dónde está parado.
         typer.echo(render_question(q, i, len(questions)))
-        raw = typer.prompt(f"  {q['id']} >", default="", show_default=False)
+        # Etiqueta corta: el id de EG dentro del id de la pregunta es ruido
+        # para tipear al lado; el id completo sigue en el payload.
+        raw = typer.prompt(
+            f"  {short_question_label(q['id'])} >", default="", show_default=False
+        )
         value, note = parse_answer_and_note(q, raw)
         if value is not None:
             answers.append({"question_id": q["id"], "value": value})
             if note:
                 free_parts.append(note)
         elif raw.strip():
+            free_parts.append(raw.strip())
+    # Donde el texto libre DECIDE (contrapropuestas, renames, SDK), tiene su
+    # propio prompt en vez de compartir línea con la elección: escribir largo
+    # pegado a un número era incómodo y fácil de perder.
+    if card.get("free_text_answers") and not free_parts:
+        raw = typer.prompt("  texto libre (Enter = ninguno) >", default="",
+                           show_default=False)
+        if raw.strip():
             free_parts.append(raw.strip())
     return {"card_id": card["card_id"], "answers": answers, "free_text": "\n".join(free_parts)}
 
@@ -229,13 +264,41 @@ def _drive(session, result, script: dict | None):
     exactamente ahí. Decirlo es la diferencia entre una pausa y un susto.
     """
     _echo_messages(result)
+    # El último intento, para que un rechazo no obligue a retipear lo que ya
+    # era válido. Solo se ofrece cuando la tarjeta vuelve con validation_error:
+    # dos tarjetas distintas seguidas no comparten respuestas.
+    ultimo: dict | None = None
+    ultima_card: str | None = None
     try:
         while result.pending_card is not None:
             card = result.pending_card.model_dump(mode="json")
             if script is not None:
+                # Un guion devuelve LO MISMO para la misma tarjeta: dejar que
+                # el grafo re-pregunte una respuesta rechazada era un bucle
+                # infinito. Acá se corta en el acto, nombrando la culpable.
+                if card.get("validation_error"):
+                    culpable = card.get("invalid_question_id") or card["card_id"]
+                    raise _die(
+                        f"El guion dio una respuesta inválida en {card['card_id']} "
+                        f"({culpable}): {card['validation_error']}",
+                        hint="Corregí ese valor en el YAML — las opciones válidas "
+                        "son las que lista la tarjeta.",
+                    )
                 payload = answers_from_script(card, script)
+                if card["card_id"] == ultima_card and payload == ultimo:
+                    raise _die(
+                        f"El guion contesta '{card['card_id']}' siempre igual y la "
+                        "tarjeta vuelve a presentarse: bucle sin salida.",
+                        hint="Esa respuesta re-abre la tarjeta (p. ej. una "
+                        "contrapropuesta en texto libre): elegí una opción "
+                        "cerrada en el YAML.",
+                    )
             else:
-                payload = _prompt_card(card)
+                payload = _prompt_card(
+                    card, previous=ultimo if card.get("validation_error") else None
+                )
+            ultima_card = card["card_id"]
+            ultimo = payload
             result = session.answer(payload)
             _echo_messages(result)
     except (KeyboardInterrupt, click.exceptions.Abort):
@@ -252,10 +315,23 @@ def _drive(session, result, script: dict | None):
     return result
 
 
-def _report(result) -> None:
+def _report(result, session=None) -> None:
     from sas_migrator.service import SessionStatus
 
     if result.status == SessionStatus.COMPLETED:
+        # Un lote cerrado no es el final de la migración: hay que decir qué
+        # queda y con qué comando sigue, o el usuario cree que terminó.
+        pendientes = session.pending_batch_flows() if session is not None else []
+        if pendientes:
+            nodos = sum(int(f.get("node_count", 0)) for f in pendientes)
+            typer.echo("")
+            typer.secho(
+                f"Lote cerrado. Quedan {len(pendientes)} flujo(s) sin traducir "
+                f"({nodos} nodos): "
+                + ", ".join(str(f.get("pfd_label") or f.get("pfd_id")) for f in pendientes),
+                fg=typer.colors.YELLOW,
+            )
+            _next_step("sas-migrator resume", "abre el lote siguiente.")
         return  # el mensaje final ya salió por messages
     if result.status == SessionStatus.BLOCKED:
         _err(f"⛔ Bloqueado en la fase {result.phase} ({PHASE_NAMES.get(result.phase, '?')}):")
@@ -299,10 +375,14 @@ def init(
         sas-migrator init -w mi_migracion --egp C:/ruta/proyecto.egp
     """
     from sas_migrator.core.utils.scaffold import CREATED, init_workspace
+    from sas_migrator.llm.env import detect_foundry_resource
 
     ws = _resolve_ws(workspace)
+    # Qué recurso de Azure declara ESTA máquina no lo puede saber el scaffold
+    # (core/ no depende de llm/), pero es lo único del config que cambia entre
+    # máquinas: escribirlo acá le ahorra al usuario el aviso de `doctor`.
     try:
-        items = init_workspace(ws, egp)
+        items = init_workspace(ws, egp, foundry_resource=detect_foundry_resource(ws))
     except ValueError as exc:
         raise _die(str(exc), hint="sas-migrator init -w <workspace> --egp <ruta al .egp>") from exc
     except OSError as exc:
@@ -393,6 +473,10 @@ def run(
     check: bool = typer.Option(
         True, "--check/--no-check", help="Verificar la credencial antes de arrancar."
     ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y",
+        help="No preguntar aunque haya una migración en curso.",
+    ),
 ) -> None:
     """Corre la migración completa desde la fase 0.
 
@@ -429,12 +513,25 @@ def run(
             )
 
     session = _session(ws)
+    # `run` sobre un workspace en curso re-invoca desde el principio; el
+    # comando para continuar es `resume`. Interactivo se confirma; con guion,
+    # stub o --yes no (CI y scripts no pueden contestar prompts).
+    if not yes and not stub and answers_file is None:
+        from sas_migrator.service import SessionStatus
+
+        if session.status().status != SessionStatus.NOT_STARTED:
+            typer.confirm(
+                "Ya hay una migración en curso en este workspace "
+                "(`sas-migrator resume` la continúa; `status` muestra dónde va). "
+                "¿Correr `run` igual?",
+                abort=True,
+            )
     try:
         result = session.start(egp, stub_mode=stub)
     except FileNotFoundError as exc:
         raise _die(str(exc), hint="`sas-migrator doctor` o `run --egp <ruta>`.") from exc
     result = _drive(session, result, _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RUN)
@@ -516,7 +613,7 @@ def resume(
     ws = _resolve_ws(workspace)
     session = _session(ws)
     result = _drive(session, session.resume(), _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RECOVER)
@@ -527,14 +624,56 @@ def rewind(
     backup: bool = typer.Option(
         True, "--backup/--no-backup", help="Copiar el checkpoint a .bak antes de rebobinar."
     ),
+    fresh: bool = typer.Option(
+        False, "--fresh",
+        help="Descartar lo que la fase RETOMA (traducciones, análisis) para rehacerlo.",
+    ),
+    node: list[str] = typer.Option(
+        [], "--node", "-n",
+        help="Descartar solo estos nodos en vez de todos. Repetible: -n A -n B.",
+    ),
 ) -> None:
-    """Rehace una fase desde cero, descartando lo hecho desde su inicio.
+    """Rehace una fase, descartando lo hecho desde su inicio.
 
     `resume` continúa una entrevista donde iba; `rewind --phase N` la reinicia
     desde la primera tarjeta. Las fases anteriores no se recalculan: sus
     artefactos en state/ quedan como están.
+
+    Rebobinar mueve el punto de EJECUCIÓN, no borra `state/`. Las fases que
+    retoman lo ya hecho —la 2 sus análisis, la 6 sus traducciones— vuelven a
+    correr pero no le piden nada al LLM si sus artefactos siguen ahí: para
+    ellas un .json válido es trabajo hecho, y no pueden saber que salió de un
+    plan viejo. Para forzar el trabajo de nuevo:
+
+        sas-migrator rewind -p 6 --fresh          # las 28 traducciones
+        sas-migrator rewind -p 6 -n CodeTask-3    # solo esa
     """
     ws = _resolve_ws(workspace)
+    from sas_migrator.core.reset import (
+        EARNED_DIRS,
+        discard_earned,
+        earned_files,
+        earned_label,
+    )
+
+    etiqueta = earned_label(phase)
+    if fresh or node:
+        borrados = discard_earned(ws / "state", phase, list(node) or None)
+        if borrados:
+            typer.echo(f"♻ {len(borrados)} {etiqueta}(es) descartada(s): se rehacen.")
+        elif not EARNED_DIRS.get(phase):
+            typer.echo(f"· la fase {phase} no retoma nada entre corridas: nada que descartar.")
+        else:
+            typer.echo(f"· nada que descartar en la fase {phase}.")
+    elif reusables := earned_files(ws / "state", phase):
+        # Sin esto, rebobinar a una fase que retoma se ve idéntico a una que
+        # rehace: misma salida, cero llamadas al LLM, y el mismo resultado que
+        # ya estaba bloqueando.
+        typer.echo(
+            f"↻ la fase {phase} tiene {len(reusables)} {etiqueta}(es) en disco: retoma "
+            "las que sigan pasando el chequeo — `--fresh` las rehace todas, "
+            "`-n <id>` solo algunas."
+        )
     if backup:
         import shutil
 
@@ -555,7 +694,7 @@ def rewind(
             hint="`sas-migrator status` muestra hasta qué fase llegó la migración.",
         ) from exc
     result = _drive(session, result, _load_script(answers_file))
-    _report(result)
+    _report(result, session)
 
 
 @app.command(rich_help_panel=PANEL_RECOVER)
@@ -618,66 +757,8 @@ def reset(
 # ── Inspección ───────────────────────────────────────────────────────────────
 
 
-def _needs_human_items(state_dir: Path) -> list:
-    from sas_migrator.core.utils.needs_human import unresolved
-
-    try:
-        return unresolved(state_dir)
-    except Exception:  # cola corrupta: no es motivo para no mostrar el resto
-        return []
-
-
-def _trace_summary(state_dir: Path) -> dict:
-    try:
-        from sas_migrator.llm.trace import summarize
-
-        return summarize(state_dir)
-    except Exception:
-        return {"calls": 0, "by_task": {}}
-
-
-def _cost_summary(state_dir: Path) -> dict:
-    """Totales de costo/tokens/cache de la corrida (desde el trace)."""
-    try:
-        from sas_migrator.core.config import load_project_config
-        from sas_migrator.llm.costs import run_totals
-
-        overrides = load_project_config(state_dir.parent).llm.prices
-        return run_totals(state_dir, overrides)
-    except Exception:
-        return {}
-
-
-def _confidence_summary(state_dir: Path) -> dict:
-    """Distribución de confianza de las traducciones + veredictos del
-    verificador — antes se descartaban y "qué tan confiable quedó esto" no
-    tenía respuesta sin abrir 75 archivos."""
-    out: dict = {}
-    try:
-        mapping = json.loads(
-            (state_dir / "sas_python_mapping.json").read_text(encoding="utf-8")
-        )
-        dist: dict[str, int] = {}
-        for m in mapping.get("mappings", []):
-            c = str(m.get("confidence", "?"))
-            dist[c] = dist.get(c, 0) + 1
-        if dist:
-            out["confidence"] = dist
-    except Exception:
-        pass
-    try:
-        reviews = json.loads(
-            (state_dir / "translation_review.json").read_text(encoding="utf-8")
-        ).get("reviews", [])
-        verdicts: dict[str, int] = {}
-        for r in reviews:
-            v = str(r.get("verdict", "?"))
-            verdicts[v] = verdicts.get(v, 0) + 1
-        if verdicts:
-            out["verify"] = verdicts
-    except Exception:
-        pass
-    return out
+# Los lectores del tablero viven en service/inspect.py: devuelven
+# (dato, problemas) — un artefacto ilegible se declara, no se traga.
 
 
 @app.command(rich_help_panel=PANEL_INSPECT)
@@ -705,11 +786,19 @@ def status(
         except json.JSONDecodeError:
             project = {}
 
+    from sas_migrator.service import inspect as ws_inspect
+
     started = result.status != SessionStatus.NOT_STARTED
-    items = _needs_human_items(state_dir) if started else []
-    trace = _trace_summary(state_dir) if started else {"calls": 0, "by_task": {}}
-    conf = _confidence_summary(state_dir) if started else {}
-    cost = _cost_summary(state_dir) if started else {}
+    problemas: list[str] = []
+    if started:
+        items, p1 = ws_inspect.needs_human_items(state_dir)
+        trace, p2 = ws_inspect.trace_summary(state_dir)
+        conf, p3 = ws_inspect.confidence_summary(state_dir)
+        cost, p4 = ws_inspect.cost_summary(state_dir)
+        lotes, p5 = ws_inspect.batches_summary(state_dir)
+        problemas = p1 + p2 + p3 + p4 + p5
+    else:
+        items, trace, conf, cost, lotes = [], {"calls": 0, "by_task": {}}, {}, {}, {}
 
     if as_json:
         typer.echo(
@@ -730,7 +819,9 @@ def status(
                     "needs_human": [i.model_dump(mode="json") for i in items],
                     "llm": trace,
                     "cost": cost,
+                    "batches": lotes,
                     "translation": conf,
+                    "problems": problemas,
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -747,8 +838,35 @@ def status(
     typer.echo(f"Proyecto: {project.get('project_name', '?')}")
     typer.echo(f"EGP:      {project.get('egp_file', '?')}")
     typer.echo(f"Estado:   {result.status.value}")
+    if problemas:
+        # El tablero deja de mentir por omisión: un YAML corrupto se veía
+        # como "no hay datos" justo cuando el gate bloqueaba por él.
+        typer.echo("")
+        typer.secho(
+            "⚠ Artefactos ilegibles — el tablero puede estar incompleto:",
+            fg=typer.colors.YELLOW,
+        )
+        for p in problemas[:6]:
+            typer.echo(f"   - {p}")
     typer.echo("")
     typer.echo(render_phases(result.phase, result.completed_phases))
+
+    if lotes:
+        partes = []
+        if lotes["closed"]:
+            partes.append(f"{len(lotes['closed'])} cerrado(s)")
+        if lotes["current"]:
+            flujos = ", ".join(lotes["current"]["flows"]) or "sin flujos"
+            partes.append(f"lote {lotes['current']['number']} en curso: {flujos}")
+        if lotes["pending_flows"]:
+            nodos = sum(int(f["nodes"]) for f in lotes["pending_flows"])
+            nombres = ", ".join(str(f["label"]) for f in lotes["pending_flows"])
+            partes.append(
+                f"{len(lotes['pending_flows'])} flujo(s) pendiente(s) "
+                f"({nodos} nodos): {nombres}"
+            )
+        typer.echo("")
+        typer.echo("Lotes: " + " · ".join(partes))
 
     if result.gate_errors:
         # Los errores de gate por needs_human se colapsan a un renglón: el
@@ -772,7 +890,10 @@ def status(
             fg=typer.colors.YELLOW,
         )
         for item in items[:10]:
-            node = f" · {item.node_id}" if item.node_id else ""
+            # El nombre de EG dice qué nodo es; el id queda porque es la clave
+            # de translations/<id>.json y los labels se repiten entre nodos.
+            nombre = f"{item.node_label} ({item.node_id})" if item.node_label else item.node_id
+            node = f" · {nombre}" if item.node_id else ""
             # El `detail` es lo que distingue un item de otro cuando veinte
             # comparten el mismo `reason` (`static_check_failed`, siempre).
             detail = (item.detail or "").strip().splitlines()
@@ -827,7 +948,14 @@ def status(
         typer.echo(f"Entrevista pendiente: {card.card_id} — {card.title}{tag}")
 
     if result.status == SessionStatus.COMPLETED:
-        _next_step('sas-migrator iterate "<qué ajustar>"', "la migración base está completa.")
+        if lotes.get("pending_flows"):
+            # "Completa" es del lote, no de la migración: mandarlo a `iterate`
+            # con flujos sin traducir sería el consejo equivocado.
+            _next_step("sas-migrator resume", "abre el lote siguiente con los flujos que faltan.")
+        else:
+            _next_step(
+                'sas-migrator iterate "<qué ajustar>"', "la migración base está completa."
+            )
     elif result.status == SessionStatus.WAITING_USER:
         _next_step("sas-migrator resume", "retoma en la pregunta pendiente.")
     elif items:
@@ -844,6 +972,113 @@ def status(
 
 
 # ── Integración ──────────────────────────────────────────────────────────────
+
+
+@app.command(rich_help_panel=PANEL_INSPECT)
+def decisions(workspace: Path = _ws_option()) -> None:
+    """Las decisiones humanas registradas en state/ — solo lectura.
+
+    `status` muestra la tarjeta PENDIENTE; esto muestra lo ya decidido:
+    alcance, lotes, prefijos, conexiones, macro params, mejoras y plan. La
+    vista consolidada existía recién en la fase 8 (DECISIONS.md).
+    """
+    from sas_migrator.service import inspect as ws_inspect
+
+    ws = _resolve_ws(workspace)
+    filas, problemas = ws_inspect.decisions_summary(ws / "state")
+    typer.echo(f"Workspace: {ws}")
+    typer.echo("")
+    if not filas and not problemas:
+        typer.echo("Sin decisiones registradas todavía (la entrevista no corrió).")
+        raise typer.Exit(code=EXIT_OK)
+    for nombre, detalle in filas:
+        typer.echo(f"  {nombre:18} {detalle}")
+    for p in problemas:
+        typer.secho(f"  ⚠ {p}", fg=typer.colors.YELLOW)
+    typer.echo("")
+    typer.echo(
+        "Para cambiar una decisión: `sas-migrator rewind --phase 4` re-abre la "
+        "entrevista (las respuestas se re-preguntan)."
+    )
+
+
+def _template_de_tarjeta(card) -> list[str]:
+    lineas = [f"  {card.card_id}:"]
+    for q in card.questions:
+        if q.options:
+            lineas.append(f"    # opciones: {' | '.join(q.options)}")
+        valor = q.recommended_default or ""
+        lineas.append(f'    {q.id}: "{valor}"')
+    return lineas
+
+
+@app.command("answers-template", rich_help_panel=PANEL_INTEGRATION)
+def answers_template(
+    workspace: Path = _ws_option(),
+    output: Path = typer.Option(
+        None, "--output", "-o", help="Escribir a un archivo en vez de stdout."
+    ),
+) -> None:
+    """Esqueleto de --answers-file con las tarjetas de ESTE workspace.
+
+    El formato vivía solo en un docstring y los card_id/question_id había que
+    descubrirlos corriendo la entrevista. Las tarjetas no listadas caen al
+    camino recomendado (`default: recommended`), así que el guion sirve
+    aunque el análisis todavía no haya corrido.
+    """
+    from sas_migrator.core import batches
+    from sas_migrator.core.interview import initial, post_analysis
+
+    ws = _resolve_ws(workspace)
+    state = ws / "state"
+    lineas = [
+        "# Guion para `sas-migrator run --answers-file` de este workspace.",
+        "# Las tarjetas no listadas caen al camino recomendado.",
+        "default: recommended",
+        "answers:",
+    ]
+    lineas.extend(_template_de_tarjeta(initial.build_initial_card(state)))
+
+    def _agrega(builder, *args):
+        try:
+            built = builder(*args)
+        except Exception:
+            return  # el artefacto que necesita aún no existe: fase no corrida
+        cards = built if isinstance(built, list) else [built] if built else []
+        for card in cards:
+            lineas.extend(_template_de_tarjeta(card))
+
+    scope = None
+    try:
+        scope = batches.in_scope_node_ids(state)
+    except Exception:
+        pass
+    _agrega(post_analysis.build_scope_flows_card, state)
+    _agrega(post_analysis.build_next_batch_card, state)
+    _agrega(post_analysis.build_mapping_card, state, scope)
+    _agrega(post_analysis.build_query_policy_card, state, scope)
+    _agrega(post_analysis.build_codeless_node_cards, state, scope)
+    _agrega(post_analysis.build_preprocessing_card, state)
+    _agrega(post_analysis.build_macro_params_card, state, scope)
+    _agrega(post_analysis.build_db_step1_card, state)
+    _agrega(post_analysis.build_placement_resolution_cards, state, scope)
+    # B4d y sus temporales: sin confirmaciones B4b a mano, los builders
+    # recomputan los librefs BD desde la evidencia (listas vacías).
+    _agrega(post_analysis.build_execution_target_card, state, [], [], [])
+    _agrega(post_analysis.build_temp_table_policy_card, state, [], [], [], "")
+    _agrega(post_analysis.build_temp_table_node_cards, state, [], [], [], scope)
+    _agrega(post_analysis.build_db_connection_card, state)
+    _agrega(post_analysis.build_api_connection_cards, state, scope)
+    _agrega(post_analysis.build_improvement_policy_card, state, scope)
+    _agrega(post_analysis.build_improvement_cards, state, scope)
+    _agrega(post_analysis.build_cell_logging_card, state)
+
+    texto = "\n".join(lineas) + "\n"
+    if output is not None:
+        output.write_text(texto, encoding="utf-8")
+        typer.echo(f"Guion escrito en {output}")
+    else:
+        typer.echo(texto)
 
 
 @app.command(rich_help_panel=PANEL_INTEGRATION)

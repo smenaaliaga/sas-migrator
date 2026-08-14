@@ -1,0 +1,19 @@
+{
+  "node_id": "dataframe-inline",
+  "node_label": "Check analíticos con WORK bajado a DataFrame",
+  "strategy": "hybrid",
+  "imports": [
+    "from sqlalchemy import text"
+  ],
+  "cells": [
+    "sql_analit_faltante = f\"\"\"\nSELECT t1.C_CUENTA, COUNT(*) AS n\nFROM GOB.dbo.EJECUCION t1\nLEFT JOIN GOB.dbo.CLASIF t2 ON t1.C_CUENTA = t2.C_CUENTA\nWHERE t1.AÑO = {int(Year)} AND t2.C_ANALITICO IS NULL\nGROUP BY t1.C_CUENTA\n\"\"\"\nwith engine.connect() as conn:\n    res = conn.execute(text(sql_analit_faltante))\n    analit_faltante = pd.DataFrame(res.fetchall(), columns=list(res.keys()))\n"
+  ],
+  "traceability": {
+    "sas_construct": "PROC SQL: WORK intermedio inlineado en la consulta consumidora",
+    "business_rule": "Cuentas del año sin clasificación asignada"
+  },
+  "confidence": "high",
+  "warnings": [
+    "EJEC_CGR era un paso intermedio del mismo nodo: con estrategia dataframe la consulta fuente se inlinea en la consumidora (el filtro del año viaja al WHERE) y no se materializa temporal alguna"
+  ]
+}

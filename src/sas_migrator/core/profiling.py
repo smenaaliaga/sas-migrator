@@ -7,7 +7,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
@@ -17,6 +16,29 @@ try:
     import openpyxl
 except ImportError:
     openpyxl = None  # type: ignore
+
+
+# Qué cuenta como archivo de datos. `input/data/` también tiene el `.gitkeep`
+# que deja `init` y los `~$...` que Excel abre al lado del original: perfilarlos
+# da un perfil vacío que el matcher después tiene que descartar y la entrevista
+# tiene que explicar. Se filtra acá, donde se decide qué se perfila, y no
+# aguas abajo — un archivo que nunca se perfiló no llega a ser una duda.
+PROFILABLE_SUFFIXES = frozenset({".csv", ".xlsx", ".xls", ".xlsb", ".parquet", ".tsv", ".txt"})
+
+# Excel binario: pandas necesita un engine explícito y openpyxl no lo lee.
+EXCEL_SUFFIXES = (".xlsx", ".xls", ".xlsb")
+
+
+def data_files(data_dir: Path, *, recursive: bool = False) -> list[Path]:
+    """Los archivos de datos de un directorio, en orden estable."""
+    entries = data_dir.rglob("*") if recursive else data_dir.iterdir()
+    return sorted(
+        f
+        for f in entries
+        if f.is_file()
+        and f.suffix.lower() in PROFILABLE_SUFFIXES
+        and not f.name.startswith("~")
+    )
 
 
 def profile_file(file_path: Path) -> dict:
@@ -43,9 +65,12 @@ def profile_file(file_path: Path) -> dict:
                 break
             except (UnicodeDecodeError, pd.errors.ParserError):
                 continue
-    elif ext in (".xlsx", ".xls"):
+    elif ext in EXCEL_SUFFIXES:
+        # .xlsb es Excel binario: pandas no infiere el engine y openpyxl no lo
+        # abre. El `except` de abajo degrada a un artifact si falta pyxlsb.
+        kwargs = {"engine": "pyxlsb"} if ext == ".xlsb" else {}
         try:
-            xls = pd.ExcelFile(file_path)
+            xls = pd.ExcelFile(file_path, **kwargs)
             profile["sheets"] = xls.sheet_names
             if len(xls.sheet_names) > 1:
                 profile["artifacts"].append({
@@ -53,9 +78,9 @@ def profile_file(file_path: Path) -> dict:
                     "description": f"Excel file has {len(xls.sheet_names)} sheets: {xls.sheet_names}",
                     "location": "workbook",
                 })
-            df = pd.read_excel(file_path, sheet_name=0, nrows=50000)
+            df = pd.read_excel(file_path, sheet_name=0, nrows=50000, **kwargs)
             # Check for merged cells
-            if openpyxl:
+            if openpyxl and ext != ".xlsb":
                 wb = openpyxl.load_workbook(file_path, data_only=True)
                 ws = wb.active
                 if ws and ws.merged_cells.ranges:
@@ -66,9 +91,13 @@ def profile_file(file_path: Path) -> dict:
                     })
                 wb.close()
         except Exception as e:
+            # `ImportError` acá es siempre la dependencia opcional del engine
+            # (pandas la reporta así); decir cuál falta hace el aviso accionable.
+            falta = f" — instalá el paquete: pip install {kwargs['engine']}" \
+                if isinstance(e, ImportError) and kwargs else ""
             profile["artifacts"].append({
                 "artifact_type": "other",
-                "description": f"Error reading Excel: {e}",
+                "description": f"Error reading Excel: {e}{falta}",
             })
     elif ext == ".parquet":
         try:
@@ -132,17 +161,15 @@ def main() -> None:
     out_path = Path(args.output_dir)
     os.makedirs(out_path, exist_ok=True)
 
-    extensions = {".csv", ".xlsx", ".xls", ".parquet", ".tsv", ".txt"}
-    files = [f for f in data_path.rglob("*") if f.suffix.lower() in extensions and not f.name.startswith("~")]
-
     profiles = []
-    for f in sorted(files):
+    for f in data_files(data_path, recursive=True):
         print(f"Profiling: {f}")
         profiles.append(profile_file(f))
 
     report_path = out_path / "profile_report.json"
-    with open(report_path, "w", encoding="utf-8") as fout:
-        json.dump(profiles, fout, indent=2, ensure_ascii=False)
+    from sas_migrator.core.utils.fsio import dump_json
+
+    dump_json(report_path, profiles)
     print(f"\nProfile report written to {report_path} ({len(profiles)} files)")
 
 

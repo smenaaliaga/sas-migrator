@@ -102,6 +102,25 @@ def test_record_es_upsert_no_duplica_al_reejecutar_la_fase(tmp_path: Path) -> No
     assert items[0].attempts == 3
 
 
+def test_el_upsert_le_pone_nombre_a_un_item_viejo(tmp_path: Path) -> None:
+    """El label no es identidad (se repiten entre nodos), así que no abre un
+    item nuevo: completa el que ya existe. Una cola escrita antes de que el
+    nombre viajara se vuelve legible en la corrida siguiente."""
+    state = tmp_path / "state"
+    state.mkdir()
+    a = needs_human.record(
+        state, phase=6, task="assembly", node_id="CodeTask-1",
+        reason="static_check_failed",
+    )
+    b = needs_human.record(
+        state, phase=6, task="assembly", node_id="CodeTask-1",
+        reason="static_check_failed", node_label="Carga maestro clientes",
+    )
+    items = needs_human.load_queue(state).items
+    assert (len(items), a.id) == (1, b.id)
+    assert items[0].node_label == "Carga maestro clientes"
+
+
 def test_fallo_reaparecido_tras_resolver_es_item_nuevo(tmp_path: Path) -> None:
     """La historia resuelta se conserva: si la misma clave vuelve a fallar
     después de marcada resolved, eso ES un problema nuevo."""

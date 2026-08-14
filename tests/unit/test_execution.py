@@ -113,7 +113,7 @@ def test_db_bootstrap_cell_in_assembler(tmp_path: Path) -> None:
     assemble_notebooks(plan, nts, tmp_path / "output", db_bootstrap=True)
     nb = json.loads((tmp_path / "output" / "NB-01_x.ipynb").read_text(encoding="utf-8"))
     config = "".join(nb["cells"][1]["source"])
-    assert 'sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"])' in config
+    assert 'sqlalchemy.create_engine(os.environ["SASMIG_DB_URL"], pool_pre_ping=True)' in config
 
 
 # ── e2e: la pausa sagrada dentro del grafo ──────────────────────────────────

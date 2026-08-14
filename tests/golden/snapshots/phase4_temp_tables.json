@@ -1,0 +1,107 @@
+[
+  {
+    "card_id": "B4d:temp-tables",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B4d-execution-target",
+    "title": "Tablas temporales (datasets WORK)",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B4d-2",
+        "text": "Los datasets WORK de este flujo nacen de tablas de la base y vuelven a cruzarse con ellas en SQL. ¿Cómo se materializan en los notebooks?",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+          "DataFrames en pandas (bajar con pd.read_sql y operar en memoria)",
+          "Decidir nodo por nodo"
+        ],
+        "source_finding": "",
+        "context": "",
+        "recommended_default": "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+        "evidence": [
+          "1 dataset(s) WORK nacen de tablas de GG y se vuelven a cruzar en SQL: WORK.EJEC_CGR",
+          "1 cruzan de un nodo a otro (p. ej. WORK.EJEC_CGR: CodeTask-4a → CodeTask-2b)",
+          "project_config.yaml: translation.temp_table_strategy = session_sql",
+          "DataFrames: cada cruce posterior baja la tabla a memoria o cruza en pandas; algunos nodos contados como enteros en la pregunta anterior pueden volverse mixtos"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "free_text_answers": false,
+    "validation_error": null,
+    "invalid_question_id": "",
+    "progress": null
+  },
+  {
+    "card_id": "B4d:tmp:CodeTask-2b",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B4d-execution-target",
+    "title": "Temporales de: 2b-Salida EJEC",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B4d-T-CodeTask-2b",
+        "text": "¿Cómo materializa '2b-Salida EJEC' sus datasets WORK nacidos de la base?",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+          "DataFrames en pandas (bajar con pd.read_sql y operar en memoria)"
+        ],
+        "source_finding": "",
+        "context": "",
+        "recommended_default": "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+        "evidence": [
+          "consume WORK.EJEC_CGR (creado en otro nodo)",
+          "placement: sql_pushdown"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "free_text_answers": false,
+    "validation_error": null,
+    "invalid_question_id": "",
+    "progress": {
+      "index": 1,
+      "total": 2
+    }
+  },
+  {
+    "card_id": "B4d:tmp:CodeTask-4a",
+    "interview_type": "post_analysis",
+    "phase": 4,
+    "block_id": "B4d-execution-target",
+    "title": "Temporales de: 4a-Check Analiticos",
+    "transition": "",
+    "questions": [
+      {
+        "id": "Q-B4d-T-CodeTask-4a",
+        "text": "¿Cómo materializa '4a-Check Analiticos' sus datasets WORK nacidos de la base?",
+        "question_type": "single_choice",
+        "required": true,
+        "options": [
+          "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+          "DataFrames en pandas (bajar con pd.read_sql y operar en memoria)"
+        ],
+        "source_finding": "",
+        "context": "",
+        "recommended_default": "Temporales de sesión en la base (#tmp, misma conexión todo el notebook)",
+        "evidence": [
+          "crea WORK.EJEC_CGR desde GG.EJECUCION",
+          "placement: sql_pushdown"
+        ]
+      }
+    ],
+    "allow_free_text": true,
+    "free_text_answers": false,
+    "validation_error": null,
+    "invalid_question_id": "",
+    "progress": {
+      "index": 2,
+      "total": 2
+    }
+  }
+]

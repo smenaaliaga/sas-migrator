@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sas_migrator.core import batches
 from sas_migrator.core import intake as core_intake
 from sas_migrator.core import planning as core_planning
 from sas_migrator.core.analysis import analyze as core_analyze
 from sas_migrator.core.analysis import indexes as core_indexes
 from sas_migrator.core.analysis import ledger as core_ledger
+from sas_migrator.core.audit import load_ignored_nodes
 from sas_migrator.core.extractors.egp import extract_egp
 from sas_migrator.core.utils.fsio import dump_json as _dump_json
 from sas_migrator.graph import stubs
@@ -88,22 +90,30 @@ def phase3_profiling(state: MigrationGraphState) -> dict:
     data_dir = ws / "input" / "data"
     profiles = []
     if data_dir.exists():
-        for f in sorted(data_dir.iterdir()):
-            if f.is_file():
-                try:
-                    profiles.append(core_profiling.profile_file(f))
-                except Exception as exc:  # perfil fallido se reporta, no revienta
-                    profiles.append({"file_path": str(f), "file_type": f.suffix.lstrip("."), "error": str(exc)})
+        for f in core_profiling.data_files(data_dir):
+            try:
+                profiles.append(core_profiling.profile_file(f))
+            except Exception as exc:  # perfil fallido se reporta, no revienta
+                profiles.append({"file_path": str(f), "file_type": f.suffix.lstrip("."), "error": str(exc)})
     _dump_json(st / "profile_report.json", profiles)
+    # Un perfil fallido no bloquea el gate 3 A PROPÓSITO: su consumidor es la
+    # tarjeta B3 de la entrevista (que ofrece automatizar la preparación y
+    # escribe el playbook) — bloquear antes impediría justamente ese camino.
+    # Pero tampoco puede pasar en silencio: se cuenta en la nota de fase.
+    fallidos = sum(1 for p in profiles if isinstance(p, dict) and p.get("error"))
+    sufijo = f" · {fallidos} con error (los pregunta la entrevista)" if fallidos else ""
 
     if state.get("stub_mode", True):
         stubs.stub_file_mapping(st)
-        note = f"fase 3: {len(profiles)} perfil(es) + matching (stub)"
+        note = f"fase 3: {len(profiles)} perfil(es){sufijo} + matching (stub)"
     else:
         from sas_migrator.llm.phases import run_matching
 
         counts = run_matching(st, ws)
-        note = f"fase 3: {len(profiles)} perfil(es) + matching (LLM: {counts['mappings']})"
+        note = (
+            f"fase 3: {len(profiles)} perfil(es){sufijo} + matching "
+            f"(LLM: {counts['mappings']})"
+        )
     return {"current_phase": 3, "notes": [note]}
 
 
@@ -133,27 +143,28 @@ def phase4_post_interview(state: MigrationGraphState) -> dict:
 def phase5_plan(state: MigrationGraphState) -> dict:
     _, st, _ = _paths(state)
     if state.get("stub_mode", True):
-        plan = core_planning.build(st)
-        _dump_json(st / "translation_plan.json", plan)
+        core_planning.sync(st)
         stubs.stub_approve_plan(st)
         return {"current_phase": 5, "notes": ["fase 5: plan construido y aprobado (stub)"]}
 
-    # Escritura previa al interrupt: solo si el plan aún no existe — el nodo se
-    # re-ejecuta al reanudar y no debe pisar el archivo en cada replay.
-    if not (st / "translation_plan.json").exists():
-        _dump_json(st / "translation_plan.json", core_planning.build(st))
+    # Escritura previa al interrupt: solo si el plan quedó distinto de lo que
+    # dicen las decisiones en state/. El nodo se re-ejecuta al reanudar y pisar
+    # el archivo en cada replay borraría la aprobación; no tocarlo nunca deja un
+    # plan viejo tras un `rewind --phase 4` y el gate 5 bloquea sin salida.
+    rehecho = core_planning.sync(st)
     from sas_migrator.graph.interviews import run_plan_approval
 
     approved = run_plan_approval(st)
     note = "aprobado por el usuario" if approved else "RECHAZADO por el usuario (gate 5 bloquea)"
-    return {"current_phase": 5, "notes": [f"fase 5: plan construido; {note}"]}
+    construido = "plan reconstruido (las decisiones cambiaron)" if rehecho else "plan construido"
+    return {"current_phase": 5, "notes": [f"fase 5: {construido}; {note}"]}
 
 
 # ── Fase 6: generación (traducción stub | LLM + ensamblador determinista) ───
 
 def phase6_generation(state: MigrationGraphState) -> dict:
     ws, st, out = _paths(state)
-    from sas_migrator.core.gen_run_all import write_run_all
+    from sas_migrator.core.gen_run_all import stray_notebooks, write_run_all
 
     if state.get("stub_mode", True):
         stubs.stub_generate_notebooks(st, out)
@@ -162,10 +173,46 @@ def phase6_generation(state: MigrationGraphState) -> dict:
         from sas_migrator.llm.phases import run_translation
 
         counts = run_translation(st, out, ws)
+        # Con lote, contar sobre el total del proyecto miente sobre la corrida:
+        # "7/176" se lee como que faltan 169 por hacer AHORA. El denominador
+        # tiene que ser lo que esta corrida se propuso traducir.
+        alcance = (
+            f"{counts['batch_translated']}/{counts['batch_targets']} nodos "
+            f"del lote {counts['batch_number']}"
+            if counts.get("batch_number") is not None
+            else f"{counts['translated']}/{counts['targets']} nodos"
+        )
+        # Los revalidados no son del lote pero sí de la corrida: callarlos deja
+        # una nota que dice 10 donde se tradujeron 20.
+        if counts.get("revalidated"):
+            alcance += (
+                f" + {counts['revalidated']} revalidados de lotes anteriores"
+            )
         note = (
             "fase 6: notebooks generados (LLM/ensamblador) — "
-            f"{counts['translated']}/{counts['targets']} nodos, "
-            f"{counts['assembly_failures']} fallos estáticos"
+            f"{alcance}, {counts['assembly_failures']} fallos estáticos"
+        )
+    # Antes de escribir run_all: los NB-NN que el plan ya no nombra siguen en
+    # disco y el orquestador los levanta por glob. No se borran solos —son la
+    # salida del usuario—, pero callarse deja un run_all que ejecuta código de
+    # un plan viejo.
+    from sas_migrator.core.utils.fsio import load_json
+
+    sobrantes = stray_notebooks(
+        out,
+        [
+            str(t.get("notebook_path") or "")
+            for t in (load_json(st / "translation_plan.json") or {}).get("targets", [])
+        ],
+    )
+    if sobrantes:
+        import sys
+
+        print(
+            f"  ⚠ {len(sobrantes)} notebook(s) en output/ que el plan ya no nombra "
+            f"(la numeración NB-NN se corrió): {', '.join(sobrantes)}\n"
+            "    run_all.py los va a ejecutar igual — borrarlos si son de un plan viejo.",
+            file=sys.stderr, flush=True,
         )
     write_run_all(out)
 
@@ -357,4 +404,54 @@ def phase8_docs(state: MigrationGraphState) -> dict:
 # ── Cierre ───────────────────────────────────────────────────────────────────
 
 def finish(state: MigrationGraphState) -> dict:
-    return {"current_phase": 9, "done": True, "notes": ["fase 9: migración base completa"]}
+    """Cierra el lote y dice, si corresponde, qué flujos quedan.
+
+    ``done`` sigue significando "esta corrida llegó al final" — un lote que
+    cerró bien no es una corrida bloqueada. Lo que no puede pasar en silencio
+    es que queden flujos sin traducir: eso va en la nota, lo repite el CLI al
+    terminar y lo lista ``status``.
+    """
+    st = Path(state["workspace"]) / "state"
+    try:
+        lote = batches.close_current(st)
+        pendientes = batches.pending_flows(st, ignored=load_ignored_nodes(st))
+    except batches.BatchesError as exc:
+        # BatchesError existe precisamente para no degradar en silencio: un
+        # archivo de lotes corrupto que terminara en "migración base completa"
+        # sería el mismo agujero que ese error vino a tapar, un piso más
+        # arriba. Se registra y el cierre lo dice — cualquier otra excepción
+        # propaga: visible y reanudable, como el resto del grafo.
+        from sas_migrator.core.utils.needs_human import record
+
+        record(
+            st, phase=9, task="batches", reason="batches_unreadable",
+            detail=str(exc),
+        )
+        return {
+            "current_phase": 9,
+            "done": True,
+            "notes": [
+                "fase 9: el estado de lotes no se pudo leer — el cierre queda "
+                f"en needs_human y la migración NO se da por terminada ({exc})"
+            ],
+        }
+
+    if lote is None:
+        return {"current_phase": 9, "done": True, "notes": ["fase 9: migración base completa"]}
+
+    hecho = ", ".join(lote.labels) or f"{len(lote.pfd_ids)} flujo(s)"
+    if not pendientes:
+        return {
+            "current_phase": 9,
+            "done": True,
+            "notes": [f"fase 9: lote {lote.number} cerrado ({hecho}); no quedan flujos"],
+        }
+    faltan = ", ".join(str(f.get("pfd_label") or f.get("pfd_id")) for f in pendientes)
+    return {
+        "current_phase": 9,
+        "done": True,
+        "notes": [
+            f"fase 9: lote {lote.number} cerrado ({hecho}); "
+            f"quedan {len(pendientes)} flujo(s) sin traducir: {faltan}"
+        ],
+    }

@@ -24,6 +24,12 @@ artefacto/salida, bug que le afectaba).
   - `### Fixed` — bug corregido
   - `### Removed` — algo que deja de existir
   (crear la subsección solo si no existe; mantener el orden Added/Changed/Fixed/Removed)
+  Y si el cambio toca algo que `docs/COMO-FUNCIONA.md` describe (comandos,
+  entrevistas, capa LLM, config, recuperación), actualizar la sección
+  correspondiente **en el mismo commit** — `tests/unit/test_docs_drift.py`
+  atrapa las claves de config, prompts y ADRs, pero la prosa es disciplina.
+  Sin números volátiles en los docs (conteos de tests/líneas): ese test
+  también los rechaza.
 - **No** (refactor interno, tests, docs de desarrollo) → no tocar el changelog.
 
 Estilo de las líneas: como los commits de este repo — comportamiento en

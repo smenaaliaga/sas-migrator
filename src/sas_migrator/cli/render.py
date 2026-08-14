@@ -7,6 +7,7 @@ Enter. Testeado por snapshot para proteger el formato por regresión.
 
 from __future__ import annotations
 
+import re
 import textwrap
 from typing import Any
 
@@ -14,8 +15,41 @@ from sas_migrator.core.models.state import PHASE_LABELS
 
 CardDict = dict[str, Any]
 
+# El id de EG dentro de un question id (Q-B2-4-CodeTask-vRkhqURhrfdncIIr) es
+# ruido puro en el prompt: el enunciado está justo arriba y el id completo
+# sigue viajando en el payload (answers-file, status --json).
+_NODE_ID_SUFFIX = re.compile(
+    r"-(?:CodeTask|Query|ImportTask|ProcessFlowContainer|PFD)-\S+$"
+)
 
-FREE_TEXT_HINT = "  (texto libre también vale: se registra como comentario/contrapropuesta)"
+
+def short_question_label(question_id: str) -> str:
+    """Etiqueta corta para el prompt de respuesta (D8): sin el id de EG."""
+    return _NODE_ID_SUFFIX.sub("", question_id)
+
+
+# Prometía texto libre en TODA pregunta, y en las de lista numerada es mentira:
+# ahí el texto suelto se rechaza (en multi_choice) o se guarda como comentario
+# dejando la pregunta sin responder. Decir dónde vale cada cosa es la diferencia
+# entre una contrapropuesta y una respuesta perdida.
+FREE_TEXT_HINT = "  (texto libre vale como contrapropuesta; en las listas, elegí por número)"
+# El mismo aviso en la tarjeta donde el texto libre NO decide nada. La versión
+# de arriba invitaba a escribir «es una bd» donde había que elegir una opción, y
+# la elección se perdía: ahora el aviso dice que la nota no reemplaza la lista.
+FREE_TEXT_NOTE_HINT = (
+    "  (elegí por número; el texto libre queda como nota y no reemplaza la elección)"
+)
+# Y el aviso de la tarjeta sin una sola lista: ahí "elegí por número" nombra
+# algo que no está en pantalla, y lo que se escribe es la respuesta entera
+# (B4 pide el valor de cada macro var, no una opción).
+FREE_TEXT_ONLY_HINT = "  (lo que escribas es la respuesta; Enter toma el default)"
+
+
+def free_text_hint(card: CardDict) -> str:
+    """Qué promete la tarjeta sobre el texto libre — nota o respuesta."""
+    if not any(q.get("options") for q in card.get("questions", [])):
+        return FREE_TEXT_ONLY_HINT
+    return FREE_TEXT_HINT if card.get("free_text_answers") else FREE_TEXT_NOTE_HINT
 
 # Ancho de la regla y de los enunciados. Un enunciado de 200 caracteres en una
 # sola línea es ilegible en cualquier terminal: se pliega, no se trunca.
@@ -116,10 +150,17 @@ def render_question(
     for i, opt in enumerate(options, start=1):
         marker = "  (Recomendado)" if opt == recommended else ""
         lines.append(f"{BODY}{i}. {opt}{marker}")
+    tail: list[str] = []
+    if question.get("question_type") == "multi_choice" and len(options) > 1:
+        # La lista numerada no dice cómo se eligen VARIAS, y con 16 opciones
+        # tipear las etiquetas enteras no es una alternativa real.
+        tail.append("varios con ';' — ej: «2; 5»")
     if recommended and recommended not in options:
-        lines.append(f"{BODY}[Enter = {recommended}]")
+        tail.append(f"Enter = {recommended}")
     elif recommended:
-        lines.append(f"{BODY}[Enter = opción recomendada: {recommended}]")
+        tail.append(f"Enter = opción recomendada: {recommended}")
+    if tail:
+        lines.append(f"{BODY}[{' · '.join(tail)}]")
     return "\n".join(lines)
 
 
@@ -132,8 +173,36 @@ def render_card(card: CardDict) -> str:
         lines.append(render_question(q, i, len(questions)))
     if card.get("allow_free_text"):
         lines.append("")
-        lines.append(FREE_TEXT_HINT)
+        lines.append(free_text_hint(card))
     return "\n".join(lines)
+
+
+def _multi_selection(text: str, options: list[str]) -> str:
+    """Selección múltiple por número: ``"2; 5"`` → las etiquetas 2 y 5.
+
+    La lista viene numerada, pero hasta acá el número solo servía para elegir
+    UNA: en multi_choice había que tipear las etiquetas completas. Elegir 3 de
+    16 flujos significaba escribir tres veces
+    ``Salida CNF trim (19 nodos) · ProcessFlowContainer-4VjfvpnLoacGRwMe``.
+
+    Se traduce todo o nada: si una parte no resuelve, vuelve el texto crudo y
+    el validador dice cuál sobra. Traducir a medias armaría una selección que
+    el usuario no escribió — y acá una selección de más es un flujo traducido
+    de más, no un error de tipeo.
+    """
+    parts = [p.strip() for p in text.split(";") if p.strip()]
+    if not parts:
+        return text
+    elegidas: list[str] = []
+    for part in parts:
+        if part.isdigit() and 1 <= int(part) <= len(options):
+            elegidas.append(options[int(part) - 1])
+            continue
+        exacta = next((o for o in options if o.lower() == part.lower()), None)
+        if exacta is None:
+            return text  # "todos", o algo que no es una opción: lo valida el grafo
+        elegidas.append(exacta)
+    return "; ".join(elegidas)
 
 
 def parse_answer(question: CardDict, raw: str) -> str | None:
@@ -147,13 +216,13 @@ def parse_answer(question: CardDict, raw: str) -> str | None:
     if not text:
         return question.get("recommended_default") or None
     if options:
+        if question.get("question_type") == "multi_choice":
+            return _multi_selection(text, options)
         if text.isdigit() and 1 <= int(text) <= len(options):
             return options[int(text) - 1]
         for opt in options:
             if opt.lower() == text.lower():
                 return opt
-        if question.get("question_type") == "multi_choice":
-            return text  # "todos" o lista "a; b" — la valida el grafo
         return None
     return text
 
@@ -173,6 +242,37 @@ def parse_answer_and_note(question: CardDict, raw: str) -> tuple[str | None, str
         if rest.strip() and head.isdigit() and 1 <= int(head) <= len(options):
             return options[int(head) - 1], rest.strip()
     return parse_answer(question, raw), ""
+
+
+def retained_answers(card: CardDict, previous: CardDict | None) -> list[CardDict]:
+    """Respuestas del intento anterior que siguen valiendo tras un rechazo.
+
+    Una tarjeta rechazada vuelve entera (mismo ``card_id``, mismas preguntas),
+    y re-preguntarla entera castiga un typo en la pregunta 2 con retipear la 1
+    y la 3 — que en ``B2-scope:flows`` son dos listas de 16 opciones.
+
+    Solo se conserva cuando la tarjeta señala UNA culpable
+    (``invalid_question_id``): lo demás ya pasó ``validate_answers``. Sin
+    culpable el error puede ser de la combinación (varias requeridas sin
+    contestar, texto libre no admitido) y conservar respuestas ocultaría
+    justamente lo que hay que revisar.
+    """
+    culpable = str(card.get("invalid_question_id") or "")
+    if not previous or not culpable:
+        return []
+    if previous.get("card_id") != card.get("card_id"):
+        return []
+    conocidas = {q["id"] for q in card.get("questions", [])}
+    if culpable not in conocidas:
+        # La culpable no está en la tarjeta: no hay nada que re-preguntar y
+        # conservar el resto dejaría el reintento sin preguntas — mismo payload
+        # rechazado, otra vez, para siempre.
+        return []
+    return [
+        {"question_id": a["question_id"], "value": a["value"]}
+        for a in previous.get("answers", [])
+        if a.get("question_id") in conocidas and a.get("question_id") != culpable
+    ]
 
 
 def default_card_answers(card: CardDict) -> CardDict:

@@ -40,8 +40,10 @@ KEEP_DIRS = ("input/egp", "input/data", "input/docs")
 # Template en el paquete → nombre en el workspace. El gitignore se guarda sin
 # punto: un `.gitignore` dentro del paquete serían reglas reales para esa
 # carpeta, no un template.
+CONFIG_TEMPLATE = "project_config.yaml"
+
 TEMPLATES = {
-    "project_config.yaml": CONFIG_FILENAME,
+    CONFIG_TEMPLATE: CONFIG_FILENAME,
     "env.example": ".env.example",
     "gitignore": ".gitignore",
 }
@@ -68,6 +70,32 @@ def template_text(name: str) -> str:
     return (files("sas_migrator") / "templates" / name).read_text(encoding="utf-8")
 
 
+# La línea del template que `init` reescribe según la máquina. Es un ancla
+# literal a propósito: sustituir texto preserva los comentarios, que son la
+# mitad del valor del archivo. Un `yaml.safe_dump` los borraría todos.
+RESOURCE_ANCHOR = 'foundry_resource: ""'
+
+
+def config_text(foundry_resource: str | None = None) -> str:
+    """El template de config, con el recurso de Azure ya puesto si se sabe cuál.
+
+    El backend es siempre Foundry; lo que cambia entre máquinas es el recurso.
+    Escribirlo acá le ahorra al usuario el paso que ``doctor`` le marcaría de
+    entrada.
+
+    Recibe el recurso en vez de deducirlo: leerlo es mirar el entorno, y
+    ``core/`` no puede depender de ``llm/``. Quien llama sabe de dónde sacarlo
+    — la CLI, de ``llm.env.detect_foundry_resource``. Sin recurso no se inventa
+    nada: queda vacío y ``doctor`` explica qué falta, que es su trabajo.
+    """
+    text = template_text(CONFIG_TEMPLATE)
+    if foundry_resource:
+        text = text.replace(
+            RESOURCE_ANCHOR, f'foundry_resource: "{foundry_resource}"', 1
+        )
+    return text
+
+
 def _write_if_absent(path: Path, text: str, rel: str) -> Item:
     if path.exists():
         return Item(rel, EXISTED)
@@ -88,12 +116,20 @@ def _check_egp(egp: Path) -> Path:
     return egp
 
 
-def init_workspace(workspace: Path | str, egp: Path | str | None = None) -> list[Item]:
+def init_workspace(
+    workspace: Path | str,
+    egp: Path | str | None = None,
+    *,
+    foundry_resource: str | None = None,
+) -> list[Item]:
     """Crea (o completa) el workspace y devuelve qué se escribió.
 
     ``egp`` es opcional: sin él, ``input/egp/`` queda vacío y ``doctor`` dice que
     falta. Con él, el archivo se COPIA — el original del usuario no se mueve de
     donde estaba.
+
+    ``foundry_resource`` lo resuelve el caller mirando el entorno (ver
+    ``config_text``); omitido, el config sale con los defaults del esquema.
     """
     ws = Path(workspace)
     source = _check_egp(Path(egp)) if egp is not None else None
@@ -121,7 +157,15 @@ def init_workspace(workspace: Path | str, egp: Path | str | None = None) -> list
             (target / ".gitkeep").write_text("", encoding="utf-8")
 
     for name, dest in TEMPLATES.items():
-        items.append(_write_if_absent(ws / dest, template_text(name), dest))
+        # El config es el único template que depende de la máquina; el resto se
+        # copia tal cual. La rama va acá y no en `template_text` para que ese
+        # siga siendo "leé el archivo del paquete", sin efectos.
+        text = (
+            config_text(foundry_resource)
+            if name == CONFIG_TEMPLATE
+            else template_text(name)
+        )
+        items.append(_write_if_absent(ws / dest, text, dest))
 
     if source is not None:
         dest = ws / "input" / "egp" / source.name

@@ -133,6 +133,52 @@ def test_sas_append_with_invented_delete_is_high(tmp_path, monkeypatch):
     assert any("ACUMULA" in d for d in details), details
 
 
+def test_reescritura_en_sitio_no_es_delete_inventado(tmp_path, monkeypatch):
+    """`DATA tablas.BD (COMPRESS=YES); SET tablas.BD;` se traduce copiando a una
+    #tmp, borrando y reinsertando: la tabla queda con las mismas filas. Sin esta
+    excepción, S2_05_Ptmos bloqueaba el gate 6 de Síntesis_M_CR18 con dos HIGH
+    por un DELETE que no borra nada."""
+    _write_pair(
+        tmp_path,
+        "DATA tablas.BD (COMPRESS=YES); SET tablas.BD; RUN;\n"
+        "proc append base=tablas.bd data=work.nuevo force; run;",
+        "c.execute(text('SELECT * INTO #bd_comp FROM TABLAS.dbo.BD'))\n"
+        "c.execute(text('DELETE FROM TABLAS.dbo.BD'))\n"
+        "c.execute(text('INSERT INTO TABLAS.dbo.BD SELECT * FROM #bd_comp'))\n",
+    )
+    assert _semantic_details(tmp_path, monkeypatch) == []
+
+
+def test_delete_suelto_junto_a_una_reescritura_sigue_marcado(tmp_path, monkeypatch):
+    """La excepción exige el viaje de ida y vuelta para TODAS las tablas
+    borradas: un DELETE sobre otra tabla vuelve a marcar el nodo."""
+    _write_pair(
+        tmp_path,
+        "DATA tablas.BD (COMPRESS=YES); SET tablas.BD; RUN;\n"
+        "proc append base=tablas.bd data=work.nuevo force; run;",
+        "c.execute(text('SELECT * INTO #bd_comp FROM TABLAS.dbo.BD'))\n"
+        "c.execute(text('DELETE FROM TABLAS.dbo.BD'))\n"
+        "c.execute(text('INSERT INTO TABLAS.dbo.BD SELECT * FROM #bd_comp'))\n"
+        "c.execute(text('DELETE FROM TABLAS.dbo.RESUMEN'))\n",
+    )
+    details = _semantic_details(tmp_path, monkeypatch)
+    assert any("ACUMULA" in d for d in details), details
+
+
+def test_un_comentario_que_menciona_delete_from_no_es_un_delete(tmp_path, monkeypatch):
+    """El paso que la traducción decide NO hacer se documenta en un comentario,
+    y ahí la frase «DELETE FROM» aparece escrita. La semántica de escritura se
+    lee sobre el código, no sobre la prosa."""
+    _write_pair(
+        tmp_path,
+        "proc append base=tablas.bd data=work.nuevo force; run;",
+        "# el DELETE FROM que replicaba el COMPRESS del SAS no se traduce: vaciaba\n"
+        "# la tabla si la celda se cortaba a la mitad\n"
+        "nuevo.to_sql('BD', engine, if_exists='append', index=False)\n",
+    )
+    assert _semantic_details(tmp_path, monkeypatch) == []
+
+
 def test_sas_append_translated_as_append_is_clean(tmp_path, monkeypatch):
     _write_pair(
         tmp_path,

@@ -162,6 +162,147 @@ def test_build_indexes_end_to_end(tmp_path):
     assert "IN" in tables and "OUT" in tables
 
 
+def test_build_indexes_ignora_los_comentarios(tmp_path):
+    """Caso real (Proc_Salidas_Gob_REV, nodo 5a-Check Analiticos Var_mod).
+
+    Las secciones del script estaban numeradas en romanos —``/*IIi.PROPONE
+    CLASIFICACIONES...*/``— y en mayúsculas eso calza ``LIBREF.TABLA``: el
+    índice inventaba los librefs II, III y IV con una tabla PROPONE, y la
+    entrevista los preguntaba como prefijos a confirmar.
+    """
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    node = {
+        "id": "CodeTask-1", "label": "Check Analiticos", "pfd_id": "PFD-1",
+        "pfd_label": "Flujo Uno", "node_type": "PROC_SQL",
+        "code": (
+            "/*II.PROPONE CLASIFICACIONES PARA GORE (PARTIDA=88)*/\n"
+            "/*IIi.PROPONE CLASIFICACIONES PARA RESTO DE ENTIDADES*/\n"
+            "/*IV.PROPONE CLASIFICACIONES, FALTANTES DEL PASO ANTERIOR*/\n"
+            "LIBNAME GG ODBC;\n"
+            "PROC SQL; CREATE TABLE GG.OUT AS SELECT * FROM GG.IN; QUIT;\n"
+            "* comentado: PROC IMPORT DATAFILE='x.xlsx' OUT=OTRO.TABLA;\n"
+        ),
+        "inputs": ["GG.IN"], "outputs": ["GG.OUT"],
+        "metadata": {},
+    }
+    (state / "nodes" / "CodeTask-1.json").write_text(json.dumps(node), encoding="utf-8")
+    (state / "flow_graph.json").write_text(json.dumps({"edges": []}), encoding="utf-8")
+
+    bi.build(state)
+
+    ev = json.loads((state / "db_evidence.json").read_text(encoding="utf-8"))
+    fantasmas = {"II", "III", "IV", "OTRO"}
+    assert not (fantasmas & {lr["libref"] for lr in ev["librefs"]})
+    assert not (fantasmas & {p["prefix"] for p in ev["unverified_prefixes"]})
+    assert {lr["libref"] for lr in ev["librefs"]} == {"GG"}
+
+    idx = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))
+    n = idx["nodes"][0]
+    assert n["db_refs"] == ["GG.IN", "GG.OUT"]
+    assert not n["flags"]["has_import_file"], "el PROC IMPORT está comentado"
+
+
+# Caso real (Proc_Salidas_Gob_REV): el mismo PROC IMPORT de Excel copiado en 8
+# nodos. BCCH es el dominio corporativo dentro del FQDN del file server, no un
+# libref — pero `BCCH.LOCAL` calza el patrón LIBREF.TABLA.
+IMPORT_EXCELCS = (
+    'PROC IMPORT DATAFILE="\\\\FILESERVER\\VOLM\\GEM\\CHECK_TCONS.xlsb"\n'
+    "DBMS=EXCELCS\n"
+    "OUT= CHECK_TCONS_P replace;\n"
+    'SHEET="TCONS";\n'
+    'SERVER_NAME="SRVSPCFILES.BCCH.LOCAL";\n'
+    'SERVERUSER="DCORREO\\&SYSUSERID";\n'
+    'SERVERPASS="&Password_PASSWORD";\n'
+    "RUN;\n"
+    "PROC SQL; CREATE TABLE GG.SALIDA AS SELECT * FROM CHECK_TCONS_P; QUIT;\n"
+)
+
+
+def test_build_indexes_ignora_el_contenido_de_los_strings(tmp_path):
+    """Un hostname citado no declara un libref."""
+    state = tmp_path / "state"
+    (state / "nodes").mkdir(parents=True)
+    node = {
+        "id": "CodeTask-1", "label": "6b-Clasif Nvas TCons_mod", "pfd_id": "PFD-1",
+        "pfd_label": "Flujo Uno", "node_type": "IMPORT",
+        "code": "LIBNAME GG ODBC;\n" + IMPORT_EXCELCS,
+        "inputs": [], "outputs": ["GG.SALIDA"], "metadata": {},
+    }
+    (state / "nodes" / "CodeTask-1.json").write_text(json.dumps(node), encoding="utf-8")
+    (state / "flow_graph.json").write_text(json.dumps({"edges": []}), encoding="utf-8")
+
+    bi.build(state)
+
+    ev = json.loads((state / "db_evidence.json").read_text(encoding="utf-8"))
+    prefijos = {lr["libref"] for lr in ev["librefs"]} | {p["prefix"] for p in ev["unverified_prefixes"]}
+    assert "BCCH" not in prefijos, "BCCH es un hostname, no un libref"
+    assert prefijos == {"GG"}
+
+    n = json.loads((state / "nodes_index.json").read_text(encoding="utf-8"))["nodes"][0]
+    assert n["db_refs"] == ["GG.SALIDA"]
+    # El PROC IMPORT sigue detectándose: lo que se ignora es lo que está citado,
+    # no el statement que lo contiene.
+    assert n["flags"]["has_import_file"]
+    # Y `&Password_PASSWORD` sigue contando como macro var aunque viva dentro de
+    # un string: en SAS las comillas dobles la resuelven. Es la regresión que
+    # habría causado blanquear los strings para todos los detectores.
+    assert n["flags"]["has_macro"]
+
+
+def test_db_librefs_ignora_el_contenido_de_los_strings():
+    refs = ga.db_librefs_in_code(IMPORT_EXCELCS)
+    assert not any(r.startswith("BCCH.") for r in refs)
+    assert refs == {"GG.SALIDA"}
+
+
+def test_alias_de_join_implicito_no_es_libref():
+    """El Query Builder de EG escribe el join como lista por comas: solo el
+    primer alias sigue a FROM. Leyendo únicamente ese, `t2.ACTIVIDAD` pasaba por
+    LIBREF.TABLA y B4b preguntaba por una base de datos llamada T2."""
+    code = """
+    PROC SQL;
+    CREATE TABLE GOBGENER.SALIDA AS
+    SELECT t1.C_PARTIDA, t2.ACTIVIDAD, t3.C_SCN
+    FROM GOBGENER.EJECUCION t1, GOBGENER.CR18_T_SCN_2 t3, GOBGENER.CR18_APERTURA t2
+    WHERE t3.ENTIDAD = t2.ENTIDAD AND t1.C_PARTIDA = t3.C_PARTIDA;
+    QUIT;
+    """
+    refs = ga.db_librefs_in_code(code)
+    assert refs == {"GOBGENER.SALIDA", "GOBGENER.EJECUCION",
+                    "GOBGENER.CR18_T_SCN_2", "GOBGENER.CR18_APERTURA"}
+
+
+def test_nombre_de_tabla_como_calificador_no_es_libref():
+    """Sin alias, SAS deja calificar la columna con el NOMBRE de la tabla. Ese
+    `EST_M.` es la tabla WORK que el propio nodo creó, no un libref."""
+    code = """
+    PROC SQL; CREATE TABLE EST_M AS SELECT * FROM GOBGENER.EST_EXP_MM;
+    DELETE FROM EST_M
+    WHERE EXISTS(SELECT 1 FROM GOBGENER.EST_EXP_MIXTAS_M
+                 WHERE (C_CUENTA = EST_M.C_CUENTA AND ENTIDAD = EST_M.ENTIDAD));
+    QUIT;
+    """
+    refs = ga.db_librefs_in_code(code)
+    assert not any(r.startswith("EST_M.") for r in refs)
+    assert "GOBGENER.EST_EXP_MIXTAS_M" in refs
+
+
+def test_las_dos_implementaciones_de_librefs_coinciden():
+    """`indexes.qualified_refs` y `analyze.db_librefs_in_code` responden la misma
+    pregunta; dos respuestas distintas dejan al analista y al entrevistador con
+    inventarios divergentes (está documentado en el docstring de ambas)."""
+    from sas_migrator.core.parser.tokenizer import mask_noncode
+
+    code = IMPORT_EXCELCS + (
+        "LIBNAME GG ODBC;\n"
+        "PROC SQL; SELECT T1.CAMPO FROM GOBGENER.EJECUCION T1; QUIT;\n"
+        "/*IIi.PROPONE CLASIFICACIONES*/\n"
+    )
+    desde_indexes = {f"{lib}.{tab}" for lib, tab in bi.qualified_refs(mask_noncode(code).upper())}
+    assert desde_indexes == ga.db_librefs_in_code(code)
+
+
 def test_build_indexes_sin_nodos_es_runtime_error_no_systemexit(tmp_path):
     state = tmp_path / "state"
     (state / "nodes").mkdir(parents=True)

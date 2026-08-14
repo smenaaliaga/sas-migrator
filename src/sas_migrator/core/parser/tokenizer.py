@@ -53,13 +53,14 @@ def strip_block_comments(code: str) -> str:
     return "".join(out)
 
 
-def mask_noncode(code: str) -> str:
-    """El código con comentarios y strings BLANQUEADOS, misma longitud.
+def _mask(code: str, *, blank_strings: bool) -> str:
+    """Blanquea comentarios (y opcionalmente strings) conservando la longitud.
 
-    Para buscar fronteras (``^PROC|^DATA``) con offsets que sigan valiendo
-    sobre el original: un ``/* proc sort viejo */``, un ``* proc means...;``
-    de statement o un ``'PROC'`` dentro de un string no son bloques y no deben
-    producir un corte. Los saltos de línea se conservan (los regex ^ los usan).
+    Un solo recorrido con la semántica de comentarios de SAS; los dos
+    enmascarados públicos (``mask_comments`` / ``mask_noncode``) se diferencian
+    solo en si los strings sobreviven. Los saltos de línea se conservan siempre
+    (los regex ``^``/``$`` los usan) y la longitud no cambia: los offsets del
+    resultado siguen valiendo sobre el código original.
     """
     out = list(code)
     i, n = 0, len(code)
@@ -69,11 +70,12 @@ def mask_noncode(code: str) -> str:
     while i < n:
         ch = code[i]
         if in_string:
-            if ch != "\n":
+            if blank_strings and ch != "\n":
                 out[i] = " "
             if ch == in_string:
                 if i + 1 < n and code[i + 1] == in_string:  # comilla duplicada
-                    out[i + 1] = " "
+                    if blank_strings:
+                        out[i + 1] = " "
                     i += 2
                     continue
                 in_string = None
@@ -97,7 +99,8 @@ def mask_noncode(code: str) -> str:
             continue
         if ch in ("'", '"'):
             in_string = ch
-            out[i] = " "
+            if blank_strings:
+                out[i] = " "
             i += 1
             continue
         if ch == ";":
@@ -118,6 +121,62 @@ def mask_noncode(code: str) -> str:
             stmt_start = False
         i += 1
     return "".join(out)
+
+
+def mask_comments(code: str) -> str:
+    """El código con los COMENTARIOS blanqueados y los strings intactos.
+
+    Es el enmascarado que debe usar todo detector por regex sobre código SAS.
+    Un comentario es prosa: puede contener cualquier cosa que se parezca a
+    sintaxis sin serlo. El caso testigo es una numeración romana de secciones,
+
+        /*IIi.PROPONE CLASIFICACIONES PARA RESTO DE ENTIDADES*/
+
+    que en mayúsculas calza ``LIBREF.TABLA`` y hacía aparecer los librefs
+    fantasma ``III`` e ``IV`` con una tabla ``PROPONE`` en db_evidence.json —
+    hasta llegar a la entrevista como prefijos a confirmar por el usuario.
+
+    Los strings SÍ sobreviven, a diferencia de :func:`mask_noncode`: el
+    contenido citado es dato real del programa (la URL de un ``PROC HTTP``, la
+    ruta de un ``PROC IMPORT``, una credencial hardcodeada) y quien lo busca lo
+    necesita legible.
+
+    De ahí el reparto entre los dos enmascarados, que conviene tener presente
+    al escribir un detector nuevo:
+
+    - ``mask_comments`` — detectores del DATO citado: URLs, rutas y
+      credenciales hardcodeadas, macro variables (``"&x"`` entre comillas
+      dobles SÍ resuelve en SAS), duplicación de bloques, deriva de auditoría.
+    - ``mask_noncode`` — detectores de SINTAXIS: ``LIBREF.TABLA``,
+      ``LIBNAME``, ``CONNECT TO``, fronteras de bloque.
+
+    La longitud se conserva, así que ``code[m.start():m.end()]`` sobre el
+    original sigue devolviendo el texto real de un match encontrado aquí.
+    """
+    return _mask(code, blank_strings=False)
+
+
+def mask_noncode(code: str) -> str:
+    """El código con comentarios y strings BLANQUEADOS, misma longitud.
+
+    Para buscar fronteras (``^PROC|^DATA``) con offsets que sigan valiendo
+    sobre el original: un ``/* proc sort viejo */``, un ``* proc means...;``
+    de statement o un ``'PROC'`` dentro de un string no son bloques y no deben
+    producir un corte. Los saltos de línea se conservan (los regex ^ los usan).
+
+    Es también el enmascarado de todo detector de SINTAXIS, y en particular de
+    los de ``LIBREF.TABLA``. El caso testigo es el hostname del file server de
+    un ``PROC IMPORT`` de Excel,
+
+        SERVER_NAME="SRVSPCFILES.BCCH.LOCAL";
+
+    donde ``SRVSPCFILES`` (11 caracteres) no calza el cuantificador de un
+    libref pero ``BCCH.LOCAL`` sí: el prefijo fantasma ``BCCH`` llegaba a
+    db_evidence.json con 8 nodos y de ahí a la entrevista, a preguntarle al
+    usuario si un dominio corporativo era una base de datos. Un string es
+    dato: puede parecerse a cualquier sintaxis sin serlo.
+    """
+    return _mask(code, blank_strings=True)
 
 
 def split_statements(code: str) -> list[str]:

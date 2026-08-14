@@ -8,7 +8,7 @@
   "questions": [
     {
       "id": "Q-M-001",
-      "text": "[stub] Atender smells de categoría 'quality' — [stub] 1 nodo(s) con smell 'quality'. ¿Qué decides?",
+      "text": "Propuesta: [stub] Atender smells de categoría 'quality'. ¿Qué decides?",
       "question_type": "approval",
       "required": true,
       "options": [
@@ -16,9 +16,10 @@
         "Rechazar"
       ],
       "source_finding": "",
-      "context": "[stub] 1 nodo(s) con smell 'quality'.",
+      "context": "",
       "recommended_default": "Rechazar",
       "evidence": [
+        "problema: [stub] 1 nodo(s) con smell 'quality'.",
         "impacto low · esfuerzo low · riesgo low",
         "afecta 1 nodo(s)",
         "justificación: [stub] Evidencia en code_smells.json.",
@@ -28,6 +29,8 @@
     }
   ],
   "allow_free_text": true,
+  "free_text_answers": true,
   "validation_error": null,
+  "invalid_question_id": "",
   "progress": null
 }

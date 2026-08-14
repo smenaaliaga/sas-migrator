@@ -12,7 +12,12 @@ from sas_migrator.core.parser.statements import (
     parse_sas_code,
     resolve_db_engines,
 )
-from sas_migrator.core.parser.tokenizer import code_statements, split_statements
+from sas_migrator.core.parser.tokenizer import (
+    code_statements,
+    mask_comments,
+    mask_noncode,
+    split_statements,
+)
 
 
 def _io(parse):
@@ -40,6 +45,64 @@ def test_block_comment_removed_but_strings_preserved() -> None:
 def test_semicolon_inside_string_does_not_split() -> None:
     stmts = split_statements("x = 'a;b'; y = 2")
     assert stmts == ["x = 'a;b'", "y = 2"]
+
+
+# ── mask_comments: lo que ven los detectores por regex ───────────────────────
+
+def test_mask_comments_blanquea_comentarios_y_conserva_offsets() -> None:
+    code = "proc sql; /*IIi.PROPONE CLASIFICACIONES*/ select * from gob.t; quit;"
+    masked = mask_comments(code)
+    assert len(masked) == len(code), "los offsets del original tienen que seguir valiendo"
+    assert "PROPONE" not in masked
+    assert "gob.t" in masked
+
+
+def test_mask_comments_deja_los_strings_intactos() -> None:
+    # A diferencia de mask_noncode: quien busca una URL o una ruta la necesita
+    # legible, y el contenido citado es dato real del programa.
+    code = """proc http url="https://api.gob.cl/ws" /* comentado */ method="GET";"""
+    masked = mask_comments(code)
+    assert "https://api.gob.cl/ws" in masked
+    assert "comentado" not in masked
+    assert "https://api.gob.cl/ws" not in mask_noncode(code)
+
+
+def test_mask_comments_respeta_comentario_falso_dentro_de_string() -> None:
+    code = "data w.a; x = '/* no soy comentario */'; /* si soy */ run;"
+    masked = mask_comments(code)
+    assert "no soy comentario" in masked
+    assert "si soy" not in masked
+
+
+def test_mask_comments_no_se_come_la_multiplicacion() -> None:
+    code = "data w.a; monto = a * b; run; * esto si es comentario;"
+    masked = mask_comments(code)
+    assert "monto = a * b" in masked
+    assert "esto si es comentario" not in masked
+
+
+def test_mask_noncode_mata_el_hostname_que_parecia_un_libref() -> None:
+    """Caso real (Proc_Salidas_Gob_REV, 8 nodos con el mismo PROC IMPORT).
+
+    ``SRVSPCFILES`` no calza el cuantificador de un libref, pero ``BCCH.LOCAL``
+    sí: el prefijo fantasma BCCH llegaba a la entrevista como una posible base
+    de datos. Para un detector de sintaxis el string es ruido; para uno de dato
+    (la ruta del DATAFILE=) es el hallazgo, y por eso siguen siendo dos vistas.
+    """
+    code = 'proc import datafile="\\\\FS\\a.xlsb"; server_name="SRVSPCFILES.BCCH.LOCAL"; run;'
+    assert "BCCH.LOCAL" not in mask_noncode(code)
+    assert "BCCH.LOCAL" in mask_comments(code)
+    assert len(mask_noncode(code)) == len(code)
+
+
+def test_mask_comments_con_comentario_sin_cerrar_no_descarta_el_resto() -> None:
+    # strip_block_comments corta y tira lo que sigue; el enmascarado conserva
+    # la longitud, así que el resto queda blanqueado pero el texto no se mueve.
+    code = "proc sql; select * from gob.t; /* sin cerrar"
+    masked = mask_comments(code)
+    assert len(masked) == len(code)
+    assert "gob.t" in masked
+    assert "sin cerrar" not in masked
 
 
 # ── DATA step ────────────────────────────────────────────────────────────────
@@ -93,6 +156,33 @@ def test_insert_delete_update_are_writes() -> None:
     assert "WORK.STAGE" in ins
 
 
+def test_el_destino_de_un_delete_from_no_cuenta_como_lectura() -> None:
+    """Sigue en `inputs` —el orden contra quien llena la tabla es una
+    dependencia real— pero con su propio kind: de esa diferencia depende saber
+    si el flujo CREA la tabla o la recibe. `CREATE TABLE T AS …; DELETE FROM T`
+    se leía a sí mismo y T parecía un insumo preexistente."""
+    parse = parse_sas_code(
+        "proc sql; create table tablas.sifmi as select * from work.sifmi; quit;\n"
+        "proc sql; delete from tablas.sifmi where año=.; quit;"
+    )
+    kinds = {
+        (f"{r.libref}.{r.table}", r.statement_kind) for r in parse.inputs
+    }
+    assert ("TABLAS.SIFMI", "sql_delete_from") in kinds
+    assert ("TABLAS.SIFMI", "sql_from") not in kinds
+    assert ("WORK.SIFMI", "sql_from") in kinds
+    # Un FROM real del mismo statement sigue siendo lectura.
+    correlacionado = parse_sas_code(
+        "proc sql; delete from gob.t where exists "
+        "(select 1 from gob.filtro f where f.k = t.k); quit;"
+    )
+    kinds = {
+        (f"{r.libref}.{r.table}", r.statement_kind) for r in correlacionado.inputs
+    }
+    assert ("GOB.FILTRO", "sql_from") in kinds
+    assert ("GOB.T", "sql_delete_from") in kinds
+
+
 def test_proc_sort_data_and_out() -> None:
     parse = parse_sas_code("proc sort data=work.ventas(keep=id monto) out=work.ordenado; by id; run;")
     ins, outs = _io(parse)
@@ -120,6 +210,71 @@ def test_connect_to_marks_passthrough() -> None:
     )
     assert parse.has_passthrough
     assert "PLAT" in parse.passthrough_aliases
+
+
+# ── PROC IMPORT ──────────────────────────────────────────────────────────────
+
+def test_proc_import_captura_las_opciones_del_archivo() -> None:
+    """Caso real (Proc_Salidas_Gob_REV): el libro es .xlsb, la hoja es TCONS y
+    el bridge de PC Files Server no se traduce. Sin esto el traductor tenía que
+    deducir la hoja del SAS crudo."""
+    parse = parse_sas_code(
+        'PROC IMPORT DATAFILE="\\\\FILESERVER\\VOLM\\CHECK_TCONS.xlsb"\n'
+        "DBMS=EXCELCS\n"
+        "OUT= CHECK_TCONS_P replace;\n"
+        'SHEET="TCONS";\n'
+        'SERVER_NAME="SRVSPCFILES.BCCH.LOCAL";\n'
+        "RUN;\n"
+    )
+    assert len(parse.file_imports) == 1
+    imp = parse.file_imports[0]
+    assert imp.path == "\\\\FILESERVER\\VOLM\\CHECK_TCONS.xlsb"
+    assert imp.dbms == "EXCELCS"
+    assert imp.sheet == "TCONS"
+    assert imp.out == "WORK.CHECK_TCONS_P"
+    # La ruta sigue viajando por file_reads: file_imports agrega, no reemplaza.
+    assert parse.file_reads == [imp.path]
+
+
+def test_proc_import_con_getnames_datarow_y_range() -> None:
+    parse = parse_sas_code(
+        "proc import datafile='ventas.xlsx' out=work.v dbms=xlsx replace;\n"
+        'range="Hoja1$A1:D100";\n'
+        "getnames=no;\n"
+        "datarow=3;\n"
+        "run;\n"
+    )
+    imp = parse.file_imports[0]
+    assert imp.cell_range == "Hoja1$A1:D100"
+    assert imp.getnames == "NO"
+    assert imp.datarow == "3"
+
+
+def test_dos_proc_import_no_se_mezclan() -> None:
+    parse = parse_sas_code(
+        "proc import datafile='a.xlsx' out=work.a dbms=xlsx; sheet='Uno'; run;\n"
+        "proc import datafile='b.xlsx' out=work.b dbms=xlsx; sheet='Dos'; run;\n"
+    )
+    assert [(i.out, i.sheet) for i in parse.file_imports] == [
+        ("WORK.A", "Uno"), ("WORK.B", "Dos"),
+    ]
+
+
+def test_un_proc_sin_run_cierra_el_import_anterior() -> None:
+    """En SAS un PROC nuevo cierra el anterior; un SHEET= suelto después no es
+    una opción del IMPORT que ya terminó."""
+    parse = parse_sas_code(
+        "proc import datafile='a.xlsx' out=work.a dbms=xlsx; sheet='Uno';\n"
+        "proc sort data=work.a; by id; run;\n"
+        "sheet='NoSoyDelImport';\n"
+    )
+    assert [i.sheet for i in parse.file_imports] == ["Uno"]
+
+
+def test_proc_export_no_genera_file_import() -> None:
+    parse = parse_sas_code("proc export data=work.a outfile='s.xlsx' dbms=xlsx; run;")
+    assert parse.file_imports == []
+    assert parse.file_writes == ["s.xlsx"]
 
 
 # ── Placement ────────────────────────────────────────────────────────────────

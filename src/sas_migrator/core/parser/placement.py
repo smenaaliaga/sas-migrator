@@ -37,7 +37,7 @@ corre su traducción (en ningún motor de datos). Un nodo puede ser
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from sas_migrator.core.parser.statements import DEFAULT_DB_ENGINES, NodeParse
 
@@ -60,12 +60,19 @@ class PlacementDecision:
     reasons: list[str] = field(default_factory=list)
 
 
-def _origin(libref: str, db_librefs: set[str], work_is_db: bool = False) -> str:
-    """Origen de un dataset: db | work | lib_desconocida."""
+def _origin(
+    libref: str,
+    db_librefs: set[str],
+    work_is_db: bool = False,
+    local_librefs: set[str] | None = None,
+) -> str:
+    """Origen de un dataset: db | work | archivo local | lib_desconocida."""
     if libref == "WORK":
         return "db" if work_is_db else "work"
     if libref.upper() in db_librefs:
         return "db"
+    if local_librefs and libref.upper() in local_librefs:
+        return "local_file"
     return "unknown_lib"
 
 
@@ -75,12 +82,19 @@ def classify_placement(
     db_engines: frozenset[str] | set[str] | None = None,
     *,
     sql_first: bool = False,
+    local_librefs: set[str] | None = None,
+    work_as_db: bool | None = None,
 ) -> PlacementDecision:
     """Clasifica un nodo parseado.
 
     ``db_librefs``: librefs confirmados como BD a nivel proyecto (LIBNAME con
     engine de BD en cualquier nodo + confirmaciones de la entrevista B4b).
     Los LIBNAME del propio nodo se agregan automáticamente.
+
+    ``local_librefs``: librefs que el usuario resolvió como NO-BD en B4b (ruta
+    de archivos o libro Excel). Para el placement cuentan como archivos: no
+    disparan ``ambiguous`` ni habilitan pushdown — un nodo que los mezcla con
+    tablas BD es ``hybrid``, y sin BD es ``pandas``.
 
     ``db_engines``: set de engines de BD a reconocer (default: los de SAS/ACCESS;
     los proyectos con engines custom lo resuelven vía ``resolve_db_engines``).
@@ -96,10 +110,17 @@ def classify_placement(
 
     Sin el flag el comportamiento es idéntico al histórico (WORK ⇒ pandas,
     cualquier statement de DATA step ⇒ no-SQL).
+
+    ``work_as_db`` desacopla el supuesto 1 de ``sql_first``: es la decisión de
+    la entrevista B4d:temp-tables (``temp_table_strategy``). ``False``
+    (estrategia dataframe) devuelve WORK a memoria del proceso aunque el
+    proyecto sea sql-first; ``True`` lo fuerza a tabla temp; ``None`` (sin
+    decisión) conserva el acople histórico con ``sql_first``.
     """
     engines = db_engines if db_engines is not None else DEFAULT_DB_ENGINES
     db_libs = {lr.upper() for lr in (db_librefs or set())}
     db_libs |= {lr for lr, eng in parse.librefs_declared.items() if eng in engines}
+    local_libs = {lr.upper() for lr in (local_librefs or set())} - db_libs
     procs_de_orden = sorted(set(parse.procs) & _ORDER_DEPENDENT_PROCS)
     fuerza_pandas = (
         (parse.has_procedural_logic or bool(procs_de_orden))
@@ -109,15 +130,17 @@ def classify_placement(
     # WORK es una tabla temporal DEL SERVER — pero solo si hay server. Un
     # proyecto sin ningún libref de BD confirmado no tiene dónde poner una tabla
     # temp, y pedirle una conexión a un flujo que solo usa WORK es inventarle
-    # infraestructura.
-    work_is_db = sql_first and bool(db_libs)
+    # infraestructura. El guard bool(db_libs) sobrevive a work_as_db por lo
+    # mismo: session_sql sin BD no tiene dónde poner la temp.
+    work_is_db = (sql_first if work_as_db is None else work_as_db) and bool(db_libs)
 
-    in_origins = {_origin(r.libref, db_libs, work_is_db) for r in parse.inputs}
-    out_origins = {_origin(r.libref, db_libs, work_is_db) for r in parse.outputs}
+    in_origins = {_origin(r.libref, db_libs, work_is_db, local_libs) for r in parse.inputs}
+    out_origins = {_origin(r.libref, db_libs, work_is_db, local_libs) for r in parse.outputs}
     evidence = {
         "inputs": [f"{r.libref}.{r.table}" for r in parse.inputs],
         "outputs": [f"{r.libref}.{r.table}" for r in parse.outputs],
         "db_librefs": sorted(db_libs),
+        "local_librefs": sorted(local_libs),
         "file_reads": parse.file_reads,
         "file_writes": parse.file_writes,
         "macro_refs": parse.macro_refs,
@@ -129,6 +152,7 @@ def classify_placement(
         "procedural_evidence": parse.procedural_evidence,
         "order_dependent_procs": procs_de_orden,
         "dataset_files": parse.dataset_files,
+        "file_imports": [asdict(fi) for fi in parse.file_imports],
         "sql_first": sql_first,
         "work_as_temp_table": work_is_db,
     }
@@ -145,7 +169,8 @@ def classify_placement(
         return decision("ambiguous", f"solo referencias macro-dependientes: {parse.macro_refs[:5]}")
 
     touches_db = "db" in in_origins or "db" in out_origins
-    touches_files = bool(parse.file_reads or parse.file_writes)
+    touches_local = "local_file" in in_origins or "local_file" in out_origins
+    touches_files = bool(parse.file_reads or parse.file_writes) or touches_local
     touches_work = "work" in in_origins or "work" in out_origins
     unknown = "unknown_lib" in in_origins or "unknown_lib" in out_origins
 
@@ -155,7 +180,7 @@ def classify_placement(
             {
                 r.libref
                 for r in [*parse.inputs, *parse.outputs]
-                if _origin(r.libref, db_libs, work_is_db) == "unknown_lib"
+                if _origin(r.libref, db_libs, work_is_db, local_libs) == "unknown_lib"
             }
         )
         return decision("ambiguous", f"librefs sin confirmar como BD o ruta: {unknown_libs}")
@@ -172,7 +197,20 @@ def classify_placement(
     # 5. BD mezclada con archivos/WORK o con lógica fila a fila → hybrid.
     if touches_db:
         reasons = []
-        if touches_files:
+        if touches_local:
+            reasons.append(
+                "mezcla tablas BD con librefs locales (no-BD, resueltos en B4b): "
+                + ", ".join(
+                    sorted(
+                        {
+                            r.libref
+                            for r in [*parse.inputs, *parse.outputs]
+                            if r.libref.upper() in local_libs
+                        }
+                    )
+                )
+            )
+        elif touches_files:
             reasons.append("mezcla tablas BD con archivos")
         if touches_work:
             reasons.append("mezcla tablas BD con datasets WORK")
