@@ -417,7 +417,8 @@ Todas las claves del schema (los defaults del schema son la configuración
 recomendada que escribe `init`). Un typo en cualquier clave es un error al
 cargar, nunca un default silencioso.
 
-**`llm:`** — `provider` (anthropic | foundry), `model`, `models_by_task`,
+**`llm:`** — `provider` (solo `foundry`: la API directa de Anthropic salió
+del proyecto), `model`, `models_by_task`,
 `thinking`, `thinking_by_task`, `effort`, `effort_by_task`, `max_workers`,
 `max_tokens`, `max_tokens_by_task`, `max_validation_retries`, `cache_ttl`
 (1h | 5m), `max_transport_retries`, `max_calls_per_node`,
@@ -444,8 +445,8 @@ gana).
 
 **`audit:`** — `env_secret_markers`, `runtime_df_checks`.
 
-Las credenciales **nunca** van en este archivo: `ANTHROPIC_API_KEY` /
-`ANTHROPIC_FOUNDRY_API_KEY` por entorno o `.env`.
+Las credenciales **nunca** van en este archivo: `ANTHROPIC_FOUNDRY_API_KEY`
+por entorno o `.env`. `foundry_resource` sí, que es infraestructura.
 
 ## 12. Límites conocidos
 

@@ -70,15 +70,18 @@ class LlmConfig(_StrictSection):
     sampling: los modelos actuales los removieron del API; el determinismo se
     persigue con structured outputs y prompts, no con temperature.
 
-    ``provider`` elige el backend: ``anthropic`` (API directa) o ``foundry``
-    (Claude servido por Microsoft Foundry / Azure AI Foundry). Las credenciales
-    NUNCA viven acá — este archivo se commitea. Van por entorno o ``.env``:
-    ``ANTHROPIC_API_KEY``, o ``ANTHROPIC_FOUNDRY_API_KEY`` para Foundry.
-    ``foundry_resource`` sí va acá: es el nombre del recurso de Azure
+    ``provider`` tiene un solo valor: ``foundry`` (Claude servido por Microsoft
+    / Azure AI Foundry). La API directa de Anthropic salió del proyecto. La
+    clave sobrevive para que un config que la declara siga cargando, y para que
+    sumar otro backend vuelva a ser agregar un valor al ``Literal``.
+
+    Las credenciales NUNCA viven acá — este archivo se commitea. Van por
+    entorno o ``.env``: ``ANTHROPIC_FOUNDRY_API_KEY``. ``foundry_resource`` sí
+    va acá: es el nombre del recurso de Azure
     (``https://<resource>.services.ai.azure.com``), infraestructura, no secreto.
     """
 
-    provider: Literal["anthropic", "foundry"] = "anthropic"
+    provider: Literal["foundry"] = "foundry"
     # El default del schema ES la configuración recomendada de la plantilla de
     # `init` (la que sobrevivió una migración real): base barata para analizar
     # y documentar, modelo fuerte para traducir, verificar y diagnosticar.

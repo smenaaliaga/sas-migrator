@@ -375,19 +375,14 @@ def init(
         sas-migrator init -w mi_migracion --egp C:/ruta/proyecto.egp
     """
     from sas_migrator.core.utils.scaffold import CREATED, init_workspace
-    from sas_migrator.llm.env import detect_foundry_resource, detect_provider
+    from sas_migrator.llm.env import detect_foundry_resource
 
     ws = _resolve_ws(workspace)
-    # Qué credencial tiene ESTA máquina no lo puede saber el scaffold (core/ no
-    # depende de llm/), pero decide qué proveedor escribir: con solo la key de
-    # Foundry, un config que dice `anthropic` bloquea `doctor` de entrada.
+    # Qué recurso de Azure declara ESTA máquina no lo puede saber el scaffold
+    # (core/ no depende de llm/), pero es lo único del config que cambia entre
+    # máquinas: escribirlo acá le ahorra al usuario el aviso de `doctor`.
     try:
-        items = init_workspace(
-            ws,
-            egp,
-            provider=detect_provider(ws),
-            foundry_resource=detect_foundry_resource(ws),
-        )
+        items = init_workspace(ws, egp, foundry_resource=detect_foundry_resource(ws))
     except ValueError as exc:
         raise _die(str(exc), hint="sas-migrator init -w <workspace> --egp <ruta al .egp>") from exc
     except OSError as exc:

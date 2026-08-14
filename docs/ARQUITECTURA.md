@@ -340,7 +340,7 @@ sequenceDiagram
 
 - Suite unitaria amplia (sin conteos acá: cambian solos) + golden de
   determinismo (byte a byte) + snapshots del UX de entrevistas + eval set de
-  traducción (casos recorded SIEMPRE en CI; live con `ANTHROPIC_API_KEY`) +
+  traducción (casos recorded SIEMPRE en CI; live con `ANTHROPIC_FOUNDRY_API_KEY`) +
   harness `.egp` real (`SASMIG_REAL_EGP`, `tests/integration/`) + test
   LocalDB/SQL Server en CI windows. Patrón exigido: **cada regla nueva con su
   falso positivo curado**. Tests de contrato: toda pregunta de entrevista
@@ -363,7 +363,7 @@ La referencia canónica de claves es el template
 db:            # default_server/port/driver, trust_server_certificate, connection_url
 audit:         # env_secret_markers, runtime_df_checks
 llm:
-  provider: anthropic | foundry
+  provider: foundry          # unico backend
   model: claude-opus-5
   models_by_task: {translation: ..., matching: ...}
   max_tokens: 16000

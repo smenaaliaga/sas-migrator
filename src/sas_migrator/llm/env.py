@@ -6,8 +6,8 @@ un `.env` en vez de exportarlas a mano en cada terminal.
 
 Precedencia (la primera que define una variable gana):
 
-1. El entorno del proceso — un `ANTHROPIC_API_KEY` ya exportado siempre manda,
-   así que CI y `$env:...` puntual no se ven pisados por ningún archivo.
+1. El entorno del proceso — un `ANTHROPIC_FOUNDRY_API_KEY` ya exportado siempre
+   manda, así que CI y `$env:...` puntual no se ven pisados por ningún archivo.
 2. `<workspace>/.env` — por si una migración usa una cuenta distinta.
 3. `.env` buscado hacia arriba desde el directorio actual (el del repo, cuando
    se corre desde ahí).
@@ -89,35 +89,6 @@ def user_env_hint() -> str:
     return (
         f"Para una key por máquina (sirve desde cualquier carpeta): {USER_ENV}"
     )
-
-
-# Qué variable implica qué backend. El orden es la precedencia: con las dos
-# definidas gana la API directa, que es el default del schema.
-_PROVIDER_BY_VAR = (
-    ("ANTHROPIC_API_KEY", "anthropic"),
-    ("ANTHROPIC_FOUNDRY_API_KEY", "foundry"),
-)
-
-
-def detect_provider(workspace: Path | str | None = None) -> str | None:
-    """Qué backend implica la credencial que hay a mano. None = ninguna.
-
-    Existe para que `init` escriba el proveedor que la máquina puede usar en
-    vez del default del schema. Con una sola key de Foundry en
-    `~/.sas-migrator/.env`, el config neutro (`provider: anthropic`) hace que
-    `doctor` bloquee cada workspace nuevo por una credencial que el usuario ya
-    tiene — solo que para el otro backend.
-
-    No valida la key contra el API: mira qué variable existe, igual que el
-    preflight. Una key equivocada sigue siendo problema de la primera llamada.
-    """
-    import os
-
-    load_env(workspace)
-    for var, provider in _PROVIDER_BY_VAR:
-        if os.environ.get(var):
-            return provider
-    return None
 
 
 def detect_foundry_resource(workspace: Path | str | None = None) -> str | None:

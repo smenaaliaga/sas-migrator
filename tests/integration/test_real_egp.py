@@ -9,7 +9,7 @@ apuntando al .egp productivo. Tres niveles, cada uno con más requisitos:
 2. **Pipeline estructural** (solo el .egp): las 9 fases en stub_mode sobre la
    estructura real — gates, placement, plan, ensamblador y golden de
    determinismo aguantan un proyecto real, no solo el sintético.
-3. **Traducción live** (+ ANTHROPIC_API_KEY): cada nodo real pasa por el LLM
+3. **Traducción live** (+ ANTHROPIC_FOUNDRY_API_KEY): cada nodo real pasa por el LLM
    real; los fallos de chequeo estático van al backlog — el anti-drift dice
    que un desvío del LLM produce una verificación nueva, no más prompt.
 
@@ -144,11 +144,11 @@ def _needs_human_count(state_dir: Path) -> int:
     return len([i for i in data.get("items", []) if not i.get("resolved")])
 
 
-# ── 3. Traducción live nodo a nodo (requiere ANTHROPIC_API_KEY) ─────────────
+# ── 3. Traducción live nodo a nodo (requiere ANTHROPIC_FOUNDRY_API_KEY) ─────
 
 @pytest.mark.skipif(
-    "ANTHROPIC_API_KEY" not in os.environ,
-    reason="traducción live requiere ANTHROPIC_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY" not in os.environ,
+    reason="traducción live requiere ANTHROPIC_FOUNDRY_API_KEY",
 )
 def test_live_translation_backlog(tmp_path: Path) -> None:
     from sas_migrator.core.assembly.notebook import check_node_translation

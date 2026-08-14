@@ -6,7 +6,7 @@ Dos modos, mismos asserts:
   NodeTranslation curado en recorded/ — valida honestamente el harness, el
   contrato, los chequeos estáticos del ensamblador y las propiedades
   esperadas. No finge ser el modelo.
-- **live** (solo con ANTHROPIC_API_KEY): mismos asserts contra AnthropicCaller
+- **live** (solo con ANTHROPIC_FOUNDRY_API_KEY): mismos asserts contra AnthropicCaller
   con el prompt builder real. Requiere el extra `llm` instalado.
 """
 
@@ -107,8 +107,8 @@ def test_recorded_translation_meets_expectations(case_path: Path, tmp_path: Path
 
 
 @pytest.mark.skipif(
-    "ANTHROPIC_API_KEY" not in os.environ,
-    reason="eval live requiere ANTHROPIC_API_KEY (y el extra llm instalado)",
+    "ANTHROPIC_FOUNDRY_API_KEY" not in os.environ,
+    reason="eval live requiere ANTHROPIC_FOUNDRY_API_KEY (y el extra llm instalado)",
 )
 @pytest.mark.parametrize("case_path", CASES, ids=lambda p: p.stem)
 def test_live_translation_meets_expectations(case_path: Path, tmp_path: Path) -> None:

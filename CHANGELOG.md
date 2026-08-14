@@ -59,6 +59,10 @@ internos viven en los commits y las decisiones en `docs/adr/`.
 - `sql_pushdown` era inalcanzable cuando la base se confirmaba en la entrevista y no por un LIBNAME (el caso GOBGENER: 159 nodos la usan y el .egp nunca la declara). La reclasificación posterior a la entrevista ignoraba `default_target: sql` y trataba WORK como memoria: en un proyecto real los 153 nodos elegibles cayeron a hybrid y ni uno corrió en la base. Con el flag propagado y los prefijos confirmados valiendo como un LIBNAME, ese mismo proyecto reparte 148 nodos enteros en la base y 18 mixtos.
 - Aplicar la entrevista recalcula el índice y los veredictos por bloque con los prefijos ya resueltos. Antes quedaban congelados en «librefs sin confirmar» para siempre: la respuesta del usuario solo vivía en el yaml de overrides, y re-correr el análisis degradaba todo a ambiguous. Un prefijo resuelto como Excel o ruta ahora cuenta como archivo (mixto con BD, pandas sin BD) en vez de volver a preguntar.
 
+### Removed
+- La API directa de Anthropic deja de ser un backend posible: el único es Azure AI Foundry, y `llm.provider` acepta un solo valor (`foundry`), que es además lo que `init` escribe. Con esto `ANTHROPIC_API_KEY` no se usa en ninguna parte — la credencial es `ANTHROPIC_FOUNDRY_API_KEY` más el recurso de Azure, y `doctor` los exige siempre en vez de preguntarle a la config cuál de los dos mirar. Un `project_config.yaml` que declare `provider: anthropic` falla AL CARGAR nombrando la clave, no en la primera llamada de la fase 2 con el plan ya aprobado. La clave sobrevive con un solo valor a propósito: sacarla haría fallar todo config que la declare, y sumar otro backend vuelve a ser agregar un valor. Sigue haciendo falta el paquete `anthropic` (el extra `llm`): `AnthropicFoundry`, el cliente que habla con Azure, es una clase de ese SDK.
+- `init` ya no elige proveedor mirando qué credencial hay en la máquina —hay uno solo—, pero sigue copiando `ANTHROPIC_FOUNDRY_RESOURCE` del entorno a `llm.foundry_resource`: es lo único del config que cambia de máquina a máquina, y sin él `doctor` bloquea el workspace recién creado.
+
 ## [2.0.0a3] - 2026-08-03
 
 ### Added

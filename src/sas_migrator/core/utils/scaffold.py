@@ -70,35 +70,26 @@ def template_text(name: str) -> str:
     return (files("sas_migrator") / "templates" / name).read_text(encoding="utf-8")
 
 
-# Las líneas del template que `init` reescribe según la máquina. Son anclas
-# literales a propósito: sustituir texto preserva los comentarios, que es la
+# La línea del template que `init` reescribe según la máquina. Es un ancla
+# literal a propósito: sustituir texto preserva los comentarios, que son la
 # mitad del valor del archivo. Un `yaml.safe_dump` los borraría todos.
-PROVIDER_ANCHOR = 'provider: "anthropic"'
 RESOURCE_ANCHOR = 'foundry_resource: ""'
 
 
-def config_text(
-    provider: str | None = None, foundry_resource: str | None = None
-) -> str:
-    """El template de config, con el proveedor ya elegido si se sabe cuál.
+def config_text(foundry_resource: str | None = None) -> str:
+    """El template de config, con el recurso de Azure ya puesto si se sabe cuál.
 
-    El default del esquema es ``anthropic``, pero una máquina con solo
-    ``ANTHROPIC_FOUNDRY_API_KEY`` en su ``.env`` recibía un workspace que
-    ``doctor`` bloqueaba de entrada, por una credencial que el usuario SÍ tenía
-    —para el otro backend—. Escribir el proveedor correcto convierte ese
-    bloqueo en cero pasos.
+    El backend es siempre Foundry; lo que cambia entre máquinas es el recurso.
+    Escribirlo acá le ahorra al usuario el paso que ``doctor`` le marcaría de
+    entrada.
 
-    Recibe el proveedor en vez de deducirlo: mirar el entorno es leer
-    credenciales, y ``core/`` no puede depender de ``llm/`` (ni de un entorno).
-    Quien llama sabe de dónde sacarlo — la CLI, de ``llm.env.detect_provider``.
-
-    Sin proveedor no se inventa nada: queda el default del esquema y ``doctor``
-    explica qué falta, que es su trabajo.
+    Recibe el recurso en vez de deducirlo: leerlo es mirar el entorno, y
+    ``core/`` no puede depender de ``llm/``. Quien llama sabe de dónde sacarlo
+    — la CLI, de ``llm.env.detect_foundry_resource``. Sin recurso no se inventa
+    nada: queda vacío y ``doctor`` explica qué falta, que es su trabajo.
     """
     text = template_text(CONFIG_TEMPLATE)
-    if provider and provider != "anthropic":
-        text = text.replace(PROVIDER_ANCHOR, f'provider: "{provider}"', 1)
-    if provider == "foundry" and foundry_resource:
+    if foundry_resource:
         text = text.replace(
             RESOURCE_ANCHOR, f'foundry_resource: "{foundry_resource}"', 1
         )
@@ -129,7 +120,6 @@ def init_workspace(
     workspace: Path | str,
     egp: Path | str | None = None,
     *,
-    provider: str | None = None,
     foundry_resource: str | None = None,
 ) -> list[Item]:
     """Crea (o completa) el workspace y devuelve qué se escribió.
@@ -138,9 +128,8 @@ def init_workspace(
     falta. Con él, el archivo se COPIA — el original del usuario no se mueve de
     donde estaba.
 
-    ``provider`` y ``foundry_resource`` los resuelve el caller mirando el
-    entorno (ver ``config_text``); omitidos, el config sale con los defaults
-    del esquema.
+    ``foundry_resource`` lo resuelve el caller mirando el entorno (ver
+    ``config_text``); omitido, el config sale con los defaults del esquema.
     """
     ws = Path(workspace)
     source = _check_egp(Path(egp)) if egp is not None else None
@@ -172,7 +161,7 @@ def init_workspace(
         # copia tal cual. La rama va acá y no en `template_text` para que ese
         # siga siendo "leé el archivo del paquete", sin efectos.
         text = (
-            config_text(provider, foundry_resource)
+            config_text(foundry_resource)
             if name == CONFIG_TEMPLATE
             else template_text(name)
         )

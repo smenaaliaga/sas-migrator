@@ -81,14 +81,19 @@ def _install_fake_sdk(monkeypatch, script: list, stream_calls: list | None = Non
             native_streams.append(kwargs)
             return _FakeStream(script.pop(0))
 
-    class Anthropic:
+    class AnthropicFoundry:
         def __init__(self, **_kw):
             self.messages = _Messages()
 
     mod.APIError = APIError
     mod.RateLimitError = RateLimitError
-    mod.Anthropic = Anthropic
+    mod.AnthropicFoundry = AnthropicFoundry
     monkeypatch.setitem(sys.modules, "anthropic", mod)
+    # Foundry es el único backend y su cliente exige las dos: sin ellas,
+    # `_build_client` corta antes de lo que cada test quiere probar. Los tests
+    # que prueban justamente su ausencia las borran después.
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
+    monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "recurso-de-test")
     return mod, calls
 
 
@@ -300,7 +305,7 @@ def _add_create(mod, script: list, calls: list, stream_calls: list | None = None
     stream_log = stream_calls if stream_calls is not None else []
     _Stream = _FakeStream
 
-    class _Messages(mod.Anthropic().messages.__class__):
+    class _Messages(mod.AnthropicFoundry().messages.__class__):
         def create(self, **kwargs):
             calls.append(kwargs)
             item = script.pop(0)
@@ -312,11 +317,11 @@ def _add_create(mod, script: list, calls: list, stream_calls: list | None = None
             stream_log.append(kwargs)
             return _Stream(script.pop(0))
 
-    class Anthropic:
+    class AnthropicFoundry:
         def __init__(self, **_kw):
             self.messages = _Messages()
 
-    mod.Anthropic = Anthropic
+    mod.AnthropicFoundry = AnthropicFoundry
     return mod
 
 
@@ -564,15 +569,18 @@ def test_tool_mode_refusal_is_still_needs_human(monkeypatch) -> None:
     assert exc.value.reason == "refusal"
 
 
-# ── selección de proveedor / credenciales ───────────────────────────────────
+# ── credenciales de Foundry, el único backend ───────────────────────────────
 
 def _add_foundry(mod, recorder: dict):
-    class AnthropicFoundry:
+    """Envuelve el cliente del fake para registrar con qué se lo construyó."""
+    base = mod.AnthropicFoundry
+
+    class Recording(base):
         def __init__(self, **kw):
             recorder.update(kw)
-            self.messages = mod.Anthropic().messages
+            super().__init__(**kw)
 
-    mod.AnthropicFoundry = AnthropicFoundry
+    mod.AnthropicFoundry = Recording
     return mod
 
 
@@ -627,34 +635,20 @@ def test_foundry_missing_resource_is_explicit(monkeypatch) -> None:
 
 
 def test_foundry_on_old_sdk_says_to_upgrade(monkeypatch) -> None:
-    _install_fake_sdk(monkeypatch, [])  # SDK sin AnthropicFoundry
+    mod, _ = _install_fake_sdk(monkeypatch, [])
+    monkeypatch.delattr(mod, "AnthropicFoundry")  # SDK viejo: no expone la clase
     monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "k")
 
     with pytest.raises(RuntimeError, match="AnthropicFoundry"):
         AnthropicCaller(LlmConfig(provider="foundry", foundry_resource="r"))
 
 
-def test_anthropic_provider_does_not_require_the_env_var(monkeypatch) -> None:
-    """El SDK resuelve credenciales por varias vías (token, perfil de `ant auth
-    login`): exigir ANTHROPIC_API_KEY rechazaría setups válidos."""
-    _install_fake_sdk(monkeypatch, [_ok(5)])
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-    caller = AnthropicCaller(LlmConfig())
-
-    assert caller.call(task="t", system_blocks=[], user_content="c",
-                       output_model=Demo) == Demo(x=5)
-
-
-def test_auth_failure_is_translated_to_actionable_error(monkeypatch) -> None:
-    mod, _ = _install_fake_sdk(monkeypatch, [])
-
-    def _boom(**_kw):
-        raise Exception("could not resolve authentication method")
-
-    mod.Anthropic = _boom
-    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
-        AnthropicCaller(LlmConfig())
+def test_la_api_directa_ya_no_es_un_backend_posible() -> None:
+    """`anthropic` salió del proyecto: un config que lo pide falla al VALIDAR,
+    no en la primera llamada de la fase 2 con el plan ya aprobado."""
+    with pytest.raises(Exception) as exc:
+        LlmConfig(provider="anthropic")
+    assert "provider" in str(exc.value)
 
 
 def test_env_loader_precedence(tmp_path, monkeypatch) -> None:
@@ -770,16 +764,20 @@ def test_reintentos_de_transporte_configurables_y_altos_por_defecto() -> None:
 
     capturado = {}
 
-    class _FakeAnthropic:
+    class _FakeFoundry:
         def __init__(self, **kwargs):
             capturado.update(kwargs)
 
     class _FakeSDK:
-        Anthropic = _FakeAnthropic
+        AnthropicFoundry = _FakeFoundry
 
-    AnthropicCaller._build_client(
-        _FakeSDK, LlmConfig(provider="anthropic", max_transport_retries=7)
-    )
+    os.environ["ANTHROPIC_FOUNDRY_API_KEY"] = "k"
+    try:
+        AnthropicCaller._build_client(
+            _FakeSDK, LlmConfig(foundry_resource="r", max_transport_retries=7)
+        )
+    finally:
+        del os.environ["ANTHROPIC_FOUNDRY_API_KEY"]
     assert capturado["max_retries"] == 7
 
 
@@ -924,7 +922,7 @@ def test_sobreviven_a_la_degradacion_a_tool_use(monkeypatch) -> None:
                 content=[SimpleNamespace(type="tool_use", input={"x": 3})],
             )
 
-    mod.Anthropic = lambda **_kw: SimpleNamespace(messages=_Messages())
+    mod.AnthropicFoundry = lambda **_kw: SimpleNamespace(messages=_Messages())
     cfg = LlmConfig(thinking="adaptive", effort="high", structured_mode="auto")
     result = AnthropicCaller(cfg).call(
         task="translation", system_blocks=["s"], user_content="c", output_model=Demo

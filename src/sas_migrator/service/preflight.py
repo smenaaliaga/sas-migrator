@@ -286,25 +286,25 @@ def check_credential(workspace: Path) -> list[Check]:
     if caller_injected():
         return [Check("llm", OK, "caller inyectado — no se usa credencial")]
 
-    provider = config.llm.provider
     from sas_migrator.llm.env import USER_ENV, load_env
 
     load_env(workspace)
 
-    var = "ANTHROPIC_API_KEY" if provider == "anthropic" else "ANTHROPIC_FOUNDRY_API_KEY"
-    checks: list[Check] = [Check("llm.provider", OK, f"{provider} · modelo {config.llm.model}")]
+    var = "ANTHROPIC_FOUNDRY_API_KEY"
+    checks: list[Check] = [
+        Check("llm.provider", OK, f"{config.llm.provider} · modelo {config.llm.model}")
+    ]
     # Peculiaridades del proveedor/modelo que se descubren caras en producción:
     # mejor un WARN acá que un cache_read=0 medido después de 95 llamadas.
-    if provider == "foundry":
-        checks.append(
-            Check(
-                "llm (foundry)",
-                WARN,
-                "prompt caching es beta en Foundry y no hay Batch API",
-                "Si el cache no rinde (ver `status`), consultá la habilitación "
-                "del recurso de Azure; el flujo funciona igual, solo más caro.",
-            )
+    checks.append(
+        Check(
+            "llm (foundry)",
+            WARN,
+            "prompt caching es beta en Foundry y no hay Batch API",
+            "Si el cache no rinde (ver `status`), consultá la habilitación "
+            "del recurso de Azure; el flujo funciona igual, solo más caro.",
         )
+    )
     if "haiku" in config.llm.model.lower():
         checks.append(
             Check(
@@ -333,20 +333,19 @@ def check_credential(workspace: Path) -> list[Check]:
                 f"carpeta: {USER_ENV}",
             )
         )
-    if provider == "foundry":
-        resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.llm.foundry_resource
-        if resource:
-            checks.append(Check("foundry_resource", OK, resource))
-        else:
-            checks.append(
-                Check(
-                    "foundry_resource",
-                    FAIL,
-                    "no definido",
-                    "llm.foundry_resource en project_config.yaml (no es secreto) "
-                    "o ANTHROPIC_FOUNDRY_RESOURCE en el entorno.",
-                )
+    resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.llm.foundry_resource
+    if resource:
+        checks.append(Check("foundry_resource", OK, resource))
+    else:
+        checks.append(
+            Check(
+                "foundry_resource",
+                FAIL,
+                "no definido",
+                "llm.foundry_resource en project_config.yaml (no es secreto) "
+                "o ANTHROPIC_FOUNDRY_RESOURCE en el entorno.",
             )
+        )
     return checks
 
 

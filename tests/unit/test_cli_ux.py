@@ -172,7 +172,7 @@ def test_run_real_sin_credencial_no_arranca(tmp_path: Path, monkeypatch) -> None
     from sas_migrator.llm import runtime
 
     monkeypatch.setattr(runtime, "caller_injected", lambda: False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_FOUNDRY_API_KEY", raising=False)
     monkeypatch.setattr("sas_migrator.llm.env.load_env", lambda ws=None: None)
 
     ws = make_workspace(tmp_path)
@@ -194,7 +194,7 @@ def test_run_stub_no_exige_credencial(tmp_path: Path, monkeypatch) -> None:
     from sas_migrator.llm import runtime
 
     monkeypatch.setattr(runtime, "caller_injected", lambda: False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_FOUNDRY_API_KEY", raising=False)
     ws = make_workspace(tmp_path)
     result = CliRunner().invoke(app, ["run", "-w", str(ws), "--stub"])
     assert result.exit_code == 0, result.output

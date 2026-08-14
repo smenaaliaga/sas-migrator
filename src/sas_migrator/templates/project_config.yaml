@@ -1,16 +1,16 @@
 # Config del proyecto — `sas-migrator init` la escribe en la raíz del
-# workspace. Hay que completar dos cosas: `db.default_server` y
-# `run.macro_params`; el resto ya viene con la configuración recomendada.
+# workspace. Hay que completar `db.default_server`, `run.macro_params` y
+# —si `init` no lo tomó del entorno— `llm.foundry_resource`; el resto ya viene
+# con la configuración recomendada.
 #
 # Las claves comentadas muestran su default: descomentar solo si el proyecto
 # lo pide. Qué hace cada una, en docs/COMO-FUNCIONA.md §11. Un typo no se
 # ignora: falla al cargar, con el nombre exacto de la clave.
 
 llm:
-  # Backend de Claude: anthropic (API directa) o foundry (Azure AI Foundry).
-  # `init` lo elige según la credencial que encuentra; cambiarlo a mano exige
-  # la key del otro backend. Las API keys NO van acá: van al .env.
-  provider: "anthropic"
+  # Backend: Claude servido por Azure AI Foundry. Es el único valor posible.
+  # La key NO va acá: ANTHROPIC_FOUNDRY_API_KEY en el .env o el entorno.
+  provider: "foundry"
   model: "claude-haiku-4-5"           # base: matching, docs, análisis
   models_by_task:                     # traducción y verificador, aparte
     translation: "claude-sonnet-5"
@@ -35,8 +35,9 @@ llm:
     verify: high
     mismatch_diagnosis: high
   max_workers: 4                      # llamadas en paralelo dentro de una fase
-  # Solo con foundry: el <resource> de https://<resource>.services.ai.azure.com
-  # `init` lo copia de ANTHROPIC_FOUNDRY_RESOURCE. No es secreto.
+  # COMPLETAR: el <resource> de https://<resource>.services.ai.azure.com
+  # `init` lo copia de ANTHROPIC_FOUNDRY_RESOURCE si está en el entorno. No es
+  # secreto: es infraestructura, por eso vive en este archivo y no en el .env.
   foundry_resource: ""
   #
   # ── El resto de las claves, con su default ──

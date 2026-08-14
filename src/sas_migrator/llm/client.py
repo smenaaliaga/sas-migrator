@@ -17,10 +17,11 @@ que no es el mismo entre familias: Haiku 4.5 no piensa si no se lo piden,
 Sonnet 5 y Opus 4.7+ piensan por default. Dejar eso implícito hacía que cambiar
 el ID del modelo cambiara el comportamiento en silencio.
 
-El backend se elige con `llm.provider` (`anthropic` | `foundry`); las
-credenciales salen del entorno o de un `.env` (ver `llm/env.py`), nunca del
-YAML. Un proveedor que no sea Claude implicaría una clase nueva que cumpla
-`StructuredCaller`, no un parámetro más acá: el contrato es la frontera.
+El backend es uno solo: Azure AI Foundry (`llm.provider: foundry`), servido por
+la clase `AnthropicFoundry` del SDK de Anthropic. Las credenciales salen del
+entorno o de un `.env` (ver `llm/env.py`), nunca del YAML. Un proveedor que no
+sea Claude implicaría una clase nueva que cumpla `StructuredCaller`, no un
+parámetro más acá: el contrato es la frontera.
 """
 
 from __future__ import annotations
@@ -142,54 +143,35 @@ class AnthropicCaller:
         """
         import os
 
-        if config.provider == "anthropic":
-            # Sin pre-chequeo de ANTHROPIC_API_KEY: el SDK resuelve la credencial
-            # por varias vías (API key, ANTHROPIC_AUTH_TOKEN, perfil de `ant auth
-            # login`). Exigir la variable rechazaría setups válidos; que decida el
-            # SDK y traducimos su error a uno accionable.
-            try:
-                return anthropic.Anthropic(max_retries=config.max_transport_retries)
-            except Exception as exc:
-                from sas_migrator.llm.env import describe_sources
-
-                raise RuntimeError(
-                    "No se pudo autenticar contra la API de Anthropic "
-                    f"({exc}). Definí ANTHROPIC_API_KEY en <workspace>/.env o "
-                    "en el entorno. Para usar Azure: llm.provider: foundry en "
-                    f"project_config.yaml.\n{describe_sources()}"
-                ) from exc
-
-        if config.provider == "foundry":
-            client_cls = getattr(anthropic, "AnthropicFoundry", None)
-            if client_cls is None:  # pragma: no cover - depende de la versión del SDK
-                raise RuntimeError(
-                    "El SDK instalado no expone AnthropicFoundry. Actualizá: "
-                    "pip install -U anthropic"
-                )
-            api_key = os.environ.get("ANTHROPIC_FOUNDRY_API_KEY")
-            if not api_key:
-                from sas_migrator.llm.env import describe_sources, user_env_hint
-
-                raise RuntimeError(
-                    "Falta ANTHROPIC_FOUNDRY_API_KEY. Es la key del recurso de "
-                    "Azure AI Foundry (portal → Keys and Endpoint).\n"
-                    f"{describe_sources()}\n{user_env_hint()}"
-                )
-            resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.foundry_resource
-            if not resource:
-                raise RuntimeError(
-                    "Falta el recurso de Foundry: llm.foundry_resource en "
-                    "project_config.yaml, o ANTHROPIC_FOUNDRY_RESOURCE en el "
-                    "entorno. Es el <resource> de "
-                    "https://<resource>.services.ai.azure.com"
-                )
-            return client_cls(
-                api_key=api_key, resource=resource,
-                max_retries=config.max_transport_retries,
+        # Foundry es el único backend: `AnthropicFoundry` es la clase del propio
+        # SDK de Anthropic que apunta al recurso de Azure. La API directa
+        # (`anthropic.Anthropic`) salió del proyecto.
+        client_cls = getattr(anthropic, "AnthropicFoundry", None)
+        if client_cls is None:  # pragma: no cover - depende de la versión del SDK
+            raise RuntimeError(
+                "El SDK instalado no expone AnthropicFoundry. Actualizá: "
+                "pip install -U anthropic"
             )
+        api_key = os.environ.get("ANTHROPIC_FOUNDRY_API_KEY")
+        if not api_key:
+            from sas_migrator.llm.env import describe_sources, user_env_hint
 
-        raise RuntimeError(  # pragma: no cover - Literal lo impide en config válida
-            f"llm.provider desconocido: {config.provider!r} (anthropic | foundry)"
+            raise RuntimeError(
+                "Falta ANTHROPIC_FOUNDRY_API_KEY. Es la key del recurso de "
+                "Azure AI Foundry (portal → Keys and Endpoint).\n"
+                f"{describe_sources()}\n{user_env_hint()}"
+            )
+        resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE") or config.foundry_resource
+        if not resource:
+            raise RuntimeError(
+                "Falta el recurso de Foundry: llm.foundry_resource en "
+                "project_config.yaml, o ANTHROPIC_FOUNDRY_RESOURCE en el "
+                "entorno. Es el <resource> de "
+                "https://<resource>.services.ai.azure.com"
+            )
+        return client_cls(
+            api_key=api_key, resource=resource,
+            max_retries=config.max_transport_retries,
         )
 
     # El API admite hasta 4 breakpoints de cache por request.

@@ -9,8 +9,9 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev,graph,cli,mcp,db,notebook,llm]"
 ```
 
-El extra `llm` (SDK de Anthropic) solo hace falta para corridas reales; los
-tests y el modo stub no lo usan.
+El extra `llm` trae el SDK de Anthropic, que es también el cliente de Azure AI
+Foundry (`AnthropicFoundry`): solo hace falta para corridas reales; los tests y
+el modo stub no lo usan.
 
 ### Dejar `sas-migrator` a mano
 
@@ -54,25 +55,36 @@ sas-migrator status
 
 ### Credenciales
 
-Qué backend se usa lo decide `project_config.yaml` → `llm.provider`; la
-credencial viene del entorno, nunca de la config:
+El backend es **Azure AI Foundry**, y la credencial viene del entorno — nunca
+de `project_config.yaml`, que se commitea. Son dos variables:
 
-| `llm.provider` | Variables |
+| Variable | Qué es |
 |---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` |
-| `foundry` | `ANTHROPIC_FOUNDRY_API_KEY` + `ANTHROPIC_FOUNDRY_RESOURCE` (o `llm.foundry_resource` en la config, que no es secreto) |
+| `ANTHROPIC_FOUNDRY_API_KEY` | La key del recurso: portal de Azure → recurso de AI Foundry → *Keys and Endpoint*. Secreta. |
+| `ANTHROPIC_FOUNDRY_RESOURCE` | El `<resource>` de `https://<resource>.services.ai.azure.com`. No es secreto: puede ir en `llm.foundry_resource` de la config. |
 
-Lo más simple es una key para toda la máquina, que sirve desde cualquier
-carpeta y no se duplica por workspace:
+**Global, una vez por máquina** — y sí, es un archivo: `~/.sas-migrator/.env`
+(en Windows, `C:\Users\<vos>\.sas-migrator\.env`). No hay keyring ni registro,
+es un `.env` común; se lee desde cualquier carpeta, así que no hay que
+duplicarlo por migración:
 
 ```powershell
 mkdir "$HOME\.sas-migrator" -Force
-"ANTHROPIC_API_KEY=..." | Out-File "$HOME\.sas-migrator\.env" -Encoding utf8
+@"
+ANTHROPIC_FOUNDRY_API_KEY=<tu-key>
+ANTHROPIC_FOUNDRY_RESOURCE=<tu-recurso>
+"@ | Out-File "$HOME\.sas-migrator\.env" -Encoding utf8
 ```
 
-Si una migración necesita su propia cuenta, copiar el `.env.example` que `init`
-deja en el workspace a `<workspace>/.env`: pisa a la de la máquina. El orden
-completo, y gana el primero que defina la variable: entorno del proceso →
+Si preferís que la key no viva en ningún archivo, una variable de usuario de
+Windows (`setx ANTHROPIC_FOUNDRY_API_KEY "<tu-key>"`, efectiva en la terminal
+siguiente) también es global y le gana a todos los `.env`.
+
+**Por migración**, si un proyecto usa otra cuenta: `init` deja un
+`.env.example` en el workspace; copiarlo a `<workspace>/.env` y completarlo.
+Pisa a la credencial global.
+
+Gana el primero que defina la variable: entorno del proceso →
 `<workspace>/.env` → el primer `.env` subiendo desde el directorio actual
 (sirve trabajando dentro del repo) → `~/.sas-migrator/.env`.
 
@@ -200,10 +212,10 @@ Crea `input/{egp,data,docs}`, `state/`, `output/`, y escribe
 `.env.example` y `.gitignore`. Con `--egp` **copia** el proyecto a `input/egp/`
 —el original no se mueve—; sin él, la carpeta queda vacía y `doctor` lo dice.
 
-El `llm.provider` que escribe sale de la credencial que encuentre en la
-máquina (los mismos `.env`, el mismo orden): con solo la key de Foundry, un
-config que dijera `anthropic` bloquearía `doctor` de entrada. Al terminar
-lista lo que falta, en orden, y manda a `doctor`.
+Si el entorno declara `ANTHROPIC_FOUNDRY_RESOURCE` (los mismos `.env`, el
+mismo orden), lo escribe en `llm.foundry_resource` — es lo único del config
+que cambia entre máquinas, y sin él `doctor` bloquea el workspace recién
+creado. Al terminar lista lo que falta, en orden, y manda a `doctor`.
 
 No pisa nada: lo que ya existe se reporta `ya existía` y se deja igual, así que
 correrlo de nuevo sobre un workspace a medio armar es seguro y no hay `--force`.
@@ -218,8 +230,8 @@ sas-migrator doctor -w mi_migracion --stub  # solo lo que el modo stub necesita
 
 Chequea, de solo lectura y sin red: `input/egp/` con exactamente un `.egp`,
 referencias en `input/data/`, que `project_config.yaml` parsee y tenga BD,
-`run.macro_params`, la credencial del proveedor que elige la config —buscada en
-los mismos `.env` y en el mismo orden que una corrida real—, los extras
+`run.macro_params`, la key y el recurso de Foundry —buscados en los mismos
+`.env` y en el mismo orden que una corrida real—, los extras
 instalados, si ya hay una migración en curso (para no mandar a `run`, que
 arranca de cero) y el **entorno destino**: las librerías que los notebooks
 generados importan (`output/requirements.txt`), porque la fase 7 los ejecuta
@@ -414,7 +426,7 @@ print(result.status, result.phase, result.gate_errors)
 .venv\Scripts\python.exe -m pytest tests/ -q --basetemp=.pytest_tmp
 
 # Evals live (mismos asserts contra el LLM real)
-ANTHROPIC_API_KEY=... pytest tests/evals -q
+ANTHROPIC_FOUNDRY_API_KEY=... pytest tests/evals -q
 
 # Harness contra un .egp real (integración; escribe backlog JSON)
 SASMIG_REAL_EGP=C:/ruta/proyecto.egp pytest tests/integration -q

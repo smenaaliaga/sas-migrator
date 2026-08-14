@@ -19,7 +19,6 @@ from sas_migrator.core.config import CONFIG_FILENAME, ProjectConfig, load_projec
 from sas_migrator.core.utils.scaffold import (
     CREATED,
     EXISTED,
-    PROVIDER_ANCHOR,
     RESOURCE_ANCHOR,
     TEMPLATES,
     WS_DIRS,
@@ -43,22 +42,18 @@ def _fake_llm():
 
 @pytest.fixture(autouse=True)
 def _sin_credenciales(monkeypatch):
-    """`init` elige el proveedor mirando el entorno; acá ese entorno es vacío.
+    """`init` lee el recurso de Foundry del entorno; acá ese entorno es vacío.
 
     Sin esto el test dependería de la máquina: el repo tiene su propio `.env` y
     `~/.sas-migrator/.env` existe en las de desarrollo, así que `load_env`
-    inyectaría una key real y el config escrito cambiaría según quién corra los
-    tests. Se neutraliza la lectura de archivos, no la lógica de detección:
-    qué variable implica qué backend se sigue ejercitando de verdad.
+    inyectaría un recurso real y el config escrito cambiaría según quién corra
+    los tests. Se neutraliza la lectura de archivos, no la lógica: de dónde
+    sale el recurso se sigue ejercitando de verdad.
     """
     from sas_migrator.llm import env as env_mod
 
     monkeypatch.setattr(env_mod, "load_env", lambda workspace=None: None)
-    for var in (
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_FOUNDRY_API_KEY",
-        "ANTHROPIC_FOUNDRY_RESOURCE",
-    ):
+    for var in ("ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_RESOURCE"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -136,19 +131,19 @@ def test_el_config_escrito_carga_sin_errores(tmp_path: Path) -> None:
     config = load_project_config(ws)
     # Neutro salvo lo que el usuario complete: nada de infraestructura ajena.
     assert config.db.default_server == ""
-    # Sin credencial a la vista no se adivina: rige el default del esquema.
-    assert config.llm.provider == "anthropic"
+    # Foundry es el único backend: el template lo escribe y el schema lo valida.
+    assert config.llm.provider == "foundry"
+    assert config.llm.foundry_resource == ""
 
 
-def test_init_escribe_el_proveedor_que_la_maquina_puede_usar(
+def test_init_escribe_el_recurso_que_la_maquina_declara(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Una máquina con solo la key de Foundry recibía un workspace que `doctor`
-    bloqueaba de entrada, por una credencial que el usuario SÍ tenía.
+    """El recurso de Azure es lo único del config que cambia entre máquinas, y
+    sin él `doctor` bloquea el workspace recién creado.
 
-    Por la CLI y no por `init_workspace`: la detección vive ahí a propósito
-    —`core/` no puede leer credenciales— así que probarla por el scaffold no
-    probaría nada."""
+    Por la CLI y no por `init_workspace`: leer el entorno vive ahí a propósito
+    —`core/` no puede— así que probarlo por el scaffold no probaría nada."""
     monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
     monkeypatch.setenv("ANTHROPIC_FOUNDRY_RESOURCE", "mi-recurso")
     ws = tmp_path / "ws"
@@ -162,24 +157,26 @@ def test_init_escribe_el_proveedor_que_la_maquina_puede_usar(
     assert llm.foundry_resource == "mi-recurso"
 
 
-def test_con_las_dos_keys_gana_la_api_directa(tmp_path: Path, monkeypatch) -> None:
-    """Empate resuelto por el default del esquema, no por el orden del entorno."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "no-es-una-key")
-    monkeypatch.setenv("ANTHROPIC_FOUNDRY_API_KEY", "no-es-una-key")
+def test_un_config_con_el_provider_viejo_falla_con_nombre_propio(
+    tmp_path: Path,
+) -> None:
+    """La API directa salió del proyecto. Un workspace escrito antes del cambio
+    tiene que enterarse al cargar, no en la primera llamada de la fase 2."""
     ws = tmp_path / "ws"
+    init_workspace(ws)
+    (ws / CONFIG_FILENAME).write_text(
+        'llm:\n  provider: "anthropic"\n', encoding="utf-8"
+    )
+    with pytest.raises(Exception) as exc:
+        load_project_config(ws)
+    assert "provider" in str(exc.value)
 
-    result = CliRunner().invoke(app, ["init", "-w", str(ws)])
-    assert result.exit_code == 0, result.output
 
-    assert load_project_config(ws).llm.provider == "anthropic"
-
-
-def test_las_anclas_de_sustitucion_siguen_en_el_template() -> None:
-    """`init` reescribe el proveedor por reemplazo de texto —para no perder los
+def test_el_ancla_de_sustitucion_sigue_en_el_template() -> None:
+    """`init` escribe el recurso por reemplazo de texto —para no perder los
     comentarios—, así que renombrar la línea en el template lo rompería en
-    silencio: se seguiría escribiendo el config, con el proveedor equivocado."""
+    silencio: se seguiría escribiendo el config, sin el recurso."""
     texto = template_text("project_config.yaml")
-    assert texto.count(PROVIDER_ANCHOR) == 1, PROVIDER_ANCHOR
     assert texto.count(RESOURCE_ANCHOR) == 1, RESOURCE_ANCHOR
 
 
